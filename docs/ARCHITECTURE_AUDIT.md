@@ -28,6 +28,11 @@ state, bounded queues, cancellation propagation and exact outbound scope checks
 are covered by runtime tests. Live platform policy and credential reviews are
 correctly still open.
 
+`wall-e-runtime/src/lib.rs` was reviewed for SRP and split in `882bf97` into
+adapter contracts, connection/registry state, supervisor, and outbound
+processing modules. The public API remains unchanged and the runtime test suite
+was rerun after the split.
+
 ## Findings
 
 ### PASS — dependency direction

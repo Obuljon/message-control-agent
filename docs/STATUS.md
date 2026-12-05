@@ -23,6 +23,9 @@ processing, authorized outbox-backed outbound processing and a synthetic Mock
 adapter. Telegram, WhatsApp, Instagram, Viber and MAX remain stable identifiers
 without live adapters.
 
+Phase 2 finalization review found no critical or high-severity issues. Runtime
+responsibilities were split into focused modules in `882bf97`.
+
 ## Database schema
 
 Migration `0001_initial.sql` defines accounts, chats, contacts,
