@@ -19,6 +19,9 @@ specification is the source of truth; implement only the next incomplete phase.
   commits or CI artifacts.
 - Run relevant format, lint, test and build checks and record exact results in
   `docs/STATUS.md`.
+- Whenever desktop initialization, lifecycle, IPC or background-runtime code
+  changes, run a real application startup smoke test. A successful build or
+  automated test suite is not evidence that the desktop process starts.
 
 ## Phase discipline
 
@@ -60,3 +63,8 @@ into local `main`. Phase 4 is authorized and active on its feature branch; it
 must remain unmerged until owner review. Native Windows/macOS CI evidence is
 still a release-process blocker. Unavailable credential stores fail closed;
 they are never replaced with plaintext files or SQLite values.
+
+The current Phase 4 branch is under runtime-startup incident remediation after
+the Linux Tauri smoke test exposed a Tokio-context panic. Do not start Phase 5
+or merge Phase 4 until the incident report and real startup evidence are
+reviewed.

@@ -17,6 +17,9 @@ reviews in WALL-E.
 - Prefer a task group/supervisor shape: the runtime owns child tasks, propagates
   cancellation, waits for completion, and records failures without panicking the
   process.
+- Do not call `tokio::spawn` from a synchronous desktop setup hook. Require an
+  explicit runtime handle from the composition layer and test startup both
+  outside and inside an existing Tokio context.
 - Use `CancellationToken` or an equivalent explicit signal for coordinated
   shutdown. Child work must observe cancellation while waiting, polling, backing
   off and before external side effects.
@@ -47,6 +50,9 @@ reviews in WALL-E.
   events as new events or flood missed jobs.
 - Handle sleep/resume, clock changes, network loss and permission revocation as
   normal state transitions. Recheck policy immediately before external effects.
+- For desktop lifecycle changes, require a real application startup smoke test;
+  process initialization and readiness must be verified separately from build
+  and unit-test results.
 
 ## Tests and review
 

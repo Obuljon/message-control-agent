@@ -47,6 +47,13 @@ work, React/TypeScript IPC contracts, or design-pattern decisions in WALL-E.
   filesystem, SQL, HTTP or credential commands.
 - Keep direct `invoke` usage behind typed frontend handlers. Test domain behavior
   before transport wiring and include a mock/fake for every boundary.
+- Tauri setup hooks are synchronous composition boundaries. When they start
+  async runtime work, obtain the existing Tauri runtime handle in the desktop
+  layer and inject it into runtime-independent components; never call
+  `tokio::spawn` from a setup hook without an entered runtime.
+- A desktop initialization change requires a real Linux/macOS/Windows startup
+  smoke test where the runner supports it. Build success alone is not startup
+  evidence.
 - Recheck permissions immediately before every outbound operation. AI output is
   untrusted data and cannot choose recipients, permissions or tools.
 

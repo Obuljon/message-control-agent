@@ -1,6 +1,6 @@
 # Implementation status
 
-- State: `PHASE_4_IMPLEMENTED_PENDING_OWNER_REVIEW`
+- State: `RUNTIME_STARTUP_FIXED_PENDING_OWNER_REVIEW`
 - Date: 2026-12-06
 - Branch: `feat/phase-4-secure-max-integration`
 - Local `main`: `71161ba` — Phase 3 finalized by fast-forward
@@ -40,6 +40,21 @@ synthetic update normalization and explicit `RemoteTarget` binding. The
 desktop exposes a minimal write-only MAX credential setup and connection-test
 surface; token values never return through IPC or frontend state.
 
+## Runtime startup incident
+
+The first real Linux `RUST_BACKTRACE=full bun run tauri dev` smoke test exposed
+a critical startup panic: `tokio::spawn` was called from the synchronous Tauri
+setup hook without a Tokio reactor. The exact root cause, introducing commits,
+backtrace, fix and limitations are documented in
+`docs/RUNTIME_STARTUP_INCIDENT.md`.
+
+The fix injects Tauri's existing runtime handle into the Tauri-independent
+background supervisor. It adds typed startup errors, readiness state and
+outside-context, inside-context, cancellation, repeated-shutdown and desktop
+supervisor-ownership tests. The post-fix process-launch smoke test reached the
+desktop executable and remained alive without the panic. GUI interaction could
+not be verified because no native app surface was available.
+
 ## Database schema
 
 Phase 4 does not change the Phase 1 schema. Migration `0001_initial.sql`
@@ -78,7 +93,7 @@ local development polling is explicitly capability-gated.
 |---|---|
 | `cargo fmt --all -- --check` | PASS |
 | `cargo check --workspace --locked` | PASS |
-| `cargo test --workspace --locked` | PASS — MAX 5, core 8, desktop 2, platform 2, runtime 10, storage 6 |
+| `cargo test --workspace --locked` | PASS — MAX 5, core 8, desktop 3, platform 2, runtime 13, storage 6 |
 | `cargo clippy --workspace --all-targets --locked -- -D warnings` | PASS |
 | `bun install --frozen-lockfile` | PASS — no changes |
 | `bun run lint` | PASS |
@@ -86,6 +101,7 @@ local development polling is explicitly capability-gated.
 | `bun run test` | PASS — 2 tests |
 | `bun run build` | PASS |
 | `bun run tauri build --debug` | PASS — Linux debug executable |
+| `RUST_BACKTRACE=full bun run tauri dev` after runtime fix | PASS — process launched and remained alive; GUI interaction unavailable |
 | Native Windows/macOS desktop smoke tests | NOT RUN — requires native runners |
 | `cargo audit`, `cargo deny`, Gitleaks, Trivy, OSV Scanner | NOT AVAILABLE — not installed |
 
@@ -141,7 +157,7 @@ remove project files, user data, databases, credentials, or unrelated caches.
 
 ## Phase 4 readiness
 
-Phase 4 is implemented on its feature branch and awaits owner review. Phase 5
-should address the encrypted SQLite gate or another roadmap-approved next
-slice; it must preserve the native-vault, default-deny, pause/kill-switch and
-remote-target boundaries.
+Phase 4 remains unmerged on its feature branch and awaits owner review of the
+startup incident. Phase 5 is explicitly blocked. The next roadmap decision
+must preserve the native-vault, default-deny, pause/kill-switch, remote-target
+and real-startup-smoke-test boundaries.

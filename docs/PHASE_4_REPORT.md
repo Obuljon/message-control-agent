@@ -16,6 +16,11 @@ The local `main` branch already contains the reviewed Phase 3 fast-forward at
 `71161ba`. Phase 4 remains on this feature branch and has not been merged or
 pushed.
 
+A post-implementation Linux startup smoke test exposed and then verified a
+critical Tokio-context regression. The fix and evidence are recorded in
+[`docs/RUNTIME_STARTUP_INCIDENT.md`](RUNTIME_STARTUP_INCIDENT.md). Phase 5 is
+blocked until the owner reviews that incident.
+
 ## Architecture and dependency graph
 
 ```text
@@ -130,8 +135,8 @@ Executed successfully:
 
 - `cargo fmt --all`
 - `cargo check --workspace --locked`
-- `cargo test --workspace --locked` — 33 tests: MAX 5, core 8, desktop 2,
-  platform 2, runtime 10, storage 6
+- `cargo test --workspace --locked` — 37 tests: MAX 5, core 8, desktop 3,
+  platform 2, runtime 13, storage 6
 - `bun run lint`
 - `bun run typecheck`
 - `git diff --check`
@@ -142,13 +147,17 @@ production inbound denial, synthetic update normalization, cursor handling,
 malformed update rejection, outbox scope mismatch and all previous Phase 1–3
 regressions. No test uses a real credential, HTTP request, account or message.
 
-Not executed or unavailable:
+Also executed successfully:
 
-- `cargo clippy --workspace --all-targets --locked -- -D warnings` — PASS
+- `cargo clippy --workspace --all-targets --locked -- -D warnings`
 - `bun run test` — PASS (2 tests), `bun run build` — PASS, and `bun run tauri
   build --debug` — PASS (Linux executable)
 - `bun install --frozen-lockfile` — PASS (no changes)
-- `git diff --check` — PASS
+- `RUST_BACKTRACE=full bun run tauri dev` — PASS at process-launch level after
+  the startup fix; the process remained alive without the panic
+
+Not executed or unavailable:
+
 - Windows, macOS and Linux native credential-vault/desktop smoke tests — no
   native runners in this session
 - `cargo audit`, `cargo deny`, Gitleaks, Trivy and OSV Scanner — unavailable
@@ -170,7 +179,9 @@ not suitable for real personal message persistence.
 
 ## Phase 5 readiness
 
-Phase 4 is ready for owner review, not merge. The next safe roadmap slice is
-the encrypted SQLite gate and/or the scheduler only after the owner selects the
-roadmap priority. Production MAX inbound delivery, real personal data and
+Phase 4 is ready for owner review, not merge. The visible window, tray,
+pause/resume, emergency-stop, close-to-tray and GUI quit interactions could not
+be verified because no native GUI surface was available. The next roadmap
+slice is blocked until the owner reviews the startup incident and native GUI
+verification gap. Production MAX inbound delivery, real personal data and
 external AI remain blocked until their separate security and policy reviews.

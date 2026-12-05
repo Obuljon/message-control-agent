@@ -41,6 +41,9 @@ security result.
 - Required gates are formatting, Rust lint, Rust tests, locked dependency check,
   frontend lint/typecheck/tests/build, dependency/security checks and documented
   Tauri packaging/manual smoke tests where the runner supports them.
+- Any change to desktop initialization, lifecycle, IPC or background runtime
+  must include a real application startup smoke test. A successful build is not
+  a substitute; unavailable GUI interaction must be reported as a blocker.
 - PR CI uses no production credentials. Live integration checks are opt-in,
   separately authorized and never part of default CI.
 - Report each command and platform separately. A skipped runner is not a pass.
