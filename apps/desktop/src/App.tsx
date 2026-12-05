@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
-import { invoke } from "@tauri-apps/api/core";
 import { StatusCard } from "./components/StatusCard";
+import { getRuntimeSettings, getRuntimeStatus, setAutostart, setRuntimeSettings, updateRuntimeStatus } from "./lib/runtime";
 import { fallbackStatus, type RuntimeSettings, type RuntimeStatus } from "./lib/status";
 
 function App() {
@@ -12,23 +12,22 @@ function App() {
   });
 
   useEffect(() => {
-    void invoke<RuntimeStatus>("get_runtime_status")
+    void getRuntimeStatus()
       .then(setStatus)
       .catch(() => {
         // Browser previews do not expose Tauri IPC; the safe fallback is intentional.
       });
-    void invoke<RuntimeSettings>("get_runtime_settings").then(setSettings).catch(() => undefined);
+    void getRuntimeSettings().then(setSettings).catch(() => undefined);
   }, []);
 
   const updateSetting = (next: RuntimeSettings) => {
     setSettings(next);
-    const command = next.autostart_enabled !== settings.autostart_enabled ? "set_autostart" : "set_runtime_settings";
-    const args = command === "set_autostart" ? { enabled: next.autostart_enabled } : { settings: next };
-    void invoke<RuntimeSettings>(command, args).then(setSettings).catch(() => setSettings(settings));
+    const update = next.autostart_enabled !== settings.autostart_enabled ? setAutostart(next.autostart_enabled) : setRuntimeSettings(next);
+    void update.then(setSettings).catch(() => setSettings(settings));
   };
 
   const updateStatus = (command: "pause_automation" | "resume_automation" | "emergency_stop" | "reset_emergency_stop") => {
-    void invoke<RuntimeStatus>(command).then(setStatus).catch(() => undefined);
+    void updateRuntimeStatus(command).then(setStatus).catch(() => undefined);
   };
 
   return (

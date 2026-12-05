@@ -41,7 +41,10 @@ impl AppRuntime {
     }
 
     fn status(&self) -> RuntimeStatus {
-        self.service.status()
+        let mut status = self.service.status();
+        status.background_active =
+            self.background.as_ref().map(|background| background.health().active).unwrap_or(false);
+        status
     }
     fn persist_state(&self) -> Result<(), String> {
         persist_state(
@@ -74,6 +77,16 @@ fn persist_state(path: &PathBuf, state: &PersistedRuntimeState) -> Result<(), St
         .map_err(|_| "settings could not be serialized".to_owned())?;
     fs::write(&temporary, contents).map_err(|_| "settings could not be written".to_owned())?;
     fs::rename(&temporary, path).map_err(|_| "settings could not be committed".to_owned())
+}
+
+fn validate_settings_update(
+    current: &RuntimeSettings,
+    requested: &RuntimeSettings,
+) -> Result<(), String> {
+    if current.autostart_enabled != requested.autostart_enabled {
+        return Err("autostart must be changed through the autostart command".to_owned());
+    }
+    Ok(())
 }
 
 fn notify_state(app: &AppHandle, body: &'static str) {
@@ -122,6 +135,7 @@ fn set_runtime_settings(
 ) -> Result<RuntimeSettings, String> {
     let mut runtime = state.lock().map_err(|_| "runtime state is unavailable".to_owned())?;
     let previous = runtime.service.settings();
+    validate_settings_update(&previous, &settings)?;
     runtime.service.set_settings(settings);
     if let Err(error) = runtime.persist_state() {
         runtime.service.set_settings(previous);
@@ -204,10 +218,19 @@ fn set_autostart(
         manager.disable().map_err(|_| "autostart could not be disabled".to_owned())?;
     }
     let mut runtime = state.lock().map_err(|_| "runtime state is unavailable".to_owned())?;
-    let mut settings = runtime.service.settings();
+    let previous = runtime.service.settings();
+    let mut settings = previous.clone();
     settings.autostart_enabled = enabled;
     runtime.service.set_settings(settings);
-    runtime.persist_state()?;
+    if let Err(error) = runtime.persist_state() {
+        runtime.service.set_settings(previous.clone());
+        let rollback =
+            if previous.autostart_enabled { manager.enable() } else { manager.disable() };
+        if rollback.is_err() {
+            return Err("autostart and runtime settings could not be rolled back".to_owned());
+        }
+        return Err(error);
+    }
     Ok(runtime.service.settings())
 }
 
@@ -340,5 +363,13 @@ mod tests {
         assert!(state.settings.autostart_enabled);
         assert!(!state.settings.close_to_tray);
         assert!(!state.automation_paused);
+    }
+
+    #[test]
+    fn generic_settings_update_cannot_desynchronize_autostart() {
+        let current = RuntimeSettings::default();
+        let requested = RuntimeSettings { autostart_enabled: true, ..current.clone() };
+
+        assert!(validate_settings_update(&current, &requested).is_err());
     }
 }
