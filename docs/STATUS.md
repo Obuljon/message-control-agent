@@ -53,7 +53,9 @@ background supervisor. It adds typed startup errors, readiness state and
 outside-context, inside-context, cancellation, repeated-shutdown and desktop
 supervisor-ownership tests. The post-fix process-launch smoke test reached the
 desktop executable and remained alive without the panic. GUI interaction could
-not be verified because no native app surface was available.
+not be verified because no native app surface was available. The final run also
+emitted two GTK scale-factor critical warnings without terminating; these
+remain a native desktop-environment follow-up.
 
 ## Database schema
 

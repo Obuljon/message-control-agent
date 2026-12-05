@@ -54,6 +54,10 @@ background host` as the commit that introduced the direct `tokio::spawn` call.
 setup path that invoked it during real desktop startup. The failure was not
 introduced by Phase 4 credential or MAX code.
 
+The committed remediation is `5a3fabf fix(runtime): initialize background
+supervisor within managed async context`, followed by
+`cd56881 fix(runtime): reject duplicate background supervisor start`.
+
 ## Architectural fix
 
 The runtime remains Tauri-independent. `wall-e-runtime` now exposes:
@@ -113,8 +117,11 @@ Running `/.../target/debug/wall-e-desktop`
 ```
 
 The process remained alive for the observation window and emitted no startup
-panic. It was then stopped from the terminal. This verifies that the previous
-startup panic is gone at process-launch level.
+panic. The final run emitted two GTK `gtk_widget_get_scale_factor` critical
+warnings in this limited desktop environment, but the process did not exit.
+It was then stopped from the terminal. This verifies that the previous Tokio
+startup panic is gone at process-launch level, while the GTK warnings remain a
+native desktop-environment follow-up.
 
 The GUI automation surface reported no native applications and could not
 enumerate the WALL-E window. Therefore the following are **not claimed as
