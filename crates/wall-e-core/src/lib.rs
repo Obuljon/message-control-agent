@@ -2,6 +2,7 @@
 //!
 //! UI-independent domain contracts for WALL-E.
 
+pub mod credentials;
 pub mod error;
 pub mod events;
 pub mod ids;
@@ -10,6 +11,7 @@ pub mod policy;
 pub mod ports;
 pub mod value_objects;
 
+pub use credentials::{CredentialError, CredentialKey, CredentialStore, SecretValue};
 pub use error::{DomainError, DomainResult, PortError, PortResult};
 pub use events::{EventDisposition, InboundEvent, InboundMessageRecord, SyncCursor};
 pub use ids::*;

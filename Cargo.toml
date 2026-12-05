@@ -4,6 +4,8 @@ members = [
     "crates/wall-e-core",
     "crates/wall-e-runtime",
     "crates/wall-e-storage",
+    "crates/wall-e-platform",
+    "adapters/max",
 ]
 resolver = "2"
 
@@ -20,7 +22,10 @@ thiserror = "2.0"
 time = { version = "0.3", features = ["formatting", "parsing", "serde"] }
 tokio = { version = "1.0", features = ["macros", "rt-multi-thread", "sync", "time"] }
 tokio-util = { version = "0.7", features = ["rt"] }
+zeroize = "1.8"
+keyring = "4.2"
 sqlx = { version = "0.8", default-features = false, features = ["sqlite", "runtime-tokio-rustls", "migrate", "macros"] }
 wall-e-core = { path = "crates/wall-e-core" }
 wall-e-runtime = { path = "crates/wall-e-runtime" }
 wall-e-storage = { path = "crates/wall-e-storage" }
+wall-e-platform = { path = "crates/wall-e-platform" }

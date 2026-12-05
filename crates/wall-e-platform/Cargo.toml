@@ -1,0 +1,10 @@
+[package]
+name = "wall-e-platform"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+keyring.workspace = true
+wall-e-core.workspace = true
+
