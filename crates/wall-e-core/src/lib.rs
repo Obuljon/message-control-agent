@@ -1,18 +1,29 @@
 //! Shared, UI-independent contracts for WALL-E.
 //!
-//! Phase 0 intentionally keeps this crate small. It establishes a stable boundary
-//! where normalized identifiers, events, policies and errors can be added without
-//! coupling business logic to Tauri or the web frontend.
+//! UI-independent domain contracts for WALL-E.
 
-use serde::{Deserialize, Serialize};
+pub mod error;
+pub mod events;
+pub mod ids;
+pub mod models;
+pub mod policy;
+pub mod ports;
+pub mod value_objects;
 
-#[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
+pub use error::{DomainError, DomainResult, PortError, PortResult};
+pub use events::{EventDisposition, InboundEvent, InboundMessageRecord, SyncCursor};
+pub use ids::*;
+pub use models::*;
+pub use policy::*;
+pub use value_objects::{DisplayName, MessageBody, TimeZoneId, UtcTimestamp};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RuntimeMode {
     MockOnly,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
 pub struct RuntimeStatus {
     pub phase: String,
     pub mode: RuntimeMode,
@@ -25,14 +36,12 @@ pub struct RuntimeStatus {
 impl Default for RuntimeStatus {
     fn default() -> Self {
         Self {
-            phase: "Phase 0 — Foundation".to_owned(),
+            phase: "Phase 1 — Core and storage".to_owned(),
             mode: RuntimeMode::MockOnly,
             automation_paused: true,
             active_accounts: 0,
             active_tasks: 0,
-            message:
-                "Mock-only foundation; no accounts, network calls, or automated sends are enabled."
-                    .to_owned(),
+            message: "Core and storage are implemented with synthetic tests only; no live integrations are enabled.".to_owned(),
         }
     }
 }
@@ -42,7 +51,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn default_status_is_fail_closed() {
+    fn default_status_remains_fail_closed() {
         let status = RuntimeStatus::default();
 
         assert_eq!(status.mode, RuntimeMode::MockOnly);
