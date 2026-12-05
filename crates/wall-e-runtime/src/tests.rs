@@ -5,7 +5,7 @@ use serde_json::json;
 use wall_e_core::events::{EventDisposition, InboundEvent};
 use wall_e_core::models::{
     Account, AccountKind, AccountState, Capabilities, Chat, ChatKind, ConsentStatus, OutboxItem,
-    Platform,
+    Platform, RemoteTarget,
 };
 use wall_e_core::policy::{AutomationOperation, ChatPolicy, PermissionRequest, TargetScope};
 use wall_e_core::ports::OutboxRepository;
@@ -64,6 +64,7 @@ fn authorized_send() -> (ChatPolicy, AuthorizedSend) {
         account_id: target.account_id.clone(),
         chat_id: target.chat_id.clone(),
         recipient_id: target.recipient_id.clone(),
+        remote_target: RemoteTarget::Chat(RemoteId::new("remote-chat").unwrap()),
         body: MessageBody::new("Synthetic send").unwrap(),
         outbox: item,
         permission: PermissionRequest {
@@ -140,6 +141,12 @@ async fn authorized_send_persists_intent_and_never_sends_when_denied() {
     mismatched.chat_id = ChatId::new("other-chat").unwrap();
     assert!(matches!(
         send_authorized(&outbox, &mock, &policy, &mismatched).await,
+        Err(SendError::ScopeMismatch)
+    ));
+    let mut mismatched_outbox = request.clone();
+    mismatched_outbox.outbox.account_id = AccountId::new("other-account").unwrap();
+    assert!(matches!(
+        send_authorized(&outbox, &mock, &policy, &mismatched_outbox).await,
         Err(SendError::ScopeMismatch)
     ));
 }

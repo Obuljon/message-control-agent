@@ -2,7 +2,7 @@ use thiserror::Error;
 use wall_e_core::OutboxItem;
 use wall_e_core::events::{InboundEvent, SyncCursor};
 use wall_e_core::ids::{AccountId, ChatId, Cursor, IdentityId};
-use wall_e_core::models::{Platform, UnifiedMessage};
+use wall_e_core::models::{Platform, RemoteTarget, UnifiedMessage};
 use wall_e_core::policy::PermissionRequest;
 use wall_e_core::value_objects::MessageBody;
 
@@ -42,6 +42,14 @@ pub enum AdapterError {
     Cancelled,
     #[error("adapter queue is full")]
     QueueFull,
+    #[error("adapter request was rate limited")]
+    RateLimited { retry_after_seconds: Option<u64> },
+    #[error("adapter network request failed")]
+    Network,
+    #[error("adapter response was invalid")]
+    InvalidResponse,
+    #[error("adapter permission was denied")]
+    PermissionDenied,
     #[error("delivery outcome is unknown; resend is unsafe")]
     UnknownDelivery,
     #[error("adapter failure")]
@@ -60,6 +68,7 @@ pub struct AuthorizedSend {
     pub account_id: AccountId,
     pub chat_id: ChatId,
     pub recipient_id: IdentityId,
+    pub remote_target: RemoteTarget,
     pub body: MessageBody,
     pub outbox: OutboxItem,
     pub permission: PermissionRequest,

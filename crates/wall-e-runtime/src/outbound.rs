@@ -24,6 +24,8 @@ pub async fn send_authorized<O: OutboxRepository>(
     if request.permission.target.account_id != request.account_id
         || request.permission.target.chat_id != request.chat_id
         || request.permission.target.recipient_id != request.recipient_id
+        || request.outbox.account_id != request.account_id
+        || request.outbox.chat_id != request.chat_id
     {
         return Err(SendError::ScopeMismatch);
     }

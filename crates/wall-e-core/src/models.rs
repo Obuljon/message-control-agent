@@ -80,6 +80,16 @@ pub struct Chat {
     pub updated_at: UtcTimestamp,
 }
 
+/// The remote destination selected by an authorized outbound operation.
+///
+/// Internal account/chat/identity identifiers are deliberately not reused as
+/// platform identifiers. Adapters must receive an explicit remote target.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RemoteTarget {
+    User(RemoteId),
+    Chat(RemoteId),
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Contact {
     pub id: ContactId,
