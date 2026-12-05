@@ -1,0 +1,19 @@
+[package]
+name = "wall-e-desktop"
+version.workspace = true
+description = "WALL-E desktop application"
+authors = ["WALL-E contributors"]
+edition.workspace = true
+rust-version.workspace = true
+
+[lib]
+name = "wall_e_desktop_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+wall-e-core.workspace = true
+wall-e-runtime.workspace = true

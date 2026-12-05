@@ -1,0 +1,68 @@
+import { useEffect, useState } from "react";
+import { invoke } from "@tauri-apps/api/core";
+import { StatusCard } from "./components/StatusCard";
+import { fallbackStatus, type RuntimeStatus } from "./lib/status";
+
+function App() {
+  const [status, setStatus] = useState<RuntimeStatus>(fallbackStatus);
+
+  useEffect(() => {
+    void invoke<RuntimeStatus>("get_runtime_status")
+      .then(setStatus)
+      .catch(() => {
+        // Browser previews do not expose Tauri IPC; the safe fallback is intentional.
+      });
+  }, []);
+
+  return (
+    <main className="min-h-screen px-6 py-10 text-slate-100 sm:px-10 lg:px-16">
+      <div className="mx-auto max-w-5xl">
+        <header className="mb-10 flex flex-col gap-5 sm:flex-row sm:items-end sm:justify-between">
+          <div>
+            <p className="text-sm font-semibold uppercase tracking-[0.35em] text-cyan-300">WALL-E</p>
+            <h1 className="mt-3 text-4xl font-semibold tracking-tight text-white sm:text-5xl">
+              Communication automation, built locally.
+            </h1>
+            <p className="mt-4 max-w-2xl text-base leading-7 text-slate-300">
+              A transparent foundation for user-approved workflows across eligible messaging platforms.
+            </p>
+          </div>
+          <div className="rounded-full border border-emerald-400/25 bg-emerald-400/10 px-4 py-2 text-sm text-emerald-200">
+            No live integrations enabled
+          </div>
+        </header>
+
+        <StatusCard status={status} />
+
+        <section className="mt-6 grid gap-6 md:grid-cols-2">
+          <InfoCard
+            eyebrow="Architecture"
+            title="Rust owns the decisions"
+            body="The Tauri shell presents status through a narrow IPC boundary. Future storage, scheduling, permissions, AI and adapters stay in Rust modules."
+          />
+          <InfoCard
+            eyebrow="Safety posture"
+            title="Fail closed by default"
+            body="Phase 0 has no credentials, network clients, real accounts, automated sends or external AI calls. Mock behavior comes first."
+          />
+        </section>
+
+        <footer className="mt-10 border-t border-slate-800 pt-5 text-sm text-slate-500">
+          Phase 0 foundation · Windows · macOS · Linux · English / Uzbek / Russian planned
+        </footer>
+      </div>
+    </main>
+  );
+}
+
+function InfoCard({ eyebrow, title, body }: { eyebrow: string; title: string; body: string }) {
+  return (
+    <article className="rounded-2xl border border-slate-800 bg-slate-900/50 p-6">
+      <p className="text-xs font-semibold uppercase tracking-[0.24em] text-slate-500">{eyebrow}</p>
+      <h2 className="mt-3 text-xl font-semibold text-white">{title}</h2>
+      <p className="mt-3 text-sm leading-6 text-slate-300">{body}</p>
+    </article>
+  );
+}
+
+export default App;
