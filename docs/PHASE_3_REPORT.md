@@ -135,9 +135,14 @@ policy reviews remain open.
 ## Git history and working tree
 
 Phase 2 finalization was fast-forwarded into local `main` at `c3a2c5f`. Phase 3
-commits are intentionally kept on this feature branch and will be recorded as
-small Conventional Commits after the final gate. No remote push or Phase 3 merge
-will be performed in this phase.
+was recorded as these atomic Conventional Commits:
+
+- `241e9c5` — `feat(runtime): add lifecycle and cancellable background host`
+- `d7855b4` — `fix(storage): simplify isolation guards`
+- `06ca2a5` — `feat(desktop): add Always Active lifecycle shell`
+- `3434a1b` — `docs: finalize Phase 3 review`
+
+The branch remains unmerged and nothing was pushed remotely.
 
 ## Phase 4 readiness
 
