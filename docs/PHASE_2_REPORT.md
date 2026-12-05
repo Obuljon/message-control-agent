@@ -4,6 +4,15 @@ Date: 2026-12-06
 Branch: `feat/phase-2-messenger-engine`  
 Base: finalized Phase 1 `821cd35`
 
+Commits:
+
+```text
+dc9ba31 docs: record Phase 2 engine report
+092c6bc feat(core): expose Phase 2 runtime status
+4f1878e test(runtime): verify storage-backed inbound processing
+5e14cae feat(runtime): add mock-first messenger engine
+```
+
 ## Result
 
 Phase 2 is implemented locally and remains pending owner review. The engine is

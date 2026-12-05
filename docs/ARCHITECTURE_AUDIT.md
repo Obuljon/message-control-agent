@@ -13,10 +13,20 @@ Phase 1 scope. Dependency direction remains inward and account/chat/recipient
 isolation is enforced by repository checks and composite SQLite foreign keys.
 Windows and macOS native CI remain unverified.
 
-The final review covered commits `0b15e42`, `89d8cad`, `b298b1b` and `cd55aed`.
+The final Phase 1 review covered commits `0b15e42`, `89d8cad`, `b298b1b`,
+`cd55aed` and the final regression commit `821cd35`.
 The latest commit adds idempotent outbox and audit ports; regression coverage
 proves duplicate enqueue is a no-op. Policy tests cover stale generations, wrong
 recipients, default denial and unknown platform capabilities.
+
+## Phase 2 review
+
+The Phase 2 review found no critical or high-severity defects in the mock-only
+engine. Adapter objects are substituted through an object-safe port; the core
+remains free of runtime and adapter dependencies; account-scoped connection
+state, bounded queues, cancellation propagation and exact outbound scope checks
+are covered by runtime tests. Live platform policy and credential reviews are
+correctly still open.
 
 ## Findings
 
