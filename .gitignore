@@ -1,0 +1,39 @@
+# Rust
+/target/
+**/target/
+
+# Frontend dependencies and build output
+node_modules/
+apps/desktop/node_modules/
+apps/desktop/dist/
+
+# Tauri generated artifacts and local signing material
+apps/desktop/src-tauri/target/
+apps/desktop/src-tauri/gen/
+*.key
+*.key.pub
+
+# Local environment and OS/editor files
+.env
+.env.*
+!.env.example
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+
+# Secrets, credentials, sessions and local private data
+*.pem
+*.p12
+*.pfx
+*.key
+*.crt
+*.session
+*.token
+*.sqlite
+*.sqlite3
+*.db
+
+# Test and coverage output
+coverage/
+*.log

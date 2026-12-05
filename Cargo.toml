@@ -1,0 +1,17 @@
+[workspace]
+members = [
+    "apps/desktop/src-tauri",
+    "crates/wall-e-core",
+    "crates/wall-e-runtime",
+]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+
+[workspace.dependencies]
+serde = { version = "1.0", features = ["derive"] }
+wall-e-core = { path = "crates/wall-e-core" }
+wall-e-runtime = { path = "crates/wall-e-runtime" }
