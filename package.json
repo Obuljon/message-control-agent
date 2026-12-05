@@ -1,0 +1,16 @@
+{
+  "name": "wall-e",
+  "private": true,
+  "workspaces": [
+    "apps/desktop"
+  ],
+  "packageManager": "bun@1.3.14",
+  "scripts": {
+    "dev": "bun --cwd apps/desktop dev",
+    "build": "bun --cwd apps/desktop build",
+    "lint": "bun --cwd apps/desktop lint",
+    "typecheck": "bun --cwd apps/desktop typecheck",
+    "test": "bun --cwd apps/desktop test",
+    "tauri": "bun --cwd apps/desktop tauri"
+  }
+}
