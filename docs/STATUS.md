@@ -32,7 +32,8 @@
 - Expanded the ADR set to document standards, skill policy and Git/release
   workflow; existing ADRs now include alternatives and consequences.
 - Renamed the existing local branch from `master` to `main` after owner
-  authorization. The repository has no commits and no confirmed remote yet.
+  authorization. Finalization produced eight local atomic commits; no remote is
+  configured or confirmed.
 - Removed unused direct Rust dependencies from the Phase 0 manifests without
   changing application behavior.
 - Added `docs/ARCHITECTURE_AUDIT.md` and the reviewable `docs/PHASE_1_PLAN.md`.
@@ -44,7 +45,7 @@
 | Official skill initializer | PASS — four project skill directories created |
 | Official skill validator | PASS — 4 of 4 skills valid |
 | Existing application checks | PASS — full locked verification rerun after manifest cleanup |
-| Git history inspection | PASS — no commits before finalization commit creation |
+| Git history inspection | PASS — 8 local commits on `main`; no remote |
 | Secret-ignore review | PASS — secrets, sessions and local databases ignored |
 
 ## Changes made
@@ -103,6 +104,7 @@ WebKitGTK 4.1 prerequisites. See [ENVIRONMENT.md](ENVIRONMENT.md).
 - Finalization commits are owner-authorized locally; remote creation and pushing
   remain prohibited. Phase 1 implementation still requires explicit owner
   approval after this report.
+- Native Windows/macOS CI is configured but has not run in this repository.
 - Tauri window/tray/autostart behavior is intentionally deferred to Phase 3.
 - SQLite encryption, OS keyring integration, signing, licensing and product
   branding remain unresolved release gates.

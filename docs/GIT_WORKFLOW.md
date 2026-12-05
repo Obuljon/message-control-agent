@@ -5,9 +5,9 @@ Status: required workflow, prepared during Phase -1 on 2026-12-06.
 ## Repository state
 
 The repository already contains a Git directory and now uses `main` as its
-primary local branch. At finalization time it has no commits and no configured
-remote confirmed by this preparation pass. Do not rewrite history or push
-without explicit owner authorization.
+primary local branch. The Phase -1/Phase 0 finalization history is local and
+reviewable; no remote is configured or confirmed by this preparation pass. Do
+not rewrite history or push without explicit owner authorization.
 
 ## Branches
 
