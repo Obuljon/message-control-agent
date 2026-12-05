@@ -151,4 +151,31 @@ mod tests {
 
         assert!(policy.authorize(&request).is_err());
     }
+
+    #[test]
+    fn policy_rejects_stale_generation_and_unknown_capability() {
+        let timestamp = crate::UtcTimestamp::parse("2026-12-06T00:00:00Z").unwrap();
+        let mut policy = ChatPolicy::default_denied(target(), timestamp);
+        policy.enabled = true;
+        policy.consent_status = ConsentStatus::Granted;
+        policy.allowed_operations.insert(AutomationOperation::AutomatedSend);
+
+        let stale = PermissionRequest {
+            target: policy.target.clone(),
+            operation: AutomationOperation::AutomatedSend,
+            expected_generation: 1,
+            platform_capability: true,
+        };
+        assert!(matches!(
+            policy.authorize(&stale),
+            Err(DomainError::PermissionDenied { reason: "policy generation is stale" })
+        ));
+
+        let unknown_capability =
+            PermissionRequest { expected_generation: 0, platform_capability: false, ..stale };
+        assert!(matches!(
+            policy.authorize(&unknown_capability),
+            Err(DomainError::PermissionDenied { reason: "platform capability is not verified" })
+        ));
+    }
 }

@@ -1,10 +1,10 @@
 # Implementation status
 
-- State: PHASE_1_COMPLETE_PENDING_OWNER_REVIEW
+- State: PHASE_1_FINALIZED_PENDING_MAIN_FAST_FORWARD
 - Date: 2026-12-06
 - Branch: `feat/phase-1-core-storage`
 - Baseline: `3a71c7b`
-- Current milestone: Phase 1 — Core and storage
+- Current milestone: Phase 1 — Core and storage finalization
 
 ## Completed
 
@@ -32,7 +32,7 @@ busy timeout. Account/chat composite constraints prevent cross-account rows.
 | `cargo fmt --all` | PASS |
 | `cargo check --workspace --locked` | PASS |
 | `cargo clippy --workspace --all-targets --locked -- -D warnings` | PASS |
-| `cargo test -p wall-e-core` | PASS — 5 tests |
+| `cargo test -p wall-e-core` | PASS — 6 tests |
 | `cargo check -p wall-e-storage` | PASS |
 | `cargo test -p wall-e-storage` | PASS — 6 integration tests |
 | `cargo test --workspace --locked` | PASS — all workspace tests |
@@ -64,7 +64,8 @@ signing and live adapter policy review remain open release decisions.
   concerns; this phase provides their schema and the outbox/audit persistence
   boundary only.
 - `cargo audit`, `cargo deny`, gitleaks, Trivy and OSV Scanner are not installed.
-- Phase 2 requires owner review; no remote push or merge was performed.
+- Phase 2 requires owner review; finalization is being fast-forwarded locally
+  to `main`; no remote push was performed.
 
 ## Proposed Phase 2 plan
 

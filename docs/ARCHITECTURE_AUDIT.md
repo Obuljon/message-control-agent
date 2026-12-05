@@ -1,16 +1,22 @@
 # Architecture audit
 
-Status: updated after Phase 1 core/storage review on 2026-12-06.
+Status: updated after Phase 1 core/storage review, including `cd55aed`, on
+2026-12-06.
 
 Scope: the Phase 0 desktop foundation plus Phase 1 core contracts, policy
 boundary, SQLx SQLite adapter, migrations and synthetic integration tests.
 
 ## Summary
 
-No critical or high-severity architecture defects were found in the current
-mock-only foundation. The dependency direction is inward and the current code is
-small enough to remain readable. Phase 0 is locally complete after verification;
+No critical or high-severity architecture defects were found in the implemented
+Phase 1 scope. Dependency direction remains inward and account/chat/recipient
+isolation is enforced by repository checks and composite SQLite foreign keys.
 Windows and macOS native CI remain unverified.
+
+The final review covered commits `0b15e42`, `89d8cad`, `b298b1b` and `cd55aed`.
+The latest commit adds idempotent outbox and audit ports; regression coverage
+proves duplicate enqueue is a no-op. Policy tests cover stale generations, wrong
+recipients, default denial and unknown platform capabilities.
 
 ## Findings
 
