@@ -1,10 +1,9 @@
 # Architecture audit
 
-Status: completed during Phase -1/Phase 0 finalization on 2026-12-06.
+Status: updated after Phase 1 core/storage review on 2026-12-06.
 
-Scope: the existing Phase 0 Rust workspace, Tauri shell, React/TypeScript
-frontend, capabilities, CI workflow, manifests and generated desktop assets.
-No application behavior was redesigned and no Phase 1 code was implemented.
+Scope: the Phase 0 desktop foundation plus Phase 1 core contracts, policy
+boundary, SQLx SQLite adapter, migrations and synthetic integration tests.
 
 ## Summary
 

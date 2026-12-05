@@ -1,6 +1,7 @@
 # Phase 1 implementation plan — Core and storage
 
-Status: proposed; Phase 1 is not started. This plan is intentionally limited to
+Status: implemented locally on `feat/phase-1-core-storage`; Phase 1 remains
+pending owner review. This plan is intentionally limited to
 the roadmap's Core/storage milestone. No implementation work is authorized by
 this document.
 

@@ -50,23 +50,12 @@ pub enum ChatKind {
     Unknown,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Capabilities {
     pub inbound_updates: bool,
     pub outbound_text: bool,
     pub permitted_history: bool,
     pub ai_processing: bool,
-}
-
-impl Default for Capabilities {
-    fn default() -> Self {
-        Self {
-            inbound_updates: false,
-            outbound_text: false,
-            permitted_history: false,
-            ai_processing: false,
-        }
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
