@@ -18,6 +18,10 @@ export function StatusCard({ status }: StatusCardProps) {
         </span>
       </div>
       <p className="mt-4 max-w-2xl text-sm leading-6 text-slate-300">{status.message}</p>
+      <p className="mt-2 text-xs uppercase tracking-wider text-slate-500">
+        State: {status.runtime_state.replaceAll("_", " ")} · {status.background_active ? "background active" : "background stopped"}
+        {status.emergency_stop ? " · emergency stop" : ""}
+      </p>
       <div className="mt-6 grid gap-3 sm:grid-cols-3">
         <Metric label="Automation" value={status.automation_paused ? "Paused" : "Ready"} />
         <Metric label="Accounts" value={String(status.active_accounts)} />

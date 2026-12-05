@@ -1,10 +1,15 @@
 import { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { StatusCard } from "./components/StatusCard";
-import { fallbackStatus, type RuntimeStatus } from "./lib/status";
+import { fallbackStatus, type RuntimeSettings, type RuntimeStatus } from "./lib/status";
 
 function App() {
   const [status, setStatus] = useState<RuntimeStatus>(fallbackStatus);
+  const [settings, setSettings] = useState<RuntimeSettings>({
+    autostart_enabled: false,
+    close_to_tray: true,
+    notifications_enabled: true,
+  });
 
   useEffect(() => {
     void invoke<RuntimeStatus>("get_runtime_status")
@@ -12,7 +17,19 @@ function App() {
       .catch(() => {
         // Browser previews do not expose Tauri IPC; the safe fallback is intentional.
       });
+    void invoke<RuntimeSettings>("get_runtime_settings").then(setSettings).catch(() => undefined);
   }, []);
+
+  const updateSetting = (next: RuntimeSettings) => {
+    setSettings(next);
+    const command = next.autostart_enabled !== settings.autostart_enabled ? "set_autostart" : "set_runtime_settings";
+    const args = command === "set_autostart" ? { enabled: next.autostart_enabled } : { settings: next };
+    void invoke<RuntimeSettings>(command, args).then(setSettings).catch(() => setSettings(settings));
+  };
+
+  const updateStatus = (command: "pause_automation" | "resume_automation" | "emergency_stop" | "reset_emergency_stop") => {
+    void invoke<RuntimeStatus>(command).then(setStatus).catch(() => undefined);
+  };
 
   return (
     <main className="min-h-screen px-6 py-10 text-slate-100 sm:px-10 lg:px-16">
@@ -34,6 +51,35 @@ function App() {
 
         <StatusCard status={status} />
 
+        <section className="mt-6 rounded-2xl border border-slate-800 bg-slate-900/70 p-6">
+          <div className="flex flex-wrap items-center justify-between gap-4">
+            <div>
+              <p className="text-xs font-semibold uppercase tracking-[0.24em] text-cyan-300">Runtime controls</p>
+              <h2 className="mt-2 text-xl font-semibold text-white">Always Active settings</h2>
+              <p className="mt-2 text-sm text-slate-400">Rust owns lifecycle state; these controls are explicit and reversible.</p>
+            </div>
+            <div className="flex flex-wrap gap-3">
+              <button className="rounded-lg bg-cyan-400 px-4 py-2 text-sm font-semibold text-slate-950" onClick={() => updateStatus(status.automation_paused ? "resume_automation" : "pause_automation")}>
+                {status.automation_paused ? "Resume" : "Pause"}
+              </button>
+              {status.emergency_stop ? (
+                <button className="rounded-lg border border-amber-400/60 px-4 py-2 text-sm font-semibold text-amber-200" onClick={() => updateStatus("reset_emergency_stop")}>
+                  Reset emergency stop
+                </button>
+              ) : (
+                <button className="rounded-lg border border-rose-400/60 px-4 py-2 text-sm font-semibold text-rose-200" onClick={() => updateStatus("emergency_stop")}>
+                  Emergency stop
+                </button>
+              )}
+            </div>
+          </div>
+          <div className="mt-5 grid gap-3 sm:grid-cols-3">
+            <Toggle label="Start with user session" checked={settings.autostart_enabled} onChange={(checked) => updateSetting({ ...settings, autostart_enabled: checked })} />
+            <Toggle label="Close to tray" checked={settings.close_to_tray} onChange={(checked) => updateSetting({ ...settings, close_to_tray: checked })} />
+            <Toggle label="Status notifications" checked={settings.notifications_enabled} onChange={(checked) => updateSetting({ ...settings, notifications_enabled: checked })} />
+          </div>
+        </section>
+
         <section className="mt-6 grid gap-6 md:grid-cols-2">
           <InfoCard
             eyebrow="Architecture"
@@ -48,10 +94,19 @@ function App() {
         </section>
 
         <footer className="mt-10 border-t border-slate-800 pt-5 text-sm text-slate-500">
-          Phase 0 foundation · Windows · macOS · Linux · English / Uzbek / Russian planned
+          Phase 3 mock runtime · Windows · macOS · Linux · English / Uzbek / Russian planned
         </footer>
       </div>
     </main>
+  );
+}
+
+function Toggle({ label, checked, onChange }: { label: string; checked: boolean; onChange: (checked: boolean) => void }) {
+  return (
+    <label className="flex cursor-pointer items-center justify-between gap-3 rounded-xl border border-slate-800 bg-slate-950/60 p-4 text-sm text-slate-200">
+      <span>{label}</span>
+      <input type="checkbox" checked={checked} onChange={(event) => onChange(event.target.checked)} className="h-4 w-4 accent-cyan-300" />
+    </label>
   );
 }
 
