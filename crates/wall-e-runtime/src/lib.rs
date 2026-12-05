@@ -1,7 +1,9 @@
 //! Tokio runtime orchestration for the mock-first messenger engine.
 
 mod adapter;
+mod background;
 mod connection;
+mod lifecycle;
 mod outbound;
 mod supervisor;
 
@@ -11,18 +13,47 @@ pub use adapter::{
     AdapterCapabilities, AdapterError, AuthorizedSend, IncomingUpdate, MessengerAdapter,
     SUPPORTED_PLATFORMS, SendReceipt,
 };
+pub use background::{BackgroundHealth, BackgroundRuntime};
 pub use connection::{AdapterRegistry, ConnectionManager, ConnectionState};
+pub use lifecycle::{LifecycleController, LifecycleError, RuntimeSettings, RuntimeState};
 pub use outbound::{SendError, process_incoming, send_authorized};
 pub use supervisor::RuntimeSupervisor;
 
 #[derive(Debug, Default)]
 pub struct RuntimeService {
-    status: wall_e_core::RuntimeStatus,
+    controller: LifecycleController,
 }
 
 impl RuntimeService {
     pub fn status(&self) -> wall_e_core::RuntimeStatus {
-        self.status.clone()
+        self.controller.status()
+    }
+    pub fn settings(&self) -> RuntimeSettings {
+        self.controller.settings()
+    }
+    pub fn set_settings(&mut self, settings: RuntimeSettings) {
+        self.controller.set_settings(settings);
+    }
+    pub fn set_background_active(&mut self, active: bool) {
+        self.controller.set_background_active(active);
+    }
+    pub fn pause(&mut self) -> Result<(), LifecycleError> {
+        self.controller.pause()
+    }
+    pub fn resume(&mut self) -> Result<(), LifecycleError> {
+        self.controller.resume()
+    }
+    pub fn emergency_stop(&mut self) {
+        self.controller.emergency_stop();
+    }
+    pub fn reset_emergency_stop(&mut self) -> Result<(), LifecycleError> {
+        self.controller.reset_emergency_stop()
+    }
+    pub fn begin_shutdown(&mut self) {
+        self.controller.begin_shutdown();
+    }
+    pub fn finish_shutdown(&mut self) {
+        self.controller.finish_shutdown();
     }
 }
 
