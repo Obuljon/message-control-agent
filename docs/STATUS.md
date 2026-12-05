@@ -1,6 +1,6 @@
 # Implementation status
 
-- State: `PHASE_3_IMPLEMENTED_PENDING_OWNER_REVIEW`
+- State: `PHASE_3_FINAL_REVIEW_PASSED_PENDING_LOCAL_MERGE`
 - Date: 2026-12-06
 - Branch: `feat/phase-3-background-runtime`
 - Local `main`: `c3a2c5f` — Phase 2 finalized by fast-forward
@@ -27,6 +27,10 @@ single-instance registration, tray controls, close-to-tray, window restoration
 plugin wiring, status notifications, persistent non-secret runtime state,
 pause/resume, emergency stop and typed Tauri commands. The runtime remains
 Mock-only with no real accounts, live adapters, external AI or automatic sends.
+
+Final review found no critical or high-severity issues. Regression fixes in
+`0b2ee35` prevent autostart/settings desynchronization, project live background
+health into status, and centralize typed frontend runtime commands.
 
 ## Database schema
 
@@ -61,7 +65,7 @@ session credentials or message content are written by Phase 3.
 |---|---|
 | `cargo fmt --all -- --check` | PASS |
 | `cargo check --workspace --locked` | PASS |
-| `cargo test --workspace --locked` | PASS — core 6, desktop 1, runtime 10, storage 6 |
+| `cargo test --workspace --locked` | PASS — core 6, desktop 2, runtime 10, storage 6 |
 | `cargo clippy --workspace --all-targets --locked -- -D warnings` | PASS |
 | `bun install --frozen-lockfile` | PASS — no changes |
 | `bun run lint` | PASS |
@@ -117,8 +121,8 @@ remove project files, user data, databases, credentials, or unrelated caches.
 
 ## Phase 4 readiness
 
-Phase 3 is ready for owner review, not merge. Phase 4 may begin after review
-and native smoke coverage planning. It should add the scheduler using injected
+Phase 3 final review passed and the branch is ready for local fast-forward
+merge. Phase 4 may begin after native smoke coverage planning. It should add the scheduler using injected
 clocks, durable task/run state, lease recovery, duplicate-run prevention,
 missed-run policy and outbox integration while preserving the runtime's
 pause/kill-switch and permission checks.

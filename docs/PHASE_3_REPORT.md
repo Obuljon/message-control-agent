@@ -2,7 +2,7 @@
 
 Date: 2026-12-06
 Branch: `feat/phase-3-background-runtime`
-Status: implemented locally; pending owner review; not merged
+Status: final review passed; ready for local fast-forward merge
 
 ## Phase 2 finalization
 
@@ -24,6 +24,12 @@ built-in tray. React renders state and invokes narrow commands only.
 
 No real messenger account, external AI provider, credential, session, network
 client or automatic send was added.
+
+The final review added a fail-closed guard that prevents generic settings IPC
+from desynchronizing the persisted autostart flag from the OS launcher. Failed
+settings persistence rolls back the in-memory change and attempts to restore
+the launcher state. Runtime status now projects the live owned background-task
+health, and frontend Tauri calls are centralized behind typed helpers.
 
 ## Runtime architecture and dependency graph
 
@@ -104,7 +110,7 @@ respect the persisted notification preference.
 
 - `cargo fmt --all -- --check`: PASS
 - `cargo check --workspace --locked`: PASS
-- `cargo test --workspace --locked`: PASS — core 6, desktop 1, runtime 10,
+- `cargo test --workspace --locked`: PASS — core 6, desktop 2, runtime 10,
   storage 6
 - `cargo clippy --workspace --all-targets --locked -- -D warnings`: PASS
 - `bun install --frozen-lockfile`: PASS, no changes
@@ -141,8 +147,10 @@ was recorded as these atomic Conventional Commits:
 - `d7855b4` — `fix(storage): simplify isolation guards`
 - `06ca2a5` — `feat(desktop): add Always Active lifecycle shell`
 - `3434a1b` — `docs: finalize Phase 3 review`
+- `0b2ee35` — `fix(desktop): harden runtime control boundary`
 
-The branch remains unmerged and nothing was pushed remotely.
+The branch is ready for a local fast-forward merge. Nothing was pushed
+remotely.
 
 ## Phase 4 readiness
 

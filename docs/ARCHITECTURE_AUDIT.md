@@ -61,6 +61,12 @@ shipping privileged frontend APIs.
 The official Tauri plugins currently require Rust 1.94, so the workspace MSRV
 was raised from 1.85 to 1.94 and the installed Rust 1.99 toolchain was checked.
 
+The final Phase 3 regression review in `0b2ee35` found no critical or
+high-severity issues. Generic settings IPC now rejects autostart drift, failed
+settings writes attempt rollback, runtime status reflects the owned task's
+health, and frontend calls use a typed command wrapper. Required Linux gates
+passed again; native Windows/macOS smoke remains explicitly unverified.
+
 ## Findings
 
 ### PASS — dependency direction
