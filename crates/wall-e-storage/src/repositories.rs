@@ -2,10 +2,11 @@ use sqlx::{FromRow, Sqlite, SqlitePool, Transaction};
 
 use wall_e_core::events::{EventDisposition, InboundEvent, SyncCursor};
 use wall_e_core::ids::{AccountId, ChatId};
-use wall_e_core::models::{Account, Chat, UnifiedMessage};
+use wall_e_core::models::{Account, AuditEvent, Chat, OutboxItem, UnifiedMessage};
 use wall_e_core::policy::{ChatPolicy, TargetScope};
 use wall_e_core::ports::{
-    AccountRepository, ChatRepository, EventRepository, MessageRepository, PolicyRepository,
+    AccountRepository, AuditRepository, ChatRepository, EventRepository, MessageRepository,
+    OutboxRepository, PolicyRepository,
 };
 use wall_e_core::value_objects::{DisplayName, MessageBody, UtcTimestamp};
 use wall_e_core::{PortError, PortResult};
@@ -297,6 +298,31 @@ impl PolicyRepository for SqliteRepositories {
         .await
         .map_err(Self::map_db_error)?;
         row.map(TryInto::try_into).transpose()
+    }
+}
+
+#[allow(async_fn_in_trait)]
+impl OutboxRepository for SqliteRepositories {
+    async fn enqueue(&self, item: &OutboxItem) -> PortResult<bool> {
+        ensure_chat_account_with_pool(&self.pool, &item.chat_id, &item.account_id).await?;
+        let result = sqlx::query("INSERT INTO outbox (id, account_id, chat_id, idempotency_key, payload_json, state, attempts, available_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(idempotency_key) DO NOTHING")
+            .bind(item.id.as_str()).bind(item.account_id.as_str()).bind(item.chat_id.as_str())
+            .bind(&item.idempotency_key).bind(serde_json::to_string(&item.payload).map_err(|_| PortError::Internal)?)
+            .bind(&item.state).bind(i64::from(item.attempts)).bind(item.available_at.as_str()).bind(item.created_at.as_str())
+            .execute(&self.pool).await.map_err(Self::map_db_error)?;
+        Ok(result.rows_affected() == 1)
+    }
+}
+
+#[allow(async_fn_in_trait)]
+impl AuditRepository for SqliteRepositories {
+    async fn append(&self, event: &AuditEvent) -> PortResult<()> {
+        sqlx::query("INSERT INTO audit_events (id, account_id, chat_id, action, decision, reason, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)")
+            .bind(event.id.as_str()).bind(event.account_id.as_ref().map(ToString::to_string))
+            .bind(event.chat_id.as_ref().map(ToString::to_string)).bind(&event.action)
+            .bind(&event.decision).bind(event.reason.as_deref()).bind(event.created_at.as_str())
+            .execute(&self.pool).await.map_err(|error| if is_constraint(&error) { PortError::Conflict } else { Self::map_db_error(error) })?;
+        Ok(())
     }
 }
 

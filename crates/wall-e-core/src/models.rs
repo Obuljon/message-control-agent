@@ -4,8 +4,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::ids::{
-    AccountId, ChatId, ConsentId, ContactId, IdentityId, MessageId, ProviderId, RemoteId, TaskId,
-    TaskRunId,
+    AccountId, AuditEventId, ChatId, ConsentId, ContactId, IdentityId, MessageId, OutboxId,
+    ProviderId, RemoteId, TaskId, TaskRunId,
 };
 use crate::value_objects::{DisplayName, MessageBody, TimeZoneId, UtcTimestamp};
 
@@ -209,4 +209,28 @@ pub struct Provider {
     pub credential_ref: Option<String>,
     pub limits: BTreeMap<String, u64>,
     pub enabled: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OutboxItem {
+    pub id: OutboxId,
+    pub account_id: AccountId,
+    pub chat_id: ChatId,
+    pub idempotency_key: String,
+    pub payload: Value,
+    pub state: String,
+    pub attempts: u32,
+    pub available_at: UtcTimestamp,
+    pub created_at: UtcTimestamp,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuditEvent {
+    pub id: AuditEventId,
+    pub account_id: Option<AccountId>,
+    pub chat_id: Option<ChatId>,
+    pub action: String,
+    pub decision: String,
+    pub reason: Option<String>,
+    pub created_at: UtcTimestamp,
 }

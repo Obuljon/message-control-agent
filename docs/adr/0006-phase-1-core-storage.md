@@ -25,12 +25,13 @@ foreign keys and a busy timeout. Composite account/chat constraints and
 
 Inbound event, message and cursor persistence is one transaction. Duplicate
 events return a disposition without replaying side effects. Policies are
-default-deny and load by the exact account/chat/recipient target.
+default-deny and load by the exact account/chat/recipient target. Outbox enqueue
+is idempotent by key and audit records are append-only through typed ports.
 
 ## Consequences
 
 The domain is portable and testable, while SQL and database errors stay in the
 adapter. SQLite is not claimed to be encrypted; keyring integration and
 credential storage remain later release decisions. Synthetic tests prove
-isolation, rollback and duplicate handling. Task/outbox application behavior is
-not implemented until its roadmap ports are introduced.
+isolation, rollback and duplicate handling. Task scheduling and notification
+execution are intentionally deferred to the application/runtime phases.

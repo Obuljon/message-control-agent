@@ -11,8 +11,8 @@
 Phase -1 and Phase 0 were preserved. Phase 1 subphases 1.1–1.10 are implemented
 locally: typed core models and identifiers, value validation, repository ports,
 typed errors, normalized inbound events, default-deny policies, SQLx SQLite
-infrastructure, migrations, repositories, synthetic isolation tests, ADR and
-architecture review.
+infrastructure, migrations, typed repositories for core records/outbox/audit,
+synthetic isolation tests, ADR and architecture review.
 
 No real messenger integrations, external AI calls, production credential
 storage, centralized backend or automatic sending were introduced.
@@ -34,7 +34,7 @@ busy timeout. Account/chat composite constraints prevent cross-account rows.
 | `cargo clippy --workspace --all-targets --locked -- -D warnings` | PASS |
 | `cargo test -p wall-e-core` | PASS — 5 tests |
 | `cargo check -p wall-e-storage` | PASS |
-| `cargo test -p wall-e-storage` | PASS — 5 integration tests |
+| `cargo test -p wall-e-storage` | PASS — 6 integration tests |
 | `cargo test --workspace --locked` | PASS — all workspace tests |
 | `bun install --frozen-lockfile` | PASS |
 | `bun run lint` | PASS |
@@ -60,8 +60,9 @@ signing and live adapter policy review remain open release decisions.
 
 - Native Windows/macOS CI and desktop lifecycle smoke tests are not verified in
   this Linux session.
-- Task, outbox and notification execution behavior remains a later application
-  layer concern; this phase provides schema and core storage boundary only.
+- Task scheduling and notification execution remain later application-layer
+  concerns; this phase provides their schema and the outbox/audit persistence
+  boundary only.
 - `cargo audit`, `cargo deny`, gitleaks, Trivy and OSV Scanner are not installed.
 - Phase 2 requires owner review; no remote push or merge was performed.
 

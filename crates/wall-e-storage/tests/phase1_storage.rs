@@ -2,14 +2,15 @@ use serde_json::json;
 use wall_e_core::events::{EventDisposition, InboundEvent, SyncCursor};
 use wall_e_core::models::{
     Account, AccountKind, AccountState, Capabilities, Chat, ChatKind, DeliveryState,
-    MessageDirection, MessageOrigin, Platform, UnifiedMessage,
+    MessageDirection, MessageOrigin, OutboxItem, Platform, UnifiedMessage,
 };
 use wall_e_core::policy::{ChatPolicy, TargetScope};
 use wall_e_core::ports::{
-    AccountRepository, ChatRepository, EventRepository, MessageRepository, PolicyRepository,
+    AccountRepository, ChatRepository, EventRepository, MessageRepository, OutboxRepository,
+    PolicyRepository,
 };
 use wall_e_core::value_objects::{DisplayName, MessageBody, UtcTimestamp};
-use wall_e_core::{AccountId, ChatId, IdentityId, MessageId, RemoteId};
+use wall_e_core::{AccountId, ChatId, IdentityId, MessageId, OutboxId, RemoteId};
 use wall_e_storage::SqliteStore;
 
 fn timestamp(value: &str) -> UtcTimestamp {
@@ -170,4 +171,22 @@ async fn policy_repository_keeps_default_denial_and_exact_target() {
     let loaded = repositories.load_policy(&target).await.unwrap().unwrap();
     assert!(!loaded.enabled);
     assert!(loaded.allowed_operations.is_empty());
+}
+
+#[tokio::test]
+async fn outbox_enqueue_is_scoped_and_idempotent() {
+    let (_store, repositories) = seeded_store().await;
+    let item = OutboxItem {
+        id: OutboxId::new("outbox-a").unwrap(),
+        account_id: AccountId::new("account-a").unwrap(),
+        chat_id: ChatId::new("chat-a").unwrap(),
+        idempotency_key: "synthetic-send-1".to_owned(),
+        payload: json!({"body": "synthetic"}),
+        state: "pending".to_owned(),
+        attempts: 0,
+        available_at: timestamp("2026-12-06T00:00:00Z"),
+        created_at: timestamp("2026-12-06T00:00:00Z"),
+    };
+    assert!(repositories.enqueue(&item).await.unwrap());
+    assert!(!repositories.enqueue(&item).await.unwrap());
 }

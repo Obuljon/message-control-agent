@@ -68,3 +68,5 @@ define_id!(IdentityId, "identity identifier", 512);
 define_id!(RemoteId, "remote identifier", 512);
 define_id!(Cursor, "synchronization cursor", 2048);
 define_id!(StreamId, "stream identifier", 128);
+define_id!(OutboxId, "outbox identifier", 128);
+define_id!(AuditEventId, "audit event identifier", 128);

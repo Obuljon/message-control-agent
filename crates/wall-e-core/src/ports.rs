@@ -1,7 +1,7 @@
 use crate::PortResult;
 use crate::events::{EventDisposition, InboundEvent, SyncCursor};
 use crate::ids::{AccountId, ChatId};
-use crate::models::{Account, Chat, UnifiedMessage};
+use crate::models::{Account, AuditEvent, Chat, OutboxItem, UnifiedMessage};
 use crate::policy::{ChatPolicy, TargetScope};
 use crate::value_objects::UtcTimestamp;
 
@@ -37,6 +37,16 @@ pub trait EventRepository: Send + Sync {
 pub trait PolicyRepository: Send + Sync {
     async fn upsert_policy(&self, policy: &ChatPolicy) -> PortResult<()>;
     async fn load_policy(&self, target: &TargetScope) -> PortResult<Option<ChatPolicy>>;
+}
+
+#[allow(async_fn_in_trait)]
+pub trait OutboxRepository: Send + Sync {
+    async fn enqueue(&self, item: &OutboxItem) -> PortResult<bool>;
+}
+
+#[allow(async_fn_in_trait)]
+pub trait AuditRepository: Send + Sync {
+    async fn append(&self, event: &AuditEvent) -> PortResult<()>;
 }
 
 pub trait Clock: Send + Sync {
