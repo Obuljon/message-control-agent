@@ -23,12 +23,13 @@ specification is the source of truth; implement only the next incomplete phase.
 ## Phase discipline
 
 Phase 0 is the foundation only: environment report, Cargo/Bun workspace, Tauri
-skeleton, CI matrix, ADRs and status documentation. Phase 1 and Phase 2 are
-finalized on local `main`. Phase 3 is authorized on
-`feat/phase-3-background-runtime` and is limited to the local Always Active
-desktop lifecycle, mock runtime health and safe typed IPC. Do not implement
-live integrations, external AI, task scheduling or real credential storage
-before their roadmap phase.
+skeleton, CI matrix, ADRs and status documentation. Phase 1, Phase 2 and Phase
+3 are finalized on local `main`. Phase 4 is active on
+`feat/phase-4-secure-max-integration` and is limited to native credential-vault
+boundaries, synthetic MAX Bot API transport tests and explicitly authorized bot
+operations. Do not implement external AI, personal-account sessions,
+production inbound webhooks, database encryption, real personal messages or
+automatic sending beyond the documented authorized adapter boundary.
 
 ## Phase -1 preparation
 
@@ -54,7 +55,8 @@ and platform limitations.
 
 ## Current milestone gate
 
-Phase -1, Phase 0, Phase 1 and Phase 2 are complete locally. Phase 3 is
-authorized and active on its feature branch; it must remain unmerged until
-owner review. Native Windows/macOS CI evidence is still a release-process
-blocker, not permission to add live integrations.
+Phase -1 through Phase 3 are complete locally and Phase 3 is fast-forwarded
+into local `main`. Phase 4 is authorized and active on its feature branch; it
+must remain unmerged until owner review. Native Windows/macOS CI evidence is
+still a release-process blocker. Unavailable credential stores fail closed;
+they are never replaced with plaintext files or SQLite values.

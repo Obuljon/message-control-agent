@@ -1,10 +1,10 @@
 # Implementation status
 
-- State: `PHASE_3_FINAL_REVIEW_PASSED_PENDING_LOCAL_MERGE`
+- State: `PHASE_4_IMPLEMENTED_PENDING_OWNER_REVIEW`
 - Date: 2026-12-06
-- Branch: `feat/phase-3-background-runtime`
-- Local `main`: `c3a2c5f` — Phase 2 finalized by fast-forward
-- Phase 3 baseline: `c3a2c5f`
+- Branch: `feat/phase-4-secure-max-integration`
+- Local `main`: `71161ba` — Phase 3 finalized by fast-forward
+- Phase 4 baseline: `71161ba`
 
 ## Completed
 
@@ -32,9 +32,17 @@ Final review found no critical or high-severity issues. Regression fixes in
 `0b2ee35` prevent autostart/settings desynchronization, project live background
 health into status, and centralize typed frontend runtime commands.
 
+Phase 4 adds a core `CredentialStore` port, redacted and zeroizing secret
+values, native OS-vault storage through `keyring`, and an unavailable-store
+mock. MAX is implemented as a restricted bot adapter with `/me`, authorized
+text send, typed rate/network/auth errors, development-only update polling,
+synthetic update normalization and explicit `RemoteTarget` binding. The
+desktop exposes a minimal write-only MAX credential setup and connection-test
+surface; token values never return through IPC or frontend state.
+
 ## Database schema
 
-Phase 3 does not change the Phase 1 schema. Migration `0001_initial.sql`
+Phase 4 does not change the Phase 1 schema. Migration `0001_initial.sql`
 defines accounts, chats, contacts, contact_identities, messages, consents,
 chat_policies, providers, sync_cursors, inbound_events, tasks, task_runs,
 outbox, notifications, ai_runs, audit_events and settings. Foreign keys are
@@ -59,13 +67,18 @@ temporary file followed by atomic replacement. Missing or invalid settings
 fall back to safe defaults; paused automation is restored paused. No secrets,
 session credentials or message content are written by Phase 3.
 
+Ordinary SQLite remains unencrypted, so real personal messages and sensitive
+account metadata remain blocked by ADR-0010. MAX inbound production delivery
+remains disabled because the official API requires a public HTTPS webhook;
+local development polling is explicitly capability-gated.
+
 ## Verification evidence
 
 | Check | Result |
 |---|---|
 | `cargo fmt --all -- --check` | PASS |
 | `cargo check --workspace --locked` | PASS |
-| `cargo test --workspace --locked` | PASS — core 6, desktop 2, runtime 10, storage 6 |
+| `cargo test --workspace --locked` | PASS — MAX 5, core 8, desktop 2, platform 2, runtime 10, storage 6 |
 | `cargo clippy --workspace --all-targets --locked -- -D warnings` | PASS |
 | `bun install --frozen-lockfile` | PASS — no changes |
 | `bun run lint` | PASS |
@@ -81,7 +94,9 @@ security scanner or native platform test is represented as a pass.
 
 ## Architecture and security review
 
-No critical or high-severity issues remain in the reviewed Phase 3 scope.
+No critical or high-severity issues remain in the reviewed Phase 3 scope or in
+the implemented Phase 4 code review. A Phase 4 regression check added explicit
+outbox account/chat binding before adapter dispatch.
 Dependency direction remains inward: core contracts are UI-independent,
 runtime owns policy and lifecycle behavior, and Tauri owns composition and OS
 integration. The frontend is presentation only and cannot authorize arbitrary
@@ -89,11 +104,13 @@ paths, recipients, secrets or commands.
 
 The default-deny policy and Phase 1 account/chat/recipient isolation remain
 unchanged. Phase 2 outbox behavior still avoids unsafe automatic retries for
-ambiguous delivery. Phase 3 rechecks the lifecycle state at command boundaries;
-there are no live sends in this phase. Notification bodies are fixed status text
-and are disabled by the persisted preference. Tauri capabilities contain only
-the existing core set, with no shell, filesystem, HTTP or credential plugin
-permissions exposed to the frontend.
+ambiguous delivery. Phase 3 rechecks the lifecycle state at command boundaries.
+Phase 4 keeps credential values in native OS stores, uses sanitized IPC
+responses, never logs tokens, requires an explicit remote target, and maps
+MAX errors without returning response bodies. Tauri capabilities contain only
+the existing core set; the frontend does not receive shell, filesystem, HTTP
+or credential plugin permissions. The OS-backed connection-test command is
+user-invoked and is not run by default.
 
 The official Tauri desktop plugins require Rust 1.94; the workspace MSRV was
 updated from 1.85 to 1.94 and the installed Rust 1.99 toolchain was verified.
@@ -114,15 +131,17 @@ remove project files, user data, databases, credentials, or unrelated caches.
   desktop-environment smoke coverage.
 - Phase 4 task scheduling, durable run recovery and real notification flows are
   not implemented.
-- Real messenger adapters, external AI providers, credential storage/keyring,
-  encryption, signing and release packaging remain future security/release
-  decisions.
+- MAX production inbound webhooks, chat discovery, message-to-local-chat
+  materialization, media and personal-account access remain unsupported.
+- Real personal message persistence is blocked until the cross-platform
+  encrypted SQLite gate in ADR-0010 is completed.
+- Native Windows/macOS/Linux credential-vault and desktop smoke tests remain
+  outstanding; no native platform test is claimed as passing.
 - Dependency/advisory scanners listed above are unavailable in this session.
 
 ## Phase 4 readiness
 
-Phase 3 final review passed and the branch is ready for local fast-forward
-merge. Phase 4 may begin after native smoke coverage planning. It should add the scheduler using injected
-clocks, durable task/run state, lease recovery, duplicate-run prevention,
-missed-run policy and outbox integration while preserving the runtime's
-pause/kill-switch and permission checks.
+Phase 4 is implemented on its feature branch and awaits owner review. Phase 5
+should address the encrypted SQLite gate or another roadmap-approved next
+slice; it must preserve the native-vault, default-deny, pause/kill-switch and
+remote-target boundaries.
