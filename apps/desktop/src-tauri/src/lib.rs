@@ -81,8 +81,20 @@ impl AppRuntime {
         if state.automation_paused {
             let _ = service.pause();
         }
-        let background = BackgroundRuntime::start_with_handle(runtime_handle)?;
-        Ok(Self { service, background: Some(background), settings_path, quitting: false })
+        let mut runtime = Self { service, background: None, settings_path, quitting: false };
+        runtime.start_background(runtime_handle)?;
+        Ok(runtime)
+    }
+
+    fn start_background(
+        &mut self,
+        runtime_handle: &tauri::async_runtime::TokioHandle,
+    ) -> Result<(), BackgroundStartError> {
+        if self.background.is_some() {
+            return Err(BackgroundStartError::AlreadyRunning);
+        }
+        self.background = Some(BackgroundRuntime::start_with_handle(runtime_handle)?);
+        Ok(())
     }
 
     fn status(&self) -> RuntimeStatus {
@@ -476,7 +488,7 @@ mod tests {
     fn app_runtime_owns_one_background_supervisor_slot() {
         let executor = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
         let handle = executor.handle().clone();
-        let runtime = AppRuntime::new(
+        let mut runtime = AppRuntime::new(
             PathBuf::from("/tmp/walle-runtime-startup-test.json"),
             PersistedRuntimeState::default(),
             &handle,
@@ -484,5 +496,9 @@ mod tests {
         .unwrap();
 
         assert!(runtime.background.is_some());
+        assert!(matches!(
+            runtime.start_background(&handle),
+            Err(BackgroundStartError::AlreadyRunning)
+        ));
     }
 }

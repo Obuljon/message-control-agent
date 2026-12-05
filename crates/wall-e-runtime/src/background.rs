@@ -12,6 +12,8 @@ use tokio_util::sync::CancellationToken;
 pub enum BackgroundStartError {
     #[error("background interval must be greater than zero")]
     InvalidInterval,
+    #[error("background supervisor is already running")]
+    AlreadyRunning,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
