@@ -198,15 +198,15 @@ impl EventRepository for SqliteRepositories {
         cursor: Option<&SyncCursor>,
     ) -> PortResult<EventDisposition> {
         event.validate()?;
-        if let Some(message) = message {
-            if message.account_id != event.account_id {
-                return Err(PortError::Conflict);
-            }
+        if let Some(message) = message
+            && message.account_id != event.account_id
+        {
+            return Err(PortError::Conflict);
         }
-        if let Some(cursor) = cursor {
-            if cursor.account_id != event.account_id {
-                return Err(PortError::Conflict);
-            }
+        if let Some(cursor) = cursor
+            && cursor.account_id != event.account_id
+        {
+            return Err(PortError::Conflict);
         }
 
         let mut transaction = self.pool.begin().await.map_err(Self::map_db_error)?;
