@@ -23,11 +23,12 @@ specification is the source of truth; implement only the next incomplete phase.
 ## Phase discipline
 
 Phase 0 is the foundation only: environment report, Cargo/Bun workspace, Tauri
-skeleton, CI matrix, ADRs and status documentation. Phase 1 is finalized on
-`main`. Phase 2 is authorized on `feat/phase-2-messenger-engine` and is limited
-to the mock-first messenger engine, normalized message flow, outbox boundary and
-structured runtime. Do not implement live integrations, AI, scheduling or
-platform lifecycle features before their roadmap phase.
+skeleton, CI matrix, ADRs and status documentation. Phase 1 and Phase 2 are
+finalized on local `main`. Phase 3 is authorized on
+`feat/phase-3-background-runtime` and is limited to the local Always Active
+desktop lifecycle, mock runtime health and safe typed IPC. Do not implement
+live integrations, external AI, task scheduling or real credential storage
+before their roadmap phase.
 
 ## Phase -1 preparation
 
@@ -53,7 +54,7 @@ and platform limitations.
 
 ## Current milestone gate
 
-Phase -1, Phase 0 and Phase 1 are complete locally. Phase 2 is authorized and
-active on its feature branch; Phase 3 remains out of scope until owner review.
-Native Windows/macOS CI evidence is still a release-process blocker, not
-permission to add live integrations.
+Phase -1, Phase 0, Phase 1 and Phase 2 are complete locally. Phase 3 is
+authorized and active on its feature branch; it must remain unmerged until
+owner review. Native Windows/macOS CI evidence is still a release-process
+blocker, not permission to add live integrations.

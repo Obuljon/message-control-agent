@@ -1,17 +1,17 @@
 # Architecture audit
 
-Status: updated after Phase 1 core/storage review, including `cd55aed`, on
-2026-12-06.
+Status: updated after Phase 3 desktop-runtime review on 2026-12-06.
 
-Scope: the Phase 0 desktop foundation plus Phase 1 core contracts, policy
-boundary, SQLx SQLite adapter, migrations and synthetic integration tests.
+Scope: the Phase 0 desktop foundation, Phase 1 core/storage contracts, Phase 2
+mock messenger engine and Phase 3 Rust-owned desktop lifecycle.
 
 ## Summary
 
 No critical or high-severity architecture defects were found in the implemented
-Phase 1 scope. Dependency direction remains inward and account/chat/recipient
+scope. Dependency direction remains inward and account/chat/recipient
 isolation is enforced by repository checks and composite SQLite foreign keys.
-Windows and macOS native CI remain unverified.
+The Phase 3 Linux Tauri build passed; Windows and macOS native CI remain
+unverified.
 
 The final Phase 1 review covered commits `0b15e42`, `89d8cad`, `b298b1b`,
 `cd55aed` and the final regression commit `821cd35`.
@@ -28,10 +28,38 @@ state, bounded queues, cancellation propagation and exact outbound scope checks
 are covered by runtime tests. Live platform policy and credential reviews are
 correctly still open.
 
+The review explicitly covered the requested latest Phase 2 commit `8421271` and
+the follow-up SRP split and final review commits `882bf97` and `c3a2c5f`.
+
 `wall-e-runtime/src/lib.rs` was reviewed for SRP and split in `882bf97` into
 adapter contracts, connection/registry state, supervisor, and outbound
 processing modules. The public API remains unchanged and the runtime test suite
 was rerun after the split.
+
+## Phase 3 review
+
+The Phase 3 review found no critical or high-severity defects in the local
+desktop runtime. Rust owns lifecycle state, pause/resume invariants, the
+emergency-stop latch and the cancellation-owned background task. Tauri is only
+the composition root for OS integration and typed command adaptation. The
+single-instance plugin is registered first; the background task has an owned
+join handle; close-to-tray does not terminate the process; explicit quit and
+OS exit requests cancel and join the task before exit.
+
+Settings are persisted under the platform application-data directory with an
+atomic temporary-file replacement. The persisted record contains only
+autostart, close-to-tray, notification preference and the paused automation
+flag. Invalid or missing records fall back to safe defaults. No credentials,
+sessions or message content are written by Phase 3.
+
+The capability remains `core:default` because tray/window operations are built
+into the Tauri shell and all privileged plugin operations are invoked through
+Rust-owned commands. This is the minimum verified capability in the current
+Tauri version; a generated per-command capability set should replace it before
+shipping privileged frontend APIs.
+
+The official Tauri plugins currently require Rust 1.94, so the workspace MSRV
+was raised from 1.85 to 1.94 and the installed Rust 1.99 toolchain was checked.
 
 ## Findings
 
@@ -45,7 +73,8 @@ consumes a narrow status contract.
 ### PASS — responsibilities and boundaries
 
 - `wall-e-core`: serializable, UI-independent status contract.
-- `wall-e-runtime`: runtime service boundary and fail-closed mock state.
+- `wall-e-runtime`: mock messenger engine, lifecycle state and owned background
+  task boundary.
 - `apps/desktop/src-tauri`: Tauri builder, managed state and command adapter.
 - `apps/desktop/src`: presentation and browser-preview fallback.
 
@@ -62,17 +91,19 @@ not presentational ceremony.
 
 ### PASS — error and concurrency scope
 
-Phase 0 has no network, database or background task behavior. `std::sync::Mutex`
-is used only for synchronous status access, with no lock held across `.await`.
-Async structured-concurrency behavior is intentionally deferred and now covered
-by the focused `walle-async-runtime` skill and Phase 1/3 planning constraints.
+The Tauri state mutex is used only for short synchronous command/event access;
+no lock is held across the background task's cancellation or join await.
+`BackgroundRuntime` owns its cancellation token and join handle, so Phase 3
+does not create detached tasks. Network, database and live adapter work remains
+outside the desktop lifecycle scope.
 
 ### PASS — Tauri IPC and capabilities
 
-The only command is read-only `get_runtime_status`, with no user-controlled
-arguments, secrets or outbound effects. The capability file grants only the core
-default set and no shell, filesystem, HTTP or credential plugin permissions.
-The CSP is explicit and remote pages are not configured.
+Phase 3 commands accept only typed settings or fixed control operations; they
+do not expose secrets, raw handles, arbitrary paths or arbitrary outbound
+targets. The capability file grants only the core default set and no shell,
+filesystem, HTTP or credential plugin permissions. The CSP is explicit and
+remote pages are not configured.
 
 ### PASS — cross-platform structure
 
@@ -94,10 +125,10 @@ add contract tests. Do not add a generator speculatively in Phase 0.
 
 ### LOW — capability narrowing follow-up
 
-`core:default` is broader than the single status command requires. It is safe for
-the current mock-only shell because no privileged plugin is enabled, but Phase 3
-should replace it with the smallest verified core permission set before adding
-tray, autostart, notifications or filesystem access.
+`core:default` is broader than the current command surface requires. It remains
+safe for the mock-only shell because no frontend shell, filesystem, HTTP or
+credential permission is granted. Replace it with generated per-command core
+permissions before shipping a larger privileged frontend API.
 
 ### LOW — startup failure handling
 

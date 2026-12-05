@@ -1,83 +1,124 @@
 # Implementation status
 
-- State: PHASE_2_IMPLEMENTED_PENDING_OWNER_REVIEW
+- State: `PHASE_3_IMPLEMENTED_PENDING_OWNER_REVIEW`
 - Date: 2026-12-06
-- Branch: `feat/phase-2-messenger-engine`
-- Baseline: `3a71c7b`
-- Current milestone: Phase 2 — Universal Messenger Engine
+- Branch: `feat/phase-3-background-runtime`
+- Local `main`: `c3a2c5f` — Phase 2 finalized by fast-forward
+- Phase 3 baseline: `c3a2c5f`
 
 ## Completed
 
-Phase -1 and Phase 0 were preserved. Phase 1 subphases 1.1–1.10 are implemented
-locally: typed core models and identifiers, value validation, repository ports,
-typed errors, normalized inbound events, default-deny policies, SQLx SQLite
-infrastructure, migrations, typed repositories for core records/outbox/audit,
-synthetic isolation tests, ADR and architecture review.
+Phase -1 and Phase 0 are preserved. Phase 1 provides typed domain identifiers,
+repository ports, SQLx SQLite migrations, default-deny policy enforcement,
+account/chat/recipient isolation, transactional event persistence, idempotent
+outbox operations and synthetic tests.
 
-No real messenger integrations, external AI calls, production credential
-storage, centralized backend or automatic sending were introduced.
+Phase 2 provides adapter contracts, stable platform identifiers for Telegram,
+WhatsApp, Instagram, Viber, MAX and Mock, capability and connection state,
+bounded async supervision, cancellation, normalized inbound processing,
+authorized outbox-backed outbound processing and a synthetic Mock adapter. The
+Phase 2 review covered `8421271`, the SRP split in `882bf97` and the final
+review commit `c3a2c5f`; no critical or high-severity issues remained, and
+Phase 2 was fast-forwarded into local `main`.
 
-Phase 2 adds adapter contracts, a capability registry, connection state machine,
-connection manager, bounded Tokio supervisor, cancellation, normalized inbound
-processing, authorized outbox-backed outbound processing and a synthetic Mock
-adapter. Telegram, WhatsApp, Instagram, Viber and MAX remain stable identifiers
-without live adapters.
-
-Phase 2 finalization review found no critical or high-severity issues. Runtime
-responsibilities were split into focused modules in `882bf97`.
+Phase 3 provides a Rust-owned Always Active desktop lifecycle: lifecycle state
+machine, managed background task, cancellation and join, opt-in autostart,
+single-instance registration, tray controls, close-to-tray, window restoration
+plugin wiring, status notifications, persistent non-secret runtime state,
+pause/resume, emergency stop and typed Tauri commands. The runtime remains
+Mock-only with no real accounts, live adapters, external AI or automatic sends.
 
 ## Database schema
 
-Migration `0001_initial.sql` defines accounts, chats, contacts,
-contact_identities, messages, consents, chat_policies, providers, sync_cursors,
-inbound_events, tasks, task_runs, outbox, notifications, ai_runs, audit_events
-and settings. Foreign keys are enabled; file databases use WAL and a five-second
-busy timeout. Account/chat composite constraints prevent cross-account rows.
+Phase 3 does not change the Phase 1 schema. Migration `0001_initial.sql`
+defines accounts, chats, contacts, contact_identities, messages, consents,
+chat_policies, providers, sync_cursors, inbound_events, tasks, task_runs,
+outbox, notifications, ai_runs, audit_events and settings. Foreign keys are
+enabled; file databases use WAL and a five-second busy timeout. Composite
+constraints and repository checks preserve account/chat/recipient isolation.
+
+## Runtime state and persistence
+
+The Tauri process owns one `RuntimeService` and one `BackgroundRuntime`. The
+background task uses a Tokio cancellation token and owned join handle; it is
+never detached. Close-to-tray hides the window without stopping the process.
+Explicit quit and OS exit requests cancel and join the task before exit.
+
+Autostart is disabled by default and is enabled only through the Rust command
+that configures the platform launcher. Autostart launches with `--autostart`
+and hides the window. The single-instance plugin is registered before the other
+desktop plugins and focuses the existing window on a second launch.
+
+Only autostart, close-to-tray, notification preference and `automation_paused`
+are persisted in the platform application-data directory. Writes use a
+temporary file followed by atomic replacement. Missing or invalid settings
+fall back to safe defaults; paused automation is restored paused. No secrets,
+session credentials or message content are written by Phase 3.
 
 ## Verification evidence
 
 | Check | Result |
 |---|---|
-| `cargo fmt --all` | PASS |
+| `cargo fmt --all -- --check` | PASS |
 | `cargo check --workspace --locked` | PASS |
+| `cargo test --workspace --locked` | PASS — core 6, desktop 1, runtime 10, storage 6 |
 | `cargo clippy --workspace --all-targets --locked -- -D warnings` | PASS |
-| `cargo test -p wall-e-core` | PASS — 6 tests |
-| `cargo test -p wall-e-runtime` | PASS — 7 tests |
-| `cargo check -p wall-e-storage` | PASS |
-| `cargo test -p wall-e-storage` | PASS — 6 integration tests |
-| `cargo test --workspace --locked` | PASS — core 6, runtime 7, storage 6 |
-| `bun install --frozen-lockfile` | PASS |
+| `bun install --frozen-lockfile` | PASS — no changes |
 | `bun run lint` | PASS |
 | `bun run typecheck` | PASS |
 | `bun run test` | PASS — 2 tests |
 | `bun run build` | PASS |
 | `bun run tauri build --debug` | PASS — Linux debug executable |
-| Native Windows/macOS CI | NOT RUN — requires hosted runners |
+| Native Windows/macOS desktop smoke tests | NOT RUN — requires native runners |
+| `cargo audit`, `cargo deny`, Gitleaks, Trivy, OSV Scanner | NOT AVAILABLE — not installed |
 
-Security tools unavailable in the environment remain explicitly unclaimed
-rather than treated as passing.
+The Linux Tauri build produced `target/debug/wall-e-desktop`. No unavailable
+security scanner or native platform test is represented as a pass.
 
-## Security review
+## Architecture and security review
 
-PASS for the implemented local scope: no secrets or real accounts in fixtures;
-credential fields are references only; default-deny policy checks exact account,
-chat, recipient, consent, capability and generation; duplicate events are
-idempotent; event/message/cursor writes are transactional; domain code has no
-SQLx/Tauri dependency. SQLite encryption, OS keyring, retention/deletion,
-signing and live adapter policy review remain open release decisions.
+No critical or high-severity issues remain in the reviewed Phase 3 scope.
+Dependency direction remains inward: core contracts are UI-independent,
+runtime owns policy and lifecycle behavior, and Tauri owns composition and OS
+integration. The frontend is presentation only and cannot authorize arbitrary
+paths, recipients, secrets or commands.
+
+The default-deny policy and Phase 1 account/chat/recipient isolation remain
+unchanged. Phase 2 outbox behavior still avoids unsafe automatic retries for
+ambiguous delivery. Phase 3 rechecks the lifecycle state at command boundaries;
+there are no live sends in this phase. Notification bodies are fixed status text
+and are disabled by the persisted preference. Tauri capabilities contain only
+the existing core set, with no shell, filesystem, HTTP or credential plugin
+permissions exposed to the frontend.
+
+The official Tauri desktop plugins require Rust 1.94; the workspace MSRV was
+updated from 1.85 to 1.94 and the installed Rust 1.99 toolchain was verified.
+
+## Disk management
+
+The earlier full-gate failure was caused by Cargo build artifacts exhausting
+the workspace filesystem, not by application data. A scoped `cargo clean` was
+used against this repository's manifest and removed 13.1 GiB of generated
+artifacts. Safe cleanup is `cargo clean --manifest-path /path/to/repository/Cargo.toml`
+from outside the target directory, followed by the required gates. Do not
+remove project files, user data, databases, credentials, or unrelated caches.
 
 ## Remaining blockers
 
-- Native Windows/macOS CI and desktop lifecycle smoke tests are not verified in
-  this Linux session.
-- Task scheduling, notification execution and live adapters remain later
-  application/platform concerns.
-- `cargo audit`, `cargo deny`, gitleaks, Trivy and OSV Scanner are not installed.
-- Phase 2 requires owner review; no remote push or merge was performed.
+- Native Windows and macOS lifecycle smoke tests remain outstanding.
+- Linux tray, notification permissions and autostart behavior still need manual
+  desktop-environment smoke coverage.
+- Phase 4 task scheduling, durable run recovery and real notification flows are
+  not implemented.
+- Real messenger adapters, external AI providers, credential storage/keyring,
+  encryption, signing and release packaging remain future security/release
+  decisions.
+- Dependency/advisory scanners listed above are unavailable in this session.
 
-## Proposed Phase 2 plan
+## Phase 4 readiness
 
-Owner review should confirm the Phase 1 contracts and authorize the next roadmap
-milestone. Phase 2 should introduce application use cases and deterministic
-runtime orchestration around these ports, still using mock adapters and no live
-messenger or AI credentials.
+Phase 3 is ready for owner review, not merge. Phase 4 may begin after review
+and native smoke coverage planning. It should add the scheduler using injected
+clocks, durable task/run state, lease recovery, duplicate-run prevention,
+missed-run policy and outbox integration while preserving the runtime's
+pause/kill-switch and permission checks.
