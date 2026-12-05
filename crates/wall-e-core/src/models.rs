@@ -9,7 +9,7 @@ use crate::ids::{
 };
 use crate::value_objects::{DisplayName, MessageBody, TimeZoneId, UtcTimestamp};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Platform {
     Max,
