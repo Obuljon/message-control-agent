@@ -36,12 +36,12 @@ pub struct RuntimeStatus {
 impl Default for RuntimeStatus {
     fn default() -> Self {
         Self {
-            phase: "Phase 1 — Core and storage".to_owned(),
+            phase: "Phase 2 — Messenger engine".to_owned(),
             mode: RuntimeMode::MockOnly,
             automation_paused: true,
             active_accounts: 0,
             active_tasks: 0,
-            message: "Core and storage are implemented with synthetic tests only; no live integrations are enabled.".to_owned(),
+            message: "The messenger engine is mock-only with synthetic tests; no live integrations or AI calls are enabled.".to_owned(),
         }
     }
 }
