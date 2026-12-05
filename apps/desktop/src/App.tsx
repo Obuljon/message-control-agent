@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { StatusCard } from "./components/StatusCard";
-import { getRuntimeSettings, getRuntimeStatus, setAutostart, setRuntimeSettings, updateRuntimeStatus } from "./lib/runtime";
+import { deleteMaxCredential, getRuntimeSettings, getRuntimeStatus, saveMaxCredential, setAutostart, setRuntimeSettings, testMaxConnection, updateRuntimeStatus, type MaxAccountStatus } from "./lib/runtime";
 import { fallbackStatus, type RuntimeSettings, type RuntimeStatus } from "./lib/status";
 
 function App() {
@@ -79,6 +79,8 @@ function App() {
           </div>
         </section>
 
+        <MaxAccountPanel />
+
         <section className="mt-6 grid gap-6 md:grid-cols-2">
           <InfoCard
             eyebrow="Architecture"
@@ -87,16 +89,72 @@ function App() {
           />
           <InfoCard
             eyebrow="Safety posture"
-            title="Fail closed by default"
-            body="Phase 0 has no credentials, network clients, real accounts, automated sends or external AI calls. Mock behavior comes first."
+            title="Credentials stay in the OS vault"
+            body="MAX support is bot-only and opt-in. Tokens are written through the native credential vault; this UI never stores or displays them."
           />
         </section>
 
         <footer className="mt-10 border-t border-slate-800 pt-5 text-sm text-slate-500">
-          Phase 3 mock runtime · Windows · macOS · Linux · English / Uzbek / Russian planned
+          Phase 4 secure MAX foundation · Windows · macOS · Linux · English / Uzbek / Russian planned
         </footer>
       </div>
     </main>
+  );
+}
+
+function MaxAccountPanel() {
+  const [accountId, setAccountId] = useState("max-default");
+  const [token, setToken] = useState("");
+  const [status, setStatus] = useState<MaxAccountStatus | null>(null);
+  const [message, setMessage] = useState("");
+  const [busy, setBusy] = useState(false);
+
+  const saveAndTest = () => {
+    if (!accountId.trim() || !token) {
+      setMessage("Enter an account identifier and token. The token is never shown again.");
+      return;
+    }
+    setBusy(true);
+    setMessage("");
+    void saveMaxCredential(accountId.trim(), token)
+      .then(() => {
+        setToken("");
+        return testMaxConnection(accountId.trim());
+      })
+      .then(setStatus)
+      .catch((error: unknown) => setMessage(typeof error === "string" ? error : "MAX connection could not be tested."))
+      .finally(() => setBusy(false));
+  };
+
+  const remove = () => {
+    setBusy(true);
+    setMessage("");
+    void deleteMaxCredential(accountId.trim())
+      .then(setStatus)
+      .catch((error: unknown) => setMessage(typeof error === "string" ? error : "MAX credential could not be removed."))
+      .finally(() => setBusy(false));
+  };
+
+  return (
+    <section className="mt-6 rounded-2xl border border-slate-800 bg-slate-900/70 p-6">
+      <div className="flex flex-wrap items-start justify-between gap-4">
+        <div>
+          <p className="text-xs font-semibold uppercase tracking-[0.24em] text-cyan-300">MAX Bot API</p>
+          <h2 className="mt-2 text-xl font-semibold text-white">Secure account setup</h2>
+          <p className="mt-2 max-w-2xl text-sm leading-6 text-slate-400">Only synthetic or user-authorized bot credentials belong here. Incoming production webhooks and personal accounts are not enabled.</p>
+        </div>
+        {status && <span className="rounded-full border border-slate-700 px-3 py-1 text-xs text-slate-300">{status.state.replaceAll("_", " ")}</span>}
+      </div>
+      <div className="mt-5 grid gap-3 sm:grid-cols-[1fr_1.5fr_auto]">
+        <input aria-label="MAX account identifier" value={accountId} onChange={(event) => setAccountId(event.target.value)} placeholder="Account identifier" className="rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white outline-none focus:border-cyan-300" />
+        <input aria-label="MAX bot token" type="password" value={token} onChange={(event) => setToken(event.target.value)} placeholder="MAX bot token (not persisted in the UI)" autoComplete="off" className="rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white outline-none focus:border-cyan-300" />
+        <button disabled={busy} onClick={saveAndTest} className="rounded-lg bg-cyan-400 px-4 py-2 text-sm font-semibold text-slate-950 disabled:cursor-not-allowed disabled:opacity-50">{busy ? "Working…" : "Save and test"}</button>
+      </div>
+      <div className="mt-3 flex flex-wrap items-center gap-4">
+        <button disabled={busy} onClick={remove} className="text-sm text-rose-300 disabled:opacity-50">Remove stored credential</button>
+        {message && <p role="status" className="text-sm text-amber-200">{message}</p>}
+      </div>
+    </section>
   );
 }
 

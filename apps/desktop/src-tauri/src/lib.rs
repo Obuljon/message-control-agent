@@ -6,8 +6,12 @@ use serde::{Deserialize, Serialize};
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::TrayIconBuilder;
 use tauri::{AppHandle, Manager, WindowEvent};
-use wall_e_core::RuntimeStatus;
-use wall_e_runtime::{BackgroundRuntime, RuntimeService, RuntimeSettings};
+use wall_e_adapter_max::{MaxAdapter, ReqwestMaxTransport};
+use wall_e_core::{
+    AccountId, CredentialError, CredentialKey, CredentialStore, RuntimeStatus, SecretValue,
+};
+use wall_e_platform::OsCredentialStore;
+use wall_e_runtime::{BackgroundRuntime, MessengerAdapter, RuntimeService, RuntimeSettings};
 
 struct AppRuntime {
     service: RuntimeService,
@@ -22,6 +26,46 @@ struct PersistedRuntimeState {
     settings: RuntimeSettings,
     #[serde(default)]
     automation_paused: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum MaxConnectionState {
+    CredentialSaved,
+    Connected,
+    AuthRequired,
+    PermissionDenied,
+    Unavailable,
+    Failed,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct MaxAccountStatus {
+    configured: bool,
+    state: MaxConnectionState,
+}
+
+fn max_credential_key(account_id: &AccountId) -> Result<CredentialKey, String> {
+    CredentialKey::new(format!("max:account:{account_id}"))
+        .map_err(|_| "MAX account identifier is invalid".to_owned())
+}
+
+fn max_account_id(value: String) -> Result<AccountId, String> {
+    AccountId::new(value).map_err(|_| "MAX account identifier is invalid".to_owned())
+}
+
+fn map_credential_error(error: CredentialError) -> String {
+    match error {
+        CredentialError::Unavailable => {
+            "the operating system credential vault is unavailable".to_owned()
+        }
+        CredentialError::AlreadyExists => "the MAX credential already exists".to_owned(),
+        CredentialError::InvalidKey | CredentialError::InvalidSecret => {
+            "the MAX credential is invalid".to_owned()
+        }
+        CredentialError::NotFound => "the MAX credential was not found".to_owned(),
+        CredentialError::OperationFailed => "the MAX credential operation failed".to_owned(),
+    }
 }
 
 impl AppRuntime {
@@ -239,6 +283,54 @@ fn quit_application(app: AppHandle) {
     graceful_exit(&app);
 }
 
+#[tauri::command]
+fn save_max_credential(account_id: String, token: String) -> Result<MaxAccountStatus, String> {
+    let account_id = max_account_id(account_id)?;
+    let key = max_credential_key(&account_id)?;
+    let value = SecretValue::new(token).map_err(|_| "MAX token is invalid".to_owned())?;
+    let store = OsCredentialStore;
+    match store.create(&key, &value) {
+        Ok(()) => {
+            Ok(MaxAccountStatus { configured: true, state: MaxConnectionState::CredentialSaved })
+        }
+        Err(CredentialError::AlreadyExists) => {
+            store.replace(&key, &value).map_err(map_credential_error)?;
+            Ok(MaxAccountStatus { configured: true, state: MaxConnectionState::CredentialSaved })
+        }
+        Err(error) => Err(map_credential_error(error)),
+    }
+}
+
+#[tauri::command]
+async fn test_max_connection(account_id: String) -> Result<MaxAccountStatus, String> {
+    let account_id = max_account_id(account_id)?;
+    let adapter = MaxAdapter::production(
+        std::sync::Arc::new(OsCredentialStore),
+        std::sync::Arc::new(ReqwestMaxTransport::default()),
+    );
+    match adapter.connect(&account_id).await {
+        Ok(_) => Ok(MaxAccountStatus { configured: true, state: MaxConnectionState::Connected }),
+        Err(wall_e_runtime::AdapterError::AuthRequired) => {
+            Ok(MaxAccountStatus { configured: false, state: MaxConnectionState::AuthRequired })
+        }
+        Err(wall_e_runtime::AdapterError::PermissionDenied) => {
+            Ok(MaxAccountStatus { configured: true, state: MaxConnectionState::PermissionDenied })
+        }
+        Err(wall_e_runtime::AdapterError::Failure) => {
+            Ok(MaxAccountStatus { configured: true, state: MaxConnectionState::Unavailable })
+        }
+        Err(_) => Ok(MaxAccountStatus { configured: true, state: MaxConnectionState::Failed }),
+    }
+}
+
+#[tauri::command]
+fn delete_max_credential(account_id: String) -> Result<MaxAccountStatus, String> {
+    let account_id = max_account_id(account_id)?;
+    let key = max_credential_key(&account_id)?;
+    OsCredentialStore.delete(&key).map_err(map_credential_error)?;
+    Ok(MaxAccountStatus { configured: false, state: MaxConnectionState::AuthRequired })
+}
+
 fn build_tray(app: &tauri::App) -> tauri::Result<()> {
     let open = MenuItem::with_id(app, "open", "Open WALL-E", true, None::<&str>)?;
     let pause = MenuItem::with_id(app, "pause", "Pause automation", true, None::<&str>)?;
@@ -330,7 +422,10 @@ pub fn run() {
             emergency_stop,
             reset_emergency_stop,
             set_autostart,
-            quit_application
+            quit_application,
+            save_max_credential,
+            test_max_connection,
+            delete_max_credential
         ])
         .build(tauri::generate_context!())
         .expect("error while building WALL-E")

@@ -21,5 +21,7 @@ tauri-plugin-autostart = "2"
 tauri-plugin-notification = "2"
 tauri-plugin-single-instance = "2"
 tauri-plugin-window-state = "2"
+wall-e-adapter-max = { path = "../../../adapters/max" }
 wall-e-core.workspace = true
+wall-e-platform.workspace = true
 wall-e-runtime.workspace = true
