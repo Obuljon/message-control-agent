@@ -1,0 +1,4 @@
+interface:
+  display_name: "WALL-E Storage and Testing"
+  short_description: "Apply WALL-E SQLx persistence and deterministic tests."
+  default_prompt: "Use $walle-storage-testing to plan or review WALL-E persistence and tests."

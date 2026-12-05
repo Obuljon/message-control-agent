@@ -1,0 +1,4 @@
+interface:
+  display_name: "WALL-E Async Runtime"
+  short_description: "Apply WALL-E Tokio concurrency and shutdown safety."
+  default_prompt: "Use $walle-async-runtime when reviewing WALL-E async tasks, cancellation, or shutdown."

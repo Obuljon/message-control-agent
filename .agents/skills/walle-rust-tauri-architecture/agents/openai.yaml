@@ -1,0 +1,4 @@
+interface:
+  display_name: "WALL-E Rust/Tauri Architecture"
+  short_description: "Apply WALL-E Rust/Tauri boundaries and async safety."
+  default_prompt: "Use $walle-rust-tauri-architecture to review or implement a WALL-E architecture change."

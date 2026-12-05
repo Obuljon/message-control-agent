@@ -1,0 +1,4 @@
+interface:
+  display_name: "WALL-E Review Security CI"
+  short_description: "Apply WALL-E Git, review, security, and cross-platform CI gates."
+  default_prompt: "Use $walle-review-security-ci to review WALL-E changes and quality gates."
