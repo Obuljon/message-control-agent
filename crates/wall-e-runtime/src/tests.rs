@@ -2,12 +2,17 @@ use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 
 use serde_json::json;
-use wall_e_core::events::InboundEvent;
-use wall_e_core::models::{ConsentStatus, OutboxItem, Platform};
+use wall_e_core::events::{EventDisposition, InboundEvent};
+use wall_e_core::models::{
+    Account, AccountKind, AccountState, Capabilities, Chat, ChatKind, ConsentStatus, OutboxItem,
+    Platform,
+};
 use wall_e_core::policy::{AutomationOperation, ChatPolicy, PermissionRequest, TargetScope};
 use wall_e_core::ports::OutboxRepository;
+use wall_e_core::ports::{AccountRepository, ChatRepository};
 use wall_e_core::value_objects::{MessageBody, UtcTimestamp};
 use wall_e_core::{AccountId, ChatId, IdentityId, OutboxId, PortError, RemoteId};
+use wall_e_storage::SqliteStore;
 
 use crate::mock::MockMessengerAdapter;
 use crate::{
@@ -174,4 +179,52 @@ async fn supervisor_reports_bounded_queue_overflow() {
         tokio::task::yield_now().await;
     }
     assert!(matches!(supervisor.shutdown().await, Err(AdapterError::QueueFull)));
+}
+
+#[tokio::test]
+async fn incoming_processing_uses_phase_one_transactional_deduplication() {
+    let store = SqliteStore::connect_in_memory().await.unwrap();
+    let repositories = store.repositories();
+    repositories
+        .insert_account(&Account {
+            id: AccountId::new("account-1").unwrap(),
+            platform: Platform::Mock,
+            account_kind: AccountKind::Bot,
+            remote_id: RemoteId::new("remote-account").unwrap(),
+            credential_ref: None,
+            state: AccountState::Connected,
+            capabilities: Capabilities::default(),
+            created_at: timestamp(),
+        })
+        .await
+        .unwrap();
+    repositories
+        .insert_chat(&Chat {
+            id: ChatId::new("chat-1").unwrap(),
+            account_id: AccountId::new("account-1").unwrap(),
+            remote_chat_id: RemoteId::new("remote-chat").unwrap(),
+            title: wall_e_core::DisplayName::new("Synthetic").unwrap(),
+            kind: ChatKind::Direct,
+            updated_at: timestamp(),
+        })
+        .await
+        .unwrap();
+    let update = IncomingUpdate {
+        event: InboundEvent {
+            account_id: AccountId::new("account-1").unwrap(),
+            remote_event_id: RemoteId::new("event-1").unwrap(),
+            normalized_payload: json!({"synthetic": true}),
+            received_at: timestamp(),
+        },
+        message: None,
+        cursor: None,
+    };
+    assert_eq!(
+        crate::process_incoming(&repositories, update.clone()).await.unwrap(),
+        EventDisposition::Inserted
+    );
+    assert_eq!(
+        crate::process_incoming(&repositories, update).await.unwrap(),
+        EventDisposition::Duplicate
+    );
 }

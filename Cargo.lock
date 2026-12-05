@@ -4455,6 +4455,7 @@ dependencies = [
  "tokio",
  "tokio-util",
  "wall-e-core",
+ "wall-e-storage",
 ]
 
 [[package]]
