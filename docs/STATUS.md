@@ -1,10 +1,10 @@
 # Implementation status
 
-- State: PHASE_1_FINALIZED_PENDING_MAIN_FAST_FORWARD
+- State: PHASE_2_IMPLEMENTED_PENDING_OWNER_REVIEW
 - Date: 2026-12-06
-- Branch: `feat/phase-1-core-storage`
+- Branch: `feat/phase-2-messenger-engine`
 - Baseline: `3a71c7b`
-- Current milestone: Phase 1 — Core and storage finalization
+- Current milestone: Phase 2 — Universal Messenger Engine
 
 ## Completed
 
@@ -16,6 +16,12 @@ synthetic isolation tests, ADR and architecture review.
 
 No real messenger integrations, external AI calls, production credential
 storage, centralized backend or automatic sending were introduced.
+
+Phase 2 adds adapter contracts, a capability registry, connection state machine,
+connection manager, bounded Tokio supervisor, cancellation, normalized inbound
+processing, authorized outbox-backed outbound processing and a synthetic Mock
+adapter. Telegram, WhatsApp, Instagram, Viber and MAX remain stable identifiers
+without live adapters.
 
 ## Database schema
 
@@ -33,9 +39,10 @@ busy timeout. Account/chat composite constraints prevent cross-account rows.
 | `cargo check --workspace --locked` | PASS |
 | `cargo clippy --workspace --all-targets --locked -- -D warnings` | PASS |
 | `cargo test -p wall-e-core` | PASS — 6 tests |
+| `cargo test -p wall-e-runtime` | PASS — 7 tests |
 | `cargo check -p wall-e-storage` | PASS |
 | `cargo test -p wall-e-storage` | PASS — 6 integration tests |
-| `cargo test --workspace --locked` | PASS — all workspace tests |
+| `cargo test --workspace --locked` | PASS — core 6, runtime 7, storage 6 |
 | `bun install --frozen-lockfile` | PASS |
 | `bun run lint` | PASS |
 | `bun run typecheck` | PASS |
@@ -60,12 +67,10 @@ signing and live adapter policy review remain open release decisions.
 
 - Native Windows/macOS CI and desktop lifecycle smoke tests are not verified in
   this Linux session.
-- Task scheduling and notification execution remain later application-layer
-  concerns; this phase provides their schema and the outbox/audit persistence
-  boundary only.
+- Task scheduling, notification execution and live adapters remain later
+  application/platform concerns.
 - `cargo audit`, `cargo deny`, gitleaks, Trivy and OSV Scanner are not installed.
-- Phase 2 requires owner review; finalization is being fast-forwarded locally
-  to `main`; no remote push was performed.
+- Phase 2 requires owner review; no remote push or merge was performed.
 
 ## Proposed Phase 2 plan
 
