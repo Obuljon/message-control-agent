@@ -5318,6 +5318,7 @@ dependencies = [
  "tauri-plugin-notification",
  "tauri-plugin-single-instance",
  "tauri-plugin-window-state",
+ "tokio",
  "wall-e-adapter-max",
  "wall-e-core",
  "wall-e-platform",

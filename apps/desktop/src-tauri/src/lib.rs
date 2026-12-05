@@ -11,7 +11,9 @@ use wall_e_core::{
     AccountId, CredentialError, CredentialKey, CredentialStore, RuntimeStatus, SecretValue,
 };
 use wall_e_platform::OsCredentialStore;
-use wall_e_runtime::{BackgroundRuntime, MessengerAdapter, RuntimeService, RuntimeSettings};
+use wall_e_runtime::{
+    BackgroundRuntime, BackgroundStartError, MessengerAdapter, RuntimeService, RuntimeSettings,
+};
 
 struct AppRuntime {
     service: RuntimeService,
@@ -69,19 +71,18 @@ fn map_credential_error(error: CredentialError) -> String {
 }
 
 impl AppRuntime {
-    fn new(settings_path: PathBuf, state: PersistedRuntimeState) -> Self {
+    fn new(
+        settings_path: PathBuf,
+        state: PersistedRuntimeState,
+        runtime_handle: &tauri::async_runtime::TokioHandle,
+    ) -> Result<Self, BackgroundStartError> {
         let mut service = RuntimeService::default();
         service.set_settings(state.settings);
         if state.automation_paused {
             let _ = service.pause();
         }
-        service.set_background_active(true);
-        Self {
-            service,
-            background: Some(BackgroundRuntime::start()),
-            settings_path,
-            quitting: false,
-        }
+        let background = BackgroundRuntime::start_with_handle(runtime_handle)?;
+        Ok(Self { service, background: Some(background), settings_path, quitting: false })
     }
 
     fn status(&self) -> RuntimeStatus {
@@ -390,7 +391,10 @@ pub fn run() {
         .setup(|app| {
             let settings_path = settings_path(app.handle());
             let state = load_state(app.handle());
-            app.manage(Mutex::new(AppRuntime::new(settings_path, state)));
+            let runtime_handle = tauri::async_runtime::handle();
+            let app_runtime = AppRuntime::new(settings_path, state, runtime_handle.inner())
+                .map_err(|error| Box::new(error) as Box<dyn std::error::Error>)?;
+            app.manage(Mutex::new(app_runtime));
             if std::env::args().any(|argument| argument == "--autostart")
                 && let Some(window) = app.get_webview_window("main")
             {
@@ -466,5 +470,19 @@ mod tests {
         let requested = RuntimeSettings { autostart_enabled: true, ..current.clone() };
 
         assert!(validate_settings_update(&current, &requested).is_err());
+    }
+
+    #[test]
+    fn app_runtime_owns_one_background_supervisor_slot() {
+        let executor = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+        let handle = executor.handle().clone();
+        let runtime = AppRuntime::new(
+            PathBuf::from("/tmp/walle-runtime-startup-test.json"),
+            PersistedRuntimeState::default(),
+            &handle,
+        )
+        .unwrap();
+
+        assert!(runtime.background.is_some());
     }
 }

@@ -13,7 +13,7 @@ pub use adapter::{
     AdapterCapabilities, AdapterError, AuthorizedSend, IncomingUpdate, MessengerAdapter,
     SUPPORTED_PLATFORMS, SendReceipt,
 };
-pub use background::{BackgroundHealth, BackgroundRuntime};
+pub use background::{BackgroundHealth, BackgroundRuntime, BackgroundStartError};
 pub use connection::{AdapterRegistry, ConnectionManager, ConnectionState};
 pub use lifecycle::{LifecycleController, LifecycleError, RuntimeSettings, RuntimeState};
 pub use outbound::{SendError, process_incoming, send_authorized};
