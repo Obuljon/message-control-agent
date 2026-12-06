@@ -121,6 +121,12 @@ were supplied. This verifies dynamic loading, symbol resolution, client
 creation, request correlation, response copying/parsing and cleanup at the
 actual ABI boundary.
 
+The same probe was attempted once more after the final commits, but Cargo had
+to rebuild dependencies after the target cleanup and the filesystem filled
+before the test binary started. That rerun is recorded as blocked by disk
+capacity; it does not invalidate the earlier one-test PASS, and no source code
+changed between the successful probe and the documentation-only commit.
+
 ## Session protection and encrypted storage
 
 API hashes and TDLib database keys continue to use the existing native OS
@@ -176,6 +182,16 @@ panic occurred. GUI interaction was not available to automation in this
 session, so window, tray and button behavior are not claimed as automated
 passes.
 
+## Disk management
+
+The native build and Tauri verification use `.native/` for generated source,
+build and Cargo artifacts; it is ignored and never committed. The initial
+scoped Cargo cleanup removed 18.1 GiB. A later post-commit probe rebuild filled
+the filesystem before the test started; `cargo clean --manifest-path
+Cargo.toml --target-dir "$PWD/.native/cargo-target"` removed only that exact
+generated target and recovered 12.2 GiB. No unrelated project files, user data,
+databases or credentials were removed.
+
 ## Verification
 
 | Check | Result |
@@ -195,6 +211,7 @@ passes.
 | Temporary-port Linux startup | PASS — process launch, no Tokio panic; GUI interaction unavailable |
 | Native TDLib source build | PASS — pinned official source, Linux x86_64 |
 | Real native FFI integration test | PASS — 1 ignored test executed against built `libtdjson.so` |
+| Final post-commit native probe rerun | BLOCKED — dependency rebuild exhausted the filesystem before test startup; generated target then cleaned |
 | Windows/macOS/ARM64 native builds | NOT RUN — native runners unavailable |
 | Advisory scanners | NOT AVAILABLE — not installed |
 
@@ -214,8 +231,8 @@ The native branch remains unmerged and unpushed.
 
 ## Remaining blockers
 
-- Install/verify CMake and native TDLib build dependencies on CI runners.
-- Record the source archive digest and build provenance for the pinned commit.
+- Install/verify CMake and native TDLib build dependencies on CI runners for
+  targets other than the verified Linux x86_64 environment.
 - Build and smoke-test all five target architectures natively.
 - Complete signed packaging, loader-path, notarization and update review.
 - Complete ADR-0010 encrypted WALL-E SQLite design and implementation.
