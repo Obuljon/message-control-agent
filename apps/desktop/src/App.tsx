@@ -187,6 +187,7 @@ function TelegramPanel({ status }: { status: TelegramStatus | null }) {
           <p className="mt-2 text-slate-500">TDLib version: {status?.tdlib_version ?? "not verified"}</p>
           <p className="mt-2 text-slate-500">Credential vault: {status?.credential_vault.replaceAll("_", " ") ?? "unavailable"}</p>
           <p className="mt-2 text-slate-500">Protected storage: {status?.protected_storage.replaceAll("_", " ") ?? "unavailable"}</p>
+          <p className="mt-2 text-slate-500">Authorization: {status?.authorization.replaceAll("_", " ") ?? "disabled"}</p>
           <p className="mt-2 text-slate-500">Security readiness: {status?.security_ready ? "ready" : "blocked"}</p>
         </div>
         <div className="rounded-xl border border-slate-800 bg-slate-950/60 p-4 text-sm text-slate-300">

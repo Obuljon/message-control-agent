@@ -15,6 +15,7 @@ export type TelegramStatus = {
   protected_storage: "unavailable";
   security_ready: boolean;
   state: "disabled";
+  authorization: "required" | "disabled";
   authenticated: boolean;
   account: string | null;
   capabilities: ["user_authorization", "chat_discovery", "incoming_updates", "authorized_text"];

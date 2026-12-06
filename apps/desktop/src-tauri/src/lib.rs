@@ -56,6 +56,13 @@ enum TelegramConnectionState {
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "snake_case")]
+enum TelegramAuthorizationState {
+    Required,
+    Disabled,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "snake_case")]
 enum TelegramNativeState {
     LibraryUnavailable,
     LibraryAvailable,
@@ -92,6 +99,7 @@ struct TelegramStatus {
     protected_storage: TelegramStorageState,
     security_ready: bool,
     state: TelegramConnectionState,
+    authorization: TelegramAuthorizationState,
     authenticated: bool,
     account: Option<&'static str>,
     capabilities: [&'static str; 4],
@@ -171,6 +179,7 @@ async fn get_telegram_status(app: AppHandle) -> TelegramStatus {
             }
         }
     }
+    let security_ready = false;
     TelegramStatus {
         integration: "official_tdlib",
         native_transport,
@@ -178,8 +187,13 @@ async fn get_telegram_status(app: AppHandle) -> TelegramStatus {
         tdlib_version,
         credential_vault,
         protected_storage: TelegramStorageState::Unavailable,
-        security_ready: false,
+        security_ready,
         state: TelegramConnectionState::Disabled,
+        authorization: if security_ready {
+            TelegramAuthorizationState::Required
+        } else {
+            TelegramAuthorizationState::Disabled
+        },
         authenticated: false,
         account: None,
         capabilities: [
