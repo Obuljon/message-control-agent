@@ -27,6 +27,8 @@ wall-e-core.workspace = true
 wall-e-platform.workspace = true
 wall-e-runtime.workspace = true
 wall-e-storage.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
 
 [dev-dependencies]
 tokio.workspace = true

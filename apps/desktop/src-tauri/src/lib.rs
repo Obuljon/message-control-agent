@@ -7,7 +7,6 @@ use tauri::menu::{Menu, MenuItem};
 use tauri::tray::TrayIconBuilder;
 use tauri::{AppHandle, Manager, WindowEvent};
 use wall_e_adapter_max::{MaxAdapter, ReqwestMaxTransport};
-use wall_e_adapter_telegram::{NativeTdJsonTransport, NativeTdJsonTransportConfig};
 use wall_e_core::{
     AccountId, CredentialError, CredentialKey, CredentialStore, RuntimeStatus, SecretValue,
 };
@@ -15,11 +14,18 @@ use wall_e_platform::OsCredentialStore;
 use wall_e_runtime::{
     BackgroundRuntime, BackgroundStartError, MessengerAdapter, RuntimeService, RuntimeSettings,
 };
-use wall_e_storage::SqliteStore;
+
+mod storage;
+mod telegram_lifecycle;
+
+use storage::{ProtectedStorageRuntime, ProtectedStorageStatus};
+use telegram_lifecycle::TelegramLifecycle;
 
 struct AppRuntime {
     service: RuntimeService,
     background: Option<BackgroundRuntime>,
+    storage: Option<ProtectedStorageRuntime>,
+    telegram: Option<TelegramLifecycle>,
     settings_path: PathBuf,
     quitting: bool,
 }
@@ -53,6 +59,10 @@ struct MaxAccountStatus {
 #[serde(rename_all = "snake_case")]
 enum TelegramConnectionState {
     Disabled,
+    WaitingForStorage,
+    ReadyForAuthorization,
+    Blocked,
+    Stopped,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -87,6 +97,7 @@ enum TelegramVaultState {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "snake_case")]
 enum TelegramStorageState {
+    Starting,
     Available,
     Unavailable,
 }
@@ -148,66 +159,78 @@ fn configured_tdlib_path(app: &AppHandle) -> Option<PathBuf> {
     app.path().resource_dir().ok().map(|path| path.join("tdlib").join(tdlib_library_name()))
 }
 
-fn probe_root(app: &AppHandle) -> Option<PathBuf> {
-    app.path().app_cache_dir().ok().map(|path| path.join("telegram-readiness"))
+fn telegram_session_root(app: &AppHandle) -> Option<PathBuf> {
+    app.path().app_data_dir().ok().map(|path| path.join("telegram"))
 }
 
 #[tauri::command]
-async fn get_telegram_status(app: AppHandle) -> TelegramStatus {
-    let credential_vault = match OsCredentialStore::probe() {
-        Ok(()) => TelegramVaultState::Available,
-        Err(_) => TelegramVaultState::Unavailable,
-    };
-    let mut native_transport = TelegramNativeState::LibraryUnavailable;
-    let mut native_client = TelegramClientState::NotChecked;
-    let mut tdlib_version = None;
-    if let (Some(library_path), Some(session_root)) =
-        (configured_tdlib_path(&app), probe_root(&app))
-    {
-        let config = NativeTdJsonTransportConfig {
-            library_path,
-            session_root,
-            request_timeout: std::time::Duration::from_secs(10),
-            queue_capacity: 32,
-        };
-        if let Ok(transport) = NativeTdJsonTransport::new(config) {
-            native_transport = TelegramNativeState::LibraryAvailable;
-            match transport.verify_native_client().await {
-                Ok(verification) => {
-                    tdlib_version = Some(verification.tdlib_version);
-                    native_client = TelegramClientState::Verified;
-                }
-                Err(_) => native_client = TelegramClientState::VerificationFailed,
+fn get_telegram_status(state: tauri::State<'_, Mutex<AppRuntime>>) -> TelegramStatus {
+    let runtime = state.lock().expect("runtime state mutex is not poisoned");
+    let snapshot =
+        runtime.telegram.as_ref().map(TelegramLifecycle::snapshot).unwrap_or_else(|| {
+            telegram_lifecycle::TelegramLifecycleSnapshot {
+                native_transport: TelegramNativeState::LibraryUnavailable,
+                native_client: TelegramClientState::NotChecked,
+                tdlib_version: None,
+                state: TelegramConnectionState::Stopped,
             }
+        });
+    let storage = runtime
+        .storage
+        .as_ref()
+        .map(ProtectedStorageRuntime::status)
+        .unwrap_or(ProtectedStorageStatus::Unavailable("storage_state_unavailable".to_owned()));
+    let credential_vault = match &storage {
+        ProtectedStorageStatus::Starting => TelegramVaultState::Unavailable,
+        ProtectedStorageStatus::Ready => TelegramVaultState::Available,
+        ProtectedStorageStatus::Unavailable(reason) if reason == "credential_vault_unavailable" => {
+            TelegramVaultState::Unavailable
         }
-    }
-    let security_ready = false;
-    let protected_storage = if matches!(credential_vault, TelegramVaultState::Available)
-        && SqliteStore::probe_encryption().await.is_ok()
-    {
-        TelegramStorageState::Available
-    } else {
-        TelegramStorageState::Unavailable
+        ProtectedStorageStatus::Unavailable(_) | ProtectedStorageStatus::Stopped => {
+            TelegramVaultState::Available
+        }
     };
-    let message = if matches!(protected_storage, TelegramStorageState::Available) {
-        "Native TDLib and encrypted-storage capabilities are ready; live authentication remains disabled until owner approval and platform-policy gates pass."
+    let protected_storage = match storage {
+        ProtectedStorageStatus::Starting => TelegramStorageState::Starting,
+        ProtectedStorageStatus::Ready => TelegramStorageState::Available,
+        ProtectedStorageStatus::Unavailable(_) | ProtectedStorageStatus::Stopped => {
+            TelegramStorageState::Unavailable
+        }
+    };
+    let message = match snapshot.state {
+        TelegramConnectionState::ReadyForAuthorization
+            if matches!(protected_storage, TelegramStorageState::Available) =>
+        {
+            "Protected storage and native TDLib are ready for approved authorization testing; live authentication remains disabled."
+        }
+        TelegramConnectionState::WaitingForStorage | TelegramConnectionState::Disabled
+            if matches!(protected_storage, TelegramStorageState::Starting) =>
+        {
+            "WALL-E is opening protected storage before preparing the Telegram authorization interface."
+        }
+        TelegramConnectionState::Blocked => {
+            "Telegram preparation is blocked because protected storage or native TDLib verification is unavailable."
+        }
+        _ => {
+            "Telegram authorization is disabled until explicit owner approval and platform-policy gates pass."
+        }
+    };
+    let authorization = if matches!(snapshot.state, TelegramConnectionState::ReadyForAuthorization)
+    {
+        TelegramAuthorizationState::Required
     } else {
-        "Telegram remains disabled because the credential vault or encrypted-storage capability is unavailable."
+        TelegramAuthorizationState::Disabled
     };
     TelegramStatus {
         integration: "official_tdlib",
-        native_transport,
-        native_client,
-        tdlib_version,
+        native_transport: snapshot.native_transport,
+        native_client: snapshot.native_client,
+        tdlib_version: snapshot.tdlib_version,
         credential_vault,
         protected_storage,
-        security_ready,
-        state: TelegramConnectionState::Disabled,
-        authorization: if security_ready {
-            TelegramAuthorizationState::Required
-        } else {
-            TelegramAuthorizationState::Disabled
-        },
+        security_ready: false,
+        state: snapshot.state,
+        authorization,
         authenticated: false,
         account: None,
         capabilities: [
@@ -218,6 +241,19 @@ async fn get_telegram_status(app: AppHandle) -> TelegramStatus {
         ],
         message: message.to_owned(),
     }
+}
+
+#[tauri::command]
+fn get_protected_storage_status(
+    state: tauri::State<'_, Mutex<AppRuntime>>,
+) -> ProtectedStorageStatus {
+    state
+        .lock()
+        .expect("runtime state mutex is not poisoned")
+        .storage
+        .as_ref()
+        .map(ProtectedStorageRuntime::status)
+        .unwrap_or(ProtectedStorageStatus::Stopped)
 }
 
 fn map_credential_error(error: CredentialError) -> String {
@@ -237,15 +273,32 @@ fn map_credential_error(error: CredentialError) -> String {
 impl AppRuntime {
     fn new(
         settings_path: PathBuf,
+        storage_path: PathBuf,
         state: PersistedRuntimeState,
         runtime_handle: &tauri::async_runtime::TokioHandle,
+        library_path: Option<PathBuf>,
+        session_root: Option<PathBuf>,
     ) -> Result<Self, BackgroundStartError> {
         let mut service = RuntimeService::default();
         service.set_settings(state.settings);
         if state.automation_paused {
             let _ = service.pause();
         }
-        let mut runtime = Self { service, background: None, settings_path, quitting: false };
+        let storage = ProtectedStorageRuntime::start(runtime_handle, storage_path, "primary");
+        let telegram = TelegramLifecycle::start(
+            runtime_handle,
+            storage.status_handle(),
+            library_path,
+            session_root,
+        );
+        let mut runtime = Self {
+            service,
+            background: None,
+            storage: Some(storage),
+            telegram: Some(telegram),
+            settings_path,
+            quitting: false,
+        };
         runtime.start_background(runtime_handle)?;
         Ok(runtime)
     }
@@ -290,6 +343,10 @@ fn settings_path(app: &AppHandle) -> PathBuf {
     app.path().app_data_dir().unwrap_or_else(|_| PathBuf::from(".")).join("runtime-settings.json")
 }
 
+fn storage_path(app: &AppHandle) -> PathBuf {
+    app.path().app_data_dir().unwrap_or_else(|_| PathBuf::from(".")).join("walle.db")
+}
+
 fn persist_state(path: &PathBuf, state: &PersistedRuntimeState) -> Result<(), String> {
     let parent = path.parent().ok_or_else(|| "settings path is unavailable".to_owned())?;
     fs::create_dir_all(parent).map_err(|_| "settings directory could not be created".to_owned())?;
@@ -320,7 +377,7 @@ fn notify_state(app: &AppHandle, body: &'static str) {
 }
 
 fn graceful_exit(app: &AppHandle) {
-    let background = {
+    let (background, telegram, storage) = {
         let state = app.state::<Mutex<AppRuntime>>();
         let Ok(mut runtime) = state.lock() else { return };
         if runtime.quitting {
@@ -328,11 +385,19 @@ fn graceful_exit(app: &AppHandle) {
         }
         runtime.quitting = true;
         runtime.service.begin_shutdown();
-        runtime.background.take()
+        (runtime.background.take(), runtime.telegram.take(), runtime.storage.take())
     };
-    if let Some(mut background) = background {
-        tauri::async_runtime::block_on(background.shutdown());
-    }
+    tauri::async_runtime::block_on(async move {
+        if let Some(mut telegram) = telegram {
+            telegram.shutdown().await;
+        }
+        if let Some(mut background) = background {
+            background.shutdown().await;
+        }
+        if let Some(mut storage) = storage {
+            storage.shutdown().await;
+        }
+    });
     if let Ok(mut runtime) = app.state::<Mutex<AppRuntime>>().lock() {
         runtime.service.finish_shutdown();
     }
@@ -566,10 +631,18 @@ pub fn run() {
     builder
         .setup(|app| {
             let settings_path = settings_path(app.handle());
+            let storage_path = storage_path(app.handle());
             let state = load_state(app.handle());
             let runtime_handle = tauri::async_runtime::handle();
-            let app_runtime = AppRuntime::new(settings_path, state, runtime_handle.inner())
-                .map_err(|error| Box::new(error) as Box<dyn std::error::Error>)?;
+            let app_runtime = AppRuntime::new(
+                settings_path,
+                storage_path,
+                state,
+                runtime_handle.inner(),
+                configured_tdlib_path(app.handle()),
+                telegram_session_root(app.handle()),
+            )
+            .map_err(|error| Box::new(error) as Box<dyn std::error::Error>)?;
             app.manage(Mutex::new(app_runtime));
             if std::env::args().any(|argument| argument == "--autostart")
                 && let Some(window) = app.get_webview_window("main")
@@ -606,7 +679,8 @@ pub fn run() {
             save_max_credential,
             test_max_connection,
             delete_max_credential,
-            get_telegram_status
+            get_telegram_status,
+            get_protected_storage_status
         ])
         .build(tauri::generate_context!())
         .expect("error while building WALL-E")
@@ -655,8 +729,11 @@ mod tests {
         let handle = executor.handle().clone();
         let mut runtime = AppRuntime::new(
             PathBuf::from("/tmp/walle-runtime-startup-test.json"),
+            PathBuf::from("/tmp/walle-runtime-startup-test.db"),
             PersistedRuntimeState::default(),
             &handle,
+            None,
+            None,
         )
         .unwrap();
 

@@ -12,9 +12,9 @@ export type TelegramStatus = {
   native_client: "not_checked" | "verified" | "verification_failed";
   tdlib_version: string | null;
   credential_vault: "available" | "unavailable";
-  protected_storage: "available" | "unavailable";
+  protected_storage: "starting" | "available" | "unavailable";
   security_ready: boolean;
-  state: "disabled";
+  state: "disabled" | "waiting_for_storage" | "ready_for_authorization" | "blocked" | "stopped";
   authorization: "required" | "disabled";
   authenticated: boolean;
   account: string | null;

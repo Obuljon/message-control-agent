@@ -170,7 +170,7 @@ function TelegramPanel({ status }: { status: TelegramStatus | null }) {
           <p className="text-xs font-semibold uppercase tracking-[0.24em] text-cyan-300">Telegram · TDLib</p>
           <h2 className="mt-2 text-xl font-semibold text-white">User-account integration</h2>
           <p className="mt-2 max-w-2xl text-sm leading-6 text-slate-400">
-            The official TDLib transport boundary and synthetic adapter tests are ready. Native TDLib, account authentication, phone numbers, codes and live messages remain disabled until their separate supply-chain and encrypted-storage gates pass.
+            The official TDLib transport is managed by the Rust runtime and verified without authentication. The authorization interface is ready for separately approved testing; phone numbers, codes, AI processing and live messages remain disabled here.
           </p>
         </div>
         <span className="rounded-full border border-amber-400/40 px-3 py-1 text-xs text-amber-200">

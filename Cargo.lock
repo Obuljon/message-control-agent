@@ -5359,6 +5359,7 @@ dependencies = [
  "tauri-plugin-single-instance",
  "tauri-plugin-window-state",
  "tokio",
+ "tokio-util",
  "wall-e-adapter-max",
  "wall-e-adapter-telegram",
  "wall-e-core",
