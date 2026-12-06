@@ -8,6 +8,31 @@
 - Local `main`: `ebf61d3` — encrypted-storage and Linux runtime verification fast-forward
 - Protected runtime: integrated and Linux-verified
 
+## Telegram MVP acceptance review
+
+Owner GUI evidence identified stale synthetic chats remaining visible after the
+selected account left the authorized state. The Rust synthetic boundary now
+denies chat/message reads for unauthorized accounts, and the React workspace
+clears stale chat selection and messages when account authorization changes.
+The authorization gate remains debug-only and default-deny; unsupported TDLib
+states remain sanitized and fail closed.
+
+Latest verification after the fix:
+
+| Check | Result |
+|---|---|
+| `cargo fmt --all -- --check` | PASS |
+| `cargo check --workspace --locked --all-features --offline` | PASS |
+| `cargo clippy --workspace --all-targets --locked --all-features --offline -- -D warnings` | PASS |
+| `cargo test --workspace --locked --all-features --offline` | PASS — 72 non-ignored tests; 2 environment/native tests intentionally ignored |
+| `bun run lint`, `bun run typecheck`, `bun run test`, `bun run build` | PASS — 2 frontend tests |
+| `bun run tauri build --debug` | PASS |
+| Real Linux `WALLE_ENABLE_TELEGRAM_AUTHORIZATION=1 bun run tauri dev` | PASS — process stayed alive, TDLib 1.8.71 readiness observed, clean shutdown |
+
+No live Telegram authentication, credentials, personal messages or AI
+processing were used. Direct GUI interaction remains owner/manual evidence;
+native Windows/macOS verification is not claimed.
+
 ## Completed
 
 Phase -1 and Phase 0 are preserved. Phase 1 provides typed domain identifiers,

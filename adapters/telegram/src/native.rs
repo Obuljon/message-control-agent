@@ -788,7 +788,7 @@ fn restrict_directory(path: &Path) -> std::io::Result<()> {
 mod tests {
     use super::*;
 
-    static OK_RESPONSE: &[u8] = br#"{"@type":"ok"} "#;
+    static OK_RESPONSE: &[u8] = b"{\"@type\":\"ok\"}\0";
 
     unsafe extern "C" fn fake_create() -> *mut c_void {
         Box::into_raw(Box::new(0_u8)).cast()

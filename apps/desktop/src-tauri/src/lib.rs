@@ -283,8 +283,14 @@ fn get_protected_storage_status(
 }
 
 fn telegram_authorization_enabled() -> bool {
-    cfg!(debug_assertions)
-        && std::env::var("WALLE_ENABLE_TELEGRAM_AUTHORIZATION").as_deref() == Ok("1")
+    telegram_authorization_enabled_for(
+        cfg!(debug_assertions),
+        std::env::var("WALLE_ENABLE_TELEGRAM_AUTHORIZATION").ok().as_deref(),
+    )
+}
+
+fn telegram_authorization_enabled_for(debug_build: bool, gate_value: Option<&str>) -> bool {
+    debug_build && gate_value == Some("1")
 }
 
 fn telegram_account_id(value: String) -> Result<AccountId, String> {
@@ -1218,6 +1224,14 @@ mod tests {
         let serialized = serde_json::to_string(&status).unwrap();
         assert!(!serialized.contains("synthetic-password"));
         assert!(!serialized.contains("synthetic-api-hash"));
+    }
+
+    #[test]
+    fn telegram_authorization_gate_is_default_deny() {
+        assert!(!telegram_authorization_enabled_for(false, Some("1")));
+        assert!(!telegram_authorization_enabled_for(true, None));
+        assert!(!telegram_authorization_enabled_for(true, Some("0")));
+        assert!(telegram_authorization_enabled_for(true, Some("1")));
     }
 
     #[test]

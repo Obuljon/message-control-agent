@@ -184,7 +184,10 @@ impl MvpState {
     }
 
     pub(crate) fn chats(&self, account_id: &str) -> Result<Vec<SyntheticChat>, String> {
-        self.account(account_id)?;
+        let account = self.account(account_id)?;
+        if account.authorization != SyntheticAuthorizationState::Ready {
+            return Ok(Vec::new());
+        }
         Ok(self.chats.values().filter(|chat| chat.account_id == account_id).cloned().collect())
     }
 
@@ -193,7 +196,10 @@ impl MvpState {
         account_id: &str,
         chat_id: &str,
     ) -> Result<Vec<SyntheticMessage>, String> {
-        self.account(account_id)?;
+        let account = self.account(account_id)?;
+        if account.authorization != SyntheticAuthorizationState::Ready {
+            return Err("the synthetic account is not authorized".to_owned());
+        }
         let chat = self.chat(chat_id)?;
         if chat.account_id != account_id {
             return Err("chat does not belong to the selected account".to_owned());
@@ -347,6 +353,20 @@ mod tests {
         assert_eq!(message.direction, "outbound");
         assert!(state.messages("synthetic-demo", "unknown-chat").is_err());
         assert!(state.messages("synthetic-authorization", "synthetic-demo-chat-1").is_err());
+    }
+
+    #[test]
+    fn synthetic_chat_reads_are_denied_after_disconnect() {
+        let mut state = MvpState::default();
+        assert_eq!(state.chats("synthetic-demo").unwrap().len(), 2);
+
+        state.disconnect("synthetic-demo").unwrap();
+
+        assert!(state.chats("synthetic-demo").unwrap().is_empty());
+        assert_eq!(
+            state.messages("synthetic-demo", "synthetic-demo-chat-1"),
+            Err("the synthetic account is not authorized".to_owned())
+        );
     }
 
     #[test]

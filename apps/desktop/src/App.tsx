@@ -32,6 +32,7 @@ import {
   type TelegramAuthState,
   type TelegramAuthorizationStatus,
   type SyntheticAuthorizationState,
+  type SyntheticAuthorizationStatus,
   type SyntheticChat,
   type SyntheticMessage,
   type SyntheticTelegramAccount,
@@ -210,7 +211,7 @@ function TelegramPanel({ status }: { status: TelegramStatus | null }) {
           <p className="text-xs font-semibold uppercase tracking-[0.24em] text-cyan-300">Telegram · TDLib</p>
           <h2 className="mt-2 text-xl font-semibold text-white">User-account integration</h2>
           <p className="mt-2 max-w-2xl text-sm leading-6 text-slate-400">
-            The official TDLib transport is managed by the Rust runtime and verified without authentication. The authorization interface is ready for separately approved testing; phone numbers, codes, AI processing and live messages remain disabled here.
+            The official TDLib transport is managed by the Rust runtime and verified without authentication. The authorization interface is ready for separately approved testing; phone numbers, codes, AI processing and live messages remain disabled by default.
           </p>
         </div>
         <span className="rounded-full border border-amber-400/40 px-3 py-1 text-xs text-amber-200">
@@ -361,7 +362,17 @@ function SyntheticTelegramPanel() {
   const [busy, setBusy] = useState(false);
 
   const selectedAccount = accounts.find((account) => account.id === selectedAccountId);
-  const selectedChat = chats.find((chat) => chat.id === selectedChatId);
+  const selectedAuthorization = selectedAccount?.authorization;
+  const visibleChats = selectedAuthorization === "ready" ? chats : [];
+  const selectedChat = visibleChats.find((chat) => chat.id === selectedChatId);
+  const visibleMessages = selectedAuthorization === "ready" && selectedChat ? messages : [];
+
+  const selectAccount = (accountId: string) => {
+    setSelectedAccountId(accountId);
+    setChats([]);
+    setSelectedChatId("");
+    setMessages([]);
+  };
 
   const refreshAccounts = () => {
     void getSyntheticTelegramAccounts()
@@ -376,7 +387,7 @@ function SyntheticTelegramPanel() {
   useEffect(refreshAccounts, []);
 
   useEffect(() => {
-    if (!selectedAccountId) {
+    if (!selectedAccountId || selectedAuthorization !== "ready") {
       return;
     }
     void getSyntheticChats(selectedAccountId)
@@ -385,22 +396,29 @@ function SyntheticTelegramPanel() {
         setSelectedChatId((current) => nextChats.some((chat) => chat.id === current) ? current : nextChats[0]?.id || "");
       })
       .catch((error: unknown) => setMessage(error instanceof Error ? error.message : "Synthetic chats could not be loaded."));
-  }, [selectedAccountId]);
+  }, [selectedAccountId, selectedAuthorization]);
 
   useEffect(() => {
-    if (!selectedAccountId || !selectedChatId) {
+    if (!selectedAccountId || !selectedChatId || selectedAuthorization !== "ready") {
       return;
     }
     void getSyntheticMessages(selectedAccountId, selectedChatId)
       .then(setMessages)
       .catch((error: unknown) => setMessage(error instanceof Error ? error.message : "Synthetic messages could not be loaded."));
-  }, [selectedAccountId, selectedChatId]);
+  }, [selectedAccountId, selectedChatId, selectedAuthorization]);
 
-  const applyAuthorization = (operation: () => Promise<unknown>) => {
+  const applyAuthorization = (operation: () => Promise<SyntheticAuthorizationStatus>) => {
     setBusy(true);
     setMessage("");
     void operation()
-      .then(() => refreshAccounts())
+      .then((next) => {
+        if (next.authorization !== "ready") {
+          setChats([]);
+          setSelectedChatId("");
+          setMessages([]);
+        }
+        refreshAccounts();
+      })
       .catch((error: unknown) => setMessage(typeof error === "string" ? error : "Synthetic authorization could not be updated."))
       .finally(() => setBusy(false));
   };
@@ -437,7 +455,7 @@ function SyntheticTelegramPanel() {
             <button
               key={account.id}
               className={`w-full rounded-xl border p-4 text-left transition ${account.id === selectedAccountId ? "border-cyan-300/70 bg-cyan-300/10" : "border-slate-800 bg-slate-950/60 hover:border-slate-600"}`}
-              onClick={() => setSelectedAccountId(account.id)}
+              onClick={() => selectAccount(account.id)}
             >
               <span className="block font-semibold text-white">{account.label}</span>
               <span className="mt-1 block text-xs text-slate-400">{authorizationLabel(account.authorization)}</span>
@@ -471,7 +489,7 @@ function SyntheticTelegramPanel() {
           <div>
             <p className="text-sm font-semibold text-white">Chats</p>
             <div className="mt-3 space-y-2">
-              {chats.length === 0 ? <p className="text-sm text-slate-500">Authorize the demo account to view synthetic chats.</p> : chats.map((chat) => (
+              {visibleChats.length === 0 ? <p className="text-sm text-slate-500">Authorize the demo account to view synthetic chats.</p> : visibleChats.map((chat) => (
                 <button key={chat.id} onClick={() => setSelectedChatId(chat.id)} className={`w-full rounded-xl border p-3 text-left ${chat.id === selectedChatId ? "border-cyan-300/70 bg-cyan-300/10" : "border-slate-800 bg-slate-950/60"}`}>
                   <span className="block text-sm font-semibold text-white">{chat.title}</span>
                   <span className="mt-1 block text-xs text-slate-400">{chat.preview}</span>
@@ -482,13 +500,13 @@ function SyntheticTelegramPanel() {
           <div className="flex min-h-64 flex-col rounded-xl border border-slate-800 bg-slate-950/60 p-4">
             <p className="text-sm font-semibold text-white">{selectedChat?.title ?? "Select a synthetic chat"}</p>
             <div className="mt-3 flex-1 space-y-2 overflow-y-auto">
-              {messages.map((item) => (
+              {visibleMessages.map((item) => (
                 <div key={item.id} className={`max-w-[90%] rounded-lg px-3 py-2 text-sm ${item.direction === "outbound" ? "ml-auto bg-cyan-400/15 text-cyan-100" : "bg-slate-800 text-slate-200"}`}>
                   <p className="text-xs text-slate-500">{item.sender}</p>
                   <p className="mt-1">{item.body}</p>
                 </div>
               ))}
-              {selectedChat && messages.length === 0 && <p className="text-sm text-slate-500">No synthetic messages yet.</p>}
+              {selectedChat && visibleMessages.length === 0 && <p className="text-sm text-slate-500">No synthetic messages yet.</p>}
             </div>
             <div className="mt-4 flex gap-2">
               <input aria-label="Synthetic message" disabled={!selectedChat || selectedAccount?.authorization !== "ready" || busy} value={draft} onChange={(event) => setDraft(event.target.value)} onKeyDown={(event) => { if (event.key === "Enter") sendMessage(); }} placeholder="Write a synthetic message" className="min-w-0 flex-1 rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-sm text-white outline-none focus:border-cyan-300 disabled:opacity-50" />
