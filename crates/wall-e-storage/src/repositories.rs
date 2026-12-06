@@ -121,6 +121,34 @@ impl AccountRepository for SqliteRepositories {
         .map_err(Self::map_db_error)?;
         row.map(TryInto::try_into).transpose()
     }
+
+    async fn list_accounts(
+        &self,
+        platform: wall_e_core::models::Platform,
+    ) -> PortResult<Vec<Account>> {
+        let rows = sqlx::query_as::<_, AccountRow>(
+            "SELECT id, platform, account_kind, remote_id, credential_ref, state,
+                    capabilities_json, created_at
+             FROM accounts WHERE platform = ? ORDER BY created_at, id",
+        )
+        .bind(format_enum(platform))
+        .fetch_all(&self.pool)
+        .await
+        .map_err(Self::map_db_error)?;
+        rows.into_iter().map(TryInto::try_into).collect()
+    }
+
+    async fn delete_account(&self, account_id: &AccountId) -> PortResult<()> {
+        let result = sqlx::query("DELETE FROM accounts WHERE id = ?")
+            .bind(account_id.as_str())
+            .execute(&self.pool)
+            .await
+            .map_err(Self::map_db_error)?;
+        if result.rows_affected() == 0 {
+            return Err(PortError::NotFound);
+        }
+        Ok(())
+    }
 }
 
 #[allow(async_fn_in_trait)]
@@ -163,6 +191,18 @@ impl ChatRepository for SqliteRepositories {
         .await
         .map_err(Self::map_db_error)?;
         row.map(TryInto::try_into).transpose()
+    }
+
+    async fn list_chats(&self, account_id: &AccountId) -> PortResult<Vec<Chat>> {
+        let rows = sqlx::query_as::<_, ChatRow>(
+            "SELECT id, account_id, remote_chat_id, title, kind, updated_at
+             FROM chats WHERE account_id = ? ORDER BY updated_at DESC, id",
+        )
+        .bind(account_id.as_str())
+        .fetch_all(&self.pool)
+        .await
+        .map_err(Self::map_db_error)?;
+        rows.into_iter().map(TryInto::try_into).collect()
     }
 }
 

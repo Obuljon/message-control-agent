@@ -8,6 +8,38 @@
 - Local `main`: `cb53c9b` — reviewed AI provider foundation fast-forward
 - Protected runtime: integrated and Linux-verified
 
+## Telegram client MVP
+
+Branch `feat/telegram-client-mvp` now bridges the existing official TDLib
+transport into the normal Chats page. The client path includes account
+switching, protected account metadata, chat discovery, search, unread counts,
+message history, incoming refresh, text composition, replies, logout and local
+account removal. Photo/document messages are represented with typed metadata;
+binary media transfer remains disabled until a secure file-picker contract is
+approved. Real Telegram data is never sent to the AI engine.
+
+The account, chat and message persistence path uses the existing protected
+SQLite repository boundary and transactional inbound-event deduplication.
+Synthetic fixtures remain in Developer Tools and automated tests only.
+
+See [ADR-0022](adr/0022-telegram-client-mvp-boundary.md) for the MVP boundary.
+
+Verification for this work:
+
+| Check | Result |
+|---|---|
+| `cargo fmt --all -- --check` | PASS |
+| `cargo check --workspace --locked` | PASS |
+| `cargo clippy --workspace --all-targets --locked -- -D warnings` | PASS |
+| `cargo test --workspace --locked --quiet` | PASS — 87 passed, 2 environment tests intentionally ignored |
+| `bun run lint` | PASS |
+| `bun run typecheck` | PASS |
+| `bun run test` | PASS — 5 frontend tests |
+| `bun run build` | PASS |
+| `bun run tauri build --debug` | PASS |
+| Source-built TDLib readiness test without authentication | PASS |
+| Linux desktop startup smoke | BLOCKED — Vite could not bind `127.0.0.1:1420` with `EPERM` before Tauri initialization; no panic or live authorization occurred |
+
 ## Telegram credential security incident
 
 Commit `14fbc77` contained real Telegram application credentials in the tracked

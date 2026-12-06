@@ -105,6 +105,16 @@ pub struct TelegramChat {
     pub remote_chat_id: RemoteId,
     pub title: DisplayName,
     pub kind: ChatKind,
+    pub unread_count: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TelegramMessageKind {
+    Text,
+    Photo,
+    Document,
+    Unsupported,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -114,6 +124,10 @@ pub struct TelegramMessage {
     pub sender_id: RemoteId,
     pub text: MessageBody,
     pub timestamp_ms: i64,
+    pub outgoing: bool,
+    pub kind: TelegramMessageKind,
+    pub media_name: Option<String>,
+    pub reply_to_message_id: Option<RemoteId>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -223,12 +237,41 @@ pub trait TelegramTransport: Send + Sync {
         account_id: &AccountId,
     ) -> Result<Vec<TelegramChat>, TelegramTransportError>;
 
+    async fn list_chat_history(
+        &self,
+        _account_id: &AccountId,
+        _chat_id: &RemoteId,
+        _from_message_id: Option<&RemoteId>,
+        _limit: u32,
+    ) -> Result<Vec<TelegramMessage>, TelegramTransportError> {
+        Err(TelegramTransportError::Unsupported)
+    }
+
+    async fn search_chats(
+        &self,
+        _account_id: &AccountId,
+        _query: &str,
+        _limit: u32,
+    ) -> Result<Vec<TelegramChat>, TelegramTransportError> {
+        Err(TelegramTransportError::Unsupported)
+    }
+
     async fn send_text(
         &self,
         account_id: &AccountId,
         target: &RemoteTarget,
         text: &str,
     ) -> Result<(), TelegramTransportError>;
+
+    async fn send_text_reply(
+        &self,
+        account_id: &AccountId,
+        target: &RemoteTarget,
+        text: &str,
+        _reply_to_message_id: Option<&RemoteId>,
+    ) -> Result<(), TelegramTransportError> {
+        self.send_text(account_id, target, text).await
+    }
 }
 
 /// Generic Telegram adapter. The adapter owns credential lookup and
@@ -277,6 +320,30 @@ where
     ) -> Result<Vec<TelegramChat>, AdapterError> {
         self.credentials(account_id)?;
         self.transport.list_chats(account_id).await.map_err(map_transport_error)
+    }
+
+    pub async fn list_chat_history(
+        &self,
+        account_id: &AccountId,
+        chat_id: &RemoteId,
+        from_message_id: Option<&RemoteId>,
+        limit: u32,
+    ) -> Result<Vec<TelegramMessage>, AdapterError> {
+        self.credentials(account_id)?;
+        self.transport
+            .list_chat_history(account_id, chat_id, from_message_id, limit)
+            .await
+            .map_err(map_transport_error)
+    }
+
+    pub async fn search_chats(
+        &self,
+        account_id: &AccountId,
+        query: &str,
+        limit: u32,
+    ) -> Result<Vec<TelegramChat>, AdapterError> {
+        self.credentials(account_id)?;
+        self.transport.search_chats(account_id, query, limit).await.map_err(map_transport_error)
     }
 }
 
@@ -347,6 +414,29 @@ where
             .await
             .map_err(map_send_error)
             .map(|()| SendReceipt::Accepted)
+    }
+}
+
+impl<S, T> TelegramAdapter<S, T>
+where
+    S: CredentialStore,
+    T: TelegramTransport,
+{
+    pub async fn send_text_reply(
+        &self,
+        account_id: &AccountId,
+        target: &RemoteTarget,
+        text: &str,
+        reply_to_message_id: Option<&RemoteId>,
+    ) -> Result<(), AdapterError> {
+        if text.chars().count() > MAX_TELEGRAM_TEXT_CHARS {
+            return Err(AdapterError::InvalidResponse);
+        }
+        self.credentials(account_id)?;
+        self.transport
+            .send_text_reply(account_id, target, text, reply_to_message_id)
+            .await
+            .map_err(map_transport_error)
     }
 }
 
@@ -461,6 +551,7 @@ pub struct MockTelegramTransport {
     chats: Mutex<Vec<TelegramChat>>,
     send_error: Mutex<Option<TelegramTransportError>>,
     sent: Mutex<Vec<(AccountId, RemoteTarget, String)>>,
+    sent_replies: Mutex<Vec<Option<RemoteId>>>,
 }
 
 impl Default for MockTelegramTransport {
@@ -472,6 +563,7 @@ impl Default for MockTelegramTransport {
             chats: Mutex::new(Vec::new()),
             send_error: Mutex::new(None),
             sent: Mutex::new(Vec::new()),
+            sent_replies: Mutex::new(Vec::new()),
         }
     }
 }
@@ -502,12 +594,12 @@ impl MockTelegramTransport {
         TelegramAuthorizationSnapshot { state, qr_link }
     }
 
-    pub fn set_update_page(&self, page: TelegramUpdatePage) {
-        *self.update_page.lock().expect("mock Telegram update lock is not poisoned") = page;
-    }
-
     pub fn set_chats(&self, chats: Vec<TelegramChat>) {
         *self.chats.lock().expect("mock Telegram chat lock is not poisoned") = chats;
+    }
+
+    pub fn set_update_page(&self, page: TelegramUpdatePage) {
+        *self.update_page.lock().expect("mock Telegram update lock is not poisoned") = page;
     }
 
     pub fn set_send_error(&self, error: Option<TelegramTransportError>) {
@@ -516,6 +608,10 @@ impl MockTelegramTransport {
 
     pub fn sent(&self) -> Vec<(AccountId, RemoteTarget, String)> {
         self.sent.lock().expect("mock Telegram sent lock is not poisoned").clone()
+    }
+
+    pub fn sent_replies(&self) -> Vec<Option<RemoteId>> {
+        self.sent_replies.lock().expect("mock Telegram reply lock is not poisoned").clone()
     }
 }
 
@@ -620,6 +716,43 @@ impl TelegramTransport for MockTelegramTransport {
         Ok(self.chats.lock().expect("mock Telegram chat lock is not poisoned").clone())
     }
 
+    async fn list_chat_history(
+        &self,
+        _account_id: &AccountId,
+        chat_id: &RemoteId,
+        _from_message_id: Option<&RemoteId>,
+        limit: u32,
+    ) -> Result<Vec<TelegramMessage>, TelegramTransportError> {
+        Ok(self
+            .update_page
+            .lock()
+            .expect("mock Telegram update lock is not poisoned")
+            .messages
+            .iter()
+            .filter(|message| message.chat_id == *chat_id)
+            .take(limit as usize)
+            .cloned()
+            .collect())
+    }
+
+    async fn search_chats(
+        &self,
+        _account_id: &AccountId,
+        query: &str,
+        limit: u32,
+    ) -> Result<Vec<TelegramChat>, TelegramTransportError> {
+        let query = query.trim().to_ascii_lowercase();
+        Ok(self
+            .chats
+            .lock()
+            .expect("mock Telegram chat lock is not poisoned")
+            .iter()
+            .filter(|chat| chat.title.as_str().to_ascii_lowercase().contains(&query))
+            .take(limit as usize)
+            .cloned()
+            .collect())
+    }
+
     async fn send_text(
         &self,
         account_id: &AccountId,
@@ -636,6 +769,31 @@ impl TelegramTransport for MockTelegramTransport {
             target.clone(),
             text.to_owned(),
         ));
+        self.sent_replies.lock().expect("mock Telegram reply lock is not poisoned").push(None);
+        Ok(())
+    }
+
+    async fn send_text_reply(
+        &self,
+        account_id: &AccountId,
+        target: &RemoteTarget,
+        text: &str,
+        _reply_to_message_id: Option<&RemoteId>,
+    ) -> Result<(), TelegramTransportError> {
+        if let Some(error) =
+            self.send_error.lock().expect("mock Telegram send lock is not poisoned").clone()
+        {
+            return Err(error);
+        }
+        self.sent.lock().expect("mock Telegram sent lock is not poisoned").push((
+            account_id.clone(),
+            target.clone(),
+            text.to_owned(),
+        ));
+        self.sent_replies
+            .lock()
+            .expect("mock Telegram reply lock is not poisoned")
+            .push(_reply_to_message_id.cloned());
         Ok(())
     }
 }
@@ -763,6 +921,10 @@ mod tests {
                 sender_id: RemoteId::new("user-9").unwrap(),
                 text: MessageBody::new("synthetic hello").unwrap(),
                 timestamp_ms: 1_700_000_000_000,
+                outgoing: false,
+                kind: TelegramMessageKind::Text,
+                media_name: None,
+                reply_to_message_id: None,
             }],
             cursor: Some("cursor-7".to_owned()),
         });
@@ -772,6 +934,54 @@ mod tests {
         assert_eq!(updates[0].event.remote_event_id.as_str(), "telegram:message:chat-42:message-7");
         assert_eq!(updates[0].event.normalized_payload["text"], "synthetic hello");
         assert_eq!(updates[0].cursor.as_ref().unwrap().cursor.as_str(), "cursor-7");
+    }
+
+    #[tokio::test]
+    async fn client_operations_support_search_history_unread_and_replies() {
+        let store = Arc::new(MockCredentialStore::new());
+        let account_id = account("telegram-a");
+        store_credentials(&store, &account_id);
+        let transport = Arc::new(MockTelegramTransport::new(TelegramAuthState::Ready));
+        let chat_id = RemoteId::new("chat-42").unwrap();
+        transport.set_chats(vec![TelegramChat {
+            remote_chat_id: chat_id.clone(),
+            title: DisplayName::new("Synthetic group").unwrap(),
+            kind: ChatKind::Group,
+            unread_count: 3,
+        }]);
+        transport.set_update_page(TelegramUpdatePage {
+            messages: vec![TelegramMessage {
+                message_id: RemoteId::new("message-7").unwrap(),
+                chat_id: chat_id.clone(),
+                sender_id: RemoteId::new("user-9").unwrap(),
+                text: MessageBody::new("synthetic reply target").unwrap(),
+                timestamp_ms: 1_700_000_000_000,
+                outgoing: false,
+                kind: TelegramMessageKind::Text,
+                media_name: None,
+                reply_to_message_id: None,
+            }],
+            cursor: None,
+        });
+        let adapter = adapter(store, transport.clone());
+
+        assert_eq!(adapter.list_chats(&account_id).await.unwrap()[0].unread_count, 3);
+        assert_eq!(adapter.search_chats(&account_id, "group", 10).await.unwrap().len(), 1);
+        assert_eq!(
+            adapter.list_chat_history(&account_id, &chat_id, None, 10).await.unwrap().len(),
+            1
+        );
+        adapter
+            .send_text_reply(
+                &account_id,
+                &RemoteTarget::Chat(chat_id),
+                "synthetic response",
+                Some(&RemoteId::new("message-7").unwrap()),
+            )
+            .await
+            .unwrap();
+        assert_eq!(transport.sent_replies().len(), 1);
+        assert_eq!(transport.sent_replies()[0].as_ref().map(RemoteId::as_str), Some("message-7"));
     }
 
     #[tokio::test]

@@ -66,6 +66,35 @@ export type TelegramAuthorizationStatus = {
   message: string;
 };
 
+export type TelegramAccountSummary = {
+  account_id: string;
+  label: string;
+  state: TelegramAuthState;
+  authenticated: boolean;
+};
+
+export type TelegramClientChat = {
+  account_id: string;
+  chat_id: string;
+  title: string;
+  kind: "direct" | "group" | "channel" | "unknown";
+  unread_count: number;
+};
+
+export type TelegramMessageKind = "text" | "photo" | "document" | "unsupported";
+
+export type TelegramClientMessage = {
+  message_id: string;
+  chat_id: string;
+  sender_id: string;
+  text: string;
+  timestamp_ms: number;
+  outgoing: boolean;
+  kind: TelegramMessageKind;
+  media_name: string | null;
+  reply_to_message_id: string | null;
+};
+
 export type SyntheticAuthorizationState =
   | "not_configured"
   | "waiting_phone_number"
@@ -297,6 +326,56 @@ export function logoutTelegramAccount(
 ): Promise<TelegramAuthorizationStatus> {
   return invoke<TelegramAuthorizationStatus>("logout_telegram_account", {
     accountId,
+  });
+}
+
+export function removeTelegramAccount(accountId: string): Promise<void> {
+  return invoke<void>("remove_telegram_account", { accountId });
+}
+
+export function getTelegramAccounts(): Promise<TelegramAccountSummary[]> {
+  return invoke<TelegramAccountSummary[]>("get_telegram_accounts");
+}
+
+export function createTelegramAccount(
+  label: string,
+): Promise<TelegramAccountSummary> {
+  return invoke<TelegramAccountSummary>("create_telegram_account", { label });
+}
+
+export function getTelegramChats(
+  accountId: string,
+  query?: string,
+): Promise<TelegramClientChat[]> {
+  return invoke<TelegramClientChat[]>("get_telegram_chats", {
+    accountId,
+    query: query?.trim() || null,
+  });
+}
+
+export function getTelegramMessages(
+  accountId: string,
+  chatId: string,
+  fromMessageId?: string,
+): Promise<TelegramClientMessage[]> {
+  return invoke<TelegramClientMessage[]>("get_telegram_messages", {
+    accountId,
+    chatId,
+    fromMessageId: fromMessageId ?? null,
+  });
+}
+
+export function sendTelegramMessage(
+  accountId: string,
+  chatId: string,
+  body: string,
+  replyToMessageId?: string,
+): Promise<void> {
+  return invoke<void>("send_telegram_message", {
+    accountId,
+    chatId,
+    body,
+    replyToMessageId: replyToMessageId ?? null,
   });
 }
 

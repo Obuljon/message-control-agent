@@ -27,12 +27,14 @@ use wall_e_core::value_objects::{DisplayName, MessageBody};
 
 use crate::{
     TelegramAccountSettings, TelegramAuthState, TelegramAuthorizationSnapshot, TelegramChat,
-    TelegramMessage, TelegramTransport, TelegramTransportError, TelegramUpdatePage,
+    TelegramMessage, TelegramMessageKind, TelegramTransport, TelegramTransportError,
+    TelegramUpdatePage,
 };
 
 const NATIVE_POLL_INTERVAL: Duration = Duration::from_millis(10);
 const MAX_DRAIN_PER_POLL: usize = 32;
 const MAX_CHAT_LIST: i64 = 100;
+const MAX_HISTORY: u32 = 100;
 const TDLIB_LOG_VERBOSITY_LEVEL: i32 = 0;
 
 type CreateFn = unsafe extern "C" fn() -> *mut c_void;
@@ -681,11 +683,109 @@ impl TelegramTransport for NativeTdJsonTransport {
         Ok(chats)
     }
 
+    async fn list_chat_history(
+        &self,
+        account_id: &AccountId,
+        chat_id: &wall_e_core::RemoteId,
+        from_message_id: Option<&wall_e_core::RemoteId>,
+        limit: u32,
+    ) -> Result<Vec<TelegramMessage>, TelegramTransportError> {
+        let Some(session) = self.session(account_id)? else {
+            return Err(TelegramTransportError::AuthRequired);
+        };
+        let limit = limit.clamp(1, MAX_HISTORY);
+        let from_message_id = from_message_id
+            .map(|value| value.as_str().parse::<i64>())
+            .transpose()
+            .map_err(|_| TelegramTransportError::InvalidResponse)?
+            .unwrap_or_default();
+        let result = self
+            .request(
+                &session,
+                json!({
+                    "@type": "getChatHistory",
+                    "chat_id": chat_id.as_str(),
+                    "from_message_id": from_message_id,
+                    "offset": 0,
+                    "limit": limit,
+                    "only_local": false,
+                }),
+            )
+            .await?;
+        let messages = result
+            .get("messages")
+            .and_then(Value::as_array)
+            .ok_or(TelegramTransportError::NativeProtocol)?
+            .iter()
+            .map(parse_telegram_message)
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(messages)
+    }
+
+    async fn search_chats(
+        &self,
+        account_id: &AccountId,
+        query: &str,
+        limit: u32,
+    ) -> Result<Vec<TelegramChat>, TelegramTransportError> {
+        let Some(session) = self.session(account_id)? else {
+            return Err(TelegramTransportError::AuthRequired);
+        };
+        let query = query.trim();
+        if query.is_empty() || query.chars().count() > 256 || query.chars().any(char::is_control) {
+            return Ok(Vec::new());
+        }
+        let result = self
+            .request(
+                &session,
+                json!({
+                    "@type": "searchChats",
+                    "query": query,
+                    "limit": limit.clamp(1, MAX_CHAT_LIST as u32),
+                }),
+            )
+            .await?;
+        let ids = result
+            .get("chat_ids")
+            .and_then(Value::as_array)
+            .ok_or(TelegramTransportError::NativeProtocol)?;
+        let mut chats = Vec::with_capacity(ids.len());
+        for chat_id in ids.iter().take(MAX_CHAT_LIST as usize) {
+            let chat_id = value_as_string(chat_id).ok_or(TelegramTransportError::NativeProtocol)?;
+            let response =
+                self.request(&session, json!({ "@type": "getChat", "chat_id": chat_id })).await?;
+            chats.push(parse_chat(&response)?);
+        }
+        Ok(chats)
+    }
+
     async fn send_text(
         &self,
         account_id: &AccountId,
         target: &RemoteTarget,
         text: &str,
+    ) -> Result<(), TelegramTransportError> {
+        self.send_text_with_reply(account_id, target, text, None).await
+    }
+
+    async fn send_text_reply(
+        &self,
+        account_id: &AccountId,
+        target: &RemoteTarget,
+        text: &str,
+        reply_to_message_id: Option<&wall_e_core::RemoteId>,
+    ) -> Result<(), TelegramTransportError> {
+        self.send_text_with_reply(account_id, target, text, reply_to_message_id).await
+    }
+}
+
+impl NativeTdJsonTransport {
+    async fn send_text_with_reply(
+        &self,
+        account_id: &AccountId,
+        target: &RemoteTarget,
+        text: &str,
+        reply_to_message_id: Option<&wall_e_core::RemoteId>,
     ) -> Result<(), TelegramTransportError> {
         let Some(session) = self.session(account_id)? else {
             return Err(TelegramTransportError::AuthRequired);
@@ -696,19 +796,21 @@ impl TelegramTransport for NativeTdJsonTransport {
         if chat_id.parse::<i64>().is_err() {
             return Err(TelegramTransportError::InvalidResponse);
         }
-        self.request(
-            &session,
-            json!({
-                "@type": "sendMessage",
-                "chat_id": chat_id,
-                "input_message_content": {
-                    "@type": "inputMessageText",
-                    "text": { "@type": "formattedText", "text": text },
-                },
-            }),
-        )
-        .await
-        .map(|_| ())
+        let mut request = json!({
+            "@type": "sendMessage",
+            "chat_id": chat_id,
+            "input_message_content": {
+                "@type": "inputMessageText",
+                "text": { "@type": "formattedText", "text": text },
+            },
+        });
+        if let Some(message_id) = reply_to_message_id {
+            request["reply_to"] = json!({
+                "@type": "inputMessageReplyToMessage",
+                "message_id": message_id.as_str(),
+            });
+        }
+        self.request(&session, request).await.map(|_| ())
     }
 }
 
@@ -759,10 +861,11 @@ fn telegram_message_from_update(
         return Ok(None);
     }
     let message = value.get("message").ok_or(TelegramTransportError::NativeProtocol)?;
-    let text = message
-        .pointer("/content/text/text")
-        .and_then(Value::as_str)
-        .ok_or(TelegramTransportError::NativeProtocol)?;
+    parse_telegram_message(message).map(Some)
+}
+
+fn parse_telegram_message(message: &Value) -> Result<TelegramMessage, TelegramTransportError> {
+    let (kind, text, media_name) = parse_message_content(message.get("content"))?;
     let sender = message
         .pointer("/sender_id/user_id")
         .or_else(|| message.pointer("/sender_id/chat_id"))
@@ -782,7 +885,14 @@ fn telegram_message_from_update(
         .ok_or(TelegramTransportError::NativeProtocol)?
         .checked_mul(1_000)
         .ok_or(TelegramTransportError::NativeProtocol)?;
-    Ok(Some(TelegramMessage {
+    let reply_to_message_id = message
+        .get("reply_to")
+        .and_then(|value| value.get("message_id"))
+        .and_then(value_as_string)
+        .map(wall_e_core::RemoteId::new)
+        .transpose()
+        .map_err(|_| TelegramTransportError::NativeProtocol)?;
+    Ok(TelegramMessage {
         message_id: wall_e_core::RemoteId::new(message_id)
             .map_err(|_| TelegramTransportError::NativeProtocol)?,
         chat_id: wall_e_core::RemoteId::new(chat_id)
@@ -791,7 +901,55 @@ fn telegram_message_from_update(
             .map_err(|_| TelegramTransportError::NativeProtocol)?,
         text: MessageBody::new(text).map_err(|_| TelegramTransportError::NativeProtocol)?,
         timestamp_ms,
-    }))
+        outgoing: message.get("is_outgoing").and_then(Value::as_bool).unwrap_or(false),
+        kind,
+        media_name,
+        reply_to_message_id,
+    })
+}
+
+fn parse_message_content(
+    content: Option<&Value>,
+) -> Result<(TelegramMessageKind, String, Option<String>), TelegramTransportError> {
+    let content = content.ok_or(TelegramTransportError::NativeProtocol)?;
+    let content_type = content
+        .get("@type")
+        .and_then(Value::as_str)
+        .ok_or(TelegramTransportError::NativeProtocol)?;
+    let caption = || {
+        content
+            .pointer("/caption/text")
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+            .map(ToOwned::to_owned)
+    };
+    let result = match content_type {
+        "messageText" => (
+            TelegramMessageKind::Text,
+            content
+                .pointer("/text/text")
+                .and_then(Value::as_str)
+                .ok_or(TelegramTransportError::NativeProtocol)?
+                .to_owned(),
+            None,
+        ),
+        "messagePhoto" => (
+            TelegramMessageKind::Photo,
+            caption().unwrap_or_else(|| "[Photo]".to_owned()),
+            Some("Photo".to_owned()),
+        ),
+        "messageDocument" => (
+            TelegramMessageKind::Document,
+            caption().unwrap_or_else(|| "[Document]".to_owned()),
+            content.pointer("/document/file_name").and_then(Value::as_str).map(ToOwned::to_owned),
+        ),
+        _ => (
+            TelegramMessageKind::Unsupported,
+            format!("[Unsupported Telegram message: {content_type}]"),
+            None,
+        ),
+    };
+    Ok(result)
 }
 
 fn parse_chat(value: &Value) -> Result<TelegramChat, TelegramTransportError> {
@@ -814,6 +972,11 @@ fn parse_chat(value: &Value) -> Result<TelegramChat, TelegramTransportError> {
             .map_err(|_| TelegramTransportError::NativeProtocol)?,
         title: DisplayName::new(title).map_err(|_| TelegramTransportError::NativeProtocol)?,
         kind,
+        unread_count: value
+            .get("unread_count")
+            .and_then(Value::as_u64)
+            .and_then(|value| u32::try_from(value).ok())
+            .unwrap_or_default(),
     })
 }
 

@@ -39,6 +39,7 @@ import {
 import {
   cancelAiRequest,
   cancelTelegramAuthorization,
+  createTelegramAccount,
   completeAiPrompt,
   createTask,
   deleteMaxCredential,
@@ -53,13 +54,18 @@ import {
   getTaskHistory,
   getTasks,
   getTelegramAuthorizationStatus,
+  getTelegramAccounts,
+  getTelegramChats,
+  getTelegramMessages,
   getTelegramStatus,
   logoutTelegramAccount,
   removeAiProviderKey,
+  removeTelegramAccount,
   runTaskNow,
   saveAiProviderSettings,
   saveMaxCredential,
   sendSyntheticMessage,
+  sendTelegramMessage,
   setAutostart,
   setRuntimeSettings,
   setTaskState,
@@ -90,6 +96,9 @@ import {
   type TaskSchedule,
   type TelegramAuthState,
   type TelegramAuthorizationStatus,
+  type TelegramAccountSummary,
+  type TelegramClientChat,
+  type TelegramClientMessage,
   type TelegramStatus,
 } from "./lib/runtime";
 import {
@@ -118,6 +127,9 @@ function App() {
   });
   const [telegramStatus, setTelegramStatus] = useState<TelegramStatus | null>(
     null,
+  );
+  const [telegramAccountId, setTelegramAccountId] = useState(
+    "telegram-primary",
   );
 
   useEffect(() => {
@@ -160,11 +172,19 @@ function App() {
         return (
           <AccountsPage
             telegramStatus={telegramStatus}
-            onConnect={() => setActivePage("telegram-authorization")}
+            onConnect={(accountId) => {
+              setTelegramAccountId(accountId);
+              setActivePage("telegram-authorization");
+            }}
           />
         );
       case "chats":
-        return <ChatsPage />;
+        return (
+          <ChatsPage
+            telegramStatus={telegramStatus}
+            onNavigate={setActivePage}
+          />
+        );
       case "ai-models":
         return <AiModelsPage />;
       case "tasks":
@@ -181,6 +201,7 @@ function App() {
         return (
           <TelegramAuthorizationPage
             status={telegramStatus}
+            accountId={telegramAccountId}
             onBack={() => setActivePage("accounts")}
             onStatusChanged={refreshTelegramStatus}
           />
@@ -440,8 +461,34 @@ function AccountsPage({
   onConnect,
 }: {
   telegramStatus: TelegramStatus | null;
-  onConnect: () => void;
+  onConnect: (accountId: string) => void;
 }) {
+  const [accounts, setAccounts] = useState<TelegramAccountSummary[]>([]);
+  const [label, setLabel] = useState("");
+  const [accountError, setAccountError] = useState("");
+
+  useEffect(() => {
+    if (!telegramStatus?.authorization_ready) return;
+    void getTelegramAccounts().then(setAccounts).catch(() => setAccounts([]));
+  }, [telegramStatus?.authorization_ready]);
+
+  const addAccount = () => {
+    const nextLabel = label.trim();
+    if (!nextLabel) return;
+    setAccountError("");
+    void createTelegramAccount(nextLabel)
+      .then((account) => {
+        setAccounts((current) => [...current, account]);
+        setLabel("");
+        onConnect(account.account_id);
+      })
+      .catch((error: unknown) =>
+        setAccountError(
+          typeof error === "string" ? error : "The account could not be added.",
+        ),
+      );
+  };
+
   return (
     <>
       <PageHeader
@@ -450,7 +497,64 @@ function AccountsPage({
         description="Each messenger keeps its own official account model and authorization lifecycle. WALL-E never impersonates a provider."
       />
       <div className="platform-list">
-        <TelegramPanel status={telegramStatus} onConnect={onConnect} />
+        <TelegramPanel
+          status={telegramStatus}
+          onConnect={() => onConnect("telegram-primary")}
+        />
+        <section className="panel platform-panel platform-telegram">
+          <div className="panel-heading">
+            <div>
+              <span className="eyebrow">Telegram accounts</span>
+              <h2>Account sessions</h2>
+            </div>
+            <span className="status-pill">{accounts.length} known</span>
+          </div>
+          <p className="panel-copy">
+            Each account has its own TDLib session and vault key. Add another
+            account only when the authorization gate is ready.
+          </p>
+          <div className="account-list">
+            {accounts.map((account) => (
+              <div className="account-row" key={account.account_id}>
+                <button
+                  className="list-item"
+                  onClick={() => onConnect(account.account_id)}
+                >
+                  <span className="list-avatar">T</span>
+                  <span>
+                    <strong>{account.label}</strong>
+                    <small>
+                      {account.authenticated ? "Connected" : account.state.replaceAll("_", " ")}
+                    </small>
+                  </span>
+                </button>
+                <Button
+                  variant="link-danger"
+                  onClick={() => {
+                    void removeTelegramAccount(account.account_id)
+                      .then(() => setAccounts((current) => current.filter((item) => item.account_id !== account.account_id)))
+                      .catch((error: unknown) => setAccountError(typeof error === "string" ? error : "The account could not be removed."));
+                  }}
+                >
+                  Remove
+                </Button>
+              </div>
+            ))}
+          </div>
+          <div className="auth-input-row">
+            <input
+              className="ui-input"
+              value={label}
+              onChange={(event) => setLabel(event.target.value)}
+              placeholder="Label for another account"
+              aria-label="New Telegram account label"
+            />
+            <Button disabled={!label.trim()} onClick={addAccount}>
+              Add account
+            </Button>
+          </div>
+          {accountError && <p className="inline-message warning-text">{accountError}</p>}
+        </section>
         <MessengerConnectionCard
           name="WhatsApp"
           tone="whatsapp"
@@ -483,32 +587,249 @@ function AccountsPage({
     </>
   );
 }
-function ChatsPage() {
+function ChatsPage({
+  telegramStatus,
+  onNavigate,
+}: {
+  telegramStatus: TelegramStatus | null;
+  onNavigate: (page: PageId) => void;
+}) {
+  const [accounts, setAccounts] = useState<TelegramAccountSummary[]>([]);
+  const [accountId, setAccountId] = useState("");
+  const [chats, setChats] = useState<TelegramClientChat[]>([]);
+  const [chatId, setChatId] = useState("");
+  const [messages, setMessages] = useState<TelegramClientMessage[]>([]);
+  const [query, setQuery] = useState("");
+  const [draft, setDraft] = useState("");
+  const [replyTo, setReplyTo] = useState<TelegramClientMessage | null>(null);
+  const [error, setError] = useState("");
+  const [loading, setLoading] = useState(false);
+
+  useEffect(() => {
+    if (!telegramStatus?.authorization_ready) {
+      return;
+    }
+    void getTelegramAccounts()
+      .then((next) => {
+        const connected = next.filter((account) => account.authenticated);
+        setAccounts(connected);
+        setAccountId((current) =>
+          connected.some((account) => account.account_id === current)
+            ? current
+            : (connected[0]?.account_id ?? ""),
+        );
+      })
+      .catch(() => setError("Telegram accounts could not be loaded."));
+  }, [telegramStatus?.authorization_ready]);
+
+  useEffect(() => {
+    if (!accountId) return;
+    void Promise.resolve()
+      .then(() => {
+        setLoading(true);
+        setError("");
+        return getTelegramChats(accountId, query);
+      })
+      .then((next) => {
+        setChats(next);
+        setChatId((current) =>
+          next.some((chat) => chat.chat_id === current)
+            ? current
+            : (next[0]?.chat_id ?? ""),
+        );
+      })
+      .catch((next: unknown) =>
+        setError(typeof next === "string" ? next : "Telegram chats could not be loaded."),
+      )
+      .finally(() => setLoading(false));
+  }, [accountId, query]);
+
+  useEffect(() => {
+    if (!accountId || !chatId) {
+      return;
+    }
+    let active = true;
+    const refresh = () => {
+      void getTelegramMessages(accountId, chatId)
+        .then((next) => {
+          if (active) setMessages(next);
+        })
+        .catch((next: unknown) => {
+          if (active) {
+            setError(typeof next === "string" ? next : "Messages could not be loaded.");
+          }
+        });
+    };
+    refresh();
+    const interval = window.setInterval(refresh, 2_000);
+    return () => {
+      active = false;
+      window.clearInterval(interval);
+    };
+  }, [accountId, chatId]);
+
+  const selectedChat = chats.find((chat) => chat.chat_id === chatId) ?? null;
+  const send = () => {
+    const body = draft.trim();
+    if (!accountId || !chatId || !body) return;
+    setLoading(true);
+    setError("");
+    void sendTelegramMessage(accountId, chatId, body, replyTo?.message_id)
+      .then(() => {
+        setDraft("");
+        setReplyTo(null);
+        return getTelegramMessages(accountId, chatId);
+      })
+      .then(setMessages)
+      .catch((next: unknown) =>
+        setError(typeof next === "string" ? next : "Telegram message was not sent."),
+      )
+      .finally(() => setLoading(false));
+  };
+
   return (
     <>
       <PageHeader
         eyebrow="Chats"
-        title="Conversations"
-        description="A familiar workspace for authorized conversations. Live Telegram chat operations remain gated; the workspace below is synthetic-only until an approved account test is complete."
+        title="Telegram conversations"
+        description="A native Telegram client workspace backed by the authorized TDLib account. WALL-E does not send message content to AI providers."
       />
-      <div className="notice-banner">
-        <ShieldCheck size={18} />
-        <span>
-          Real and synthetic data are kept separate. No live personal messages
-          are loaded on this page.
-        </span>
-      </div>
-      <SyntheticTelegramPanel showAuthorization={false} />
+      {!telegramStatus?.authorization_ready && (
+        <div className="notice-banner">
+          <ShieldCheck size={18} />
+          <span>
+            {telegramStatus?.authorization_blocked_reason ??
+              "Telegram client readiness is unavailable."}{" "}
+            <button className="link-button" onClick={() => onNavigate("accounts")}>
+              Open Accounts
+            </button>
+          </span>
+        </div>
+      )}
+      {error && <div className="notice-banner danger"><TriangleAlert size={18} /><span>{error}</span></div>}
+      {telegramStatus?.authorization_ready && accounts.length === 0 && !error && (
+        <EmptyState
+          icon={<MessageSquare size={24} />}
+          title="No authorized Telegram accounts"
+          body="Connect an account in Accounts before opening its chats. Synthetic fixtures are available only in Developer Tools."
+          action="Open Accounts"
+          onAction={() => onNavigate("accounts")}
+        />
+      )}
+      {telegramStatus?.authorization_ready && accounts.length > 0 && (
+        <div className="chat-layout">
+          <section className="chat-column">
+            <h3>Connected accounts</h3>
+            {accounts.map((account) => (
+              <button
+                className={`list-item ${account.account_id === accountId ? "is-selected" : ""}`}
+                key={account.account_id}
+                onClick={() => setAccountId(account.account_id)}
+              >
+                <span className="list-avatar">T</span>
+                <span>
+                  <strong>{account.label}</strong>
+                  <small>Telegram · connected</small>
+                </span>
+              </button>
+            ))}
+          </section>
+          <section className="chat-column">
+            <div className="chat-column-heading">
+              <h3>Chats</h3>
+              <input
+                className="ui-input"
+                value={query}
+                onChange={(event) => setQuery(event.target.value)}
+                placeholder="Search chats"
+                aria-label="Search Telegram chats"
+              />
+            </div>
+            {loading && chats.length === 0 && <p className="empty-copy">Loading chats…</p>}
+            {!loading && chats.length === 0 && <p className="empty-copy">No chats found.</p>}
+            {chats.map((chat) => (
+              <button
+                className={`list-item ${chat.chat_id === chatId ? "is-selected" : ""}`}
+                key={chat.chat_id}
+                onClick={() => setChatId(chat.chat_id)}
+              >
+                <span className="list-avatar">{chat.title.slice(0, 1).toUpperCase()}</span>
+                <span>
+                  <strong>{chat.title}</strong>
+                  <small>
+                    {chat.kind}{chat.unread_count > 0 ? ` · ${chat.unread_count} unread` : ""}
+                  </small>
+                </span>
+              </button>
+            ))}
+          </section>
+          <section className="conversation-column">
+            {selectedChat ? (
+              <>
+                <div className="conversation-header">
+                  <div>
+                    <h3>{selectedChat.title}</h3>
+                    <span>{selectedChat.kind} · live Telegram data</span>
+                  </div>
+                  <span className="status-pill">{selectedChat.unread_count} unread</span>
+                </div>
+                <div className="message-list">
+                  {messages.length === 0 && <p className="empty-copy">No messages in this chat.</p>}
+                  {messages.map((message) => (
+                    <article className={`message-bubble ${message.outgoing ? "outbound" : ""}`} key={message.message_id}>
+                      <small>{message.sender_id} · {message.kind}</small>
+                      <p>{message.text}</p>
+                      {message.media_name && <small>{message.media_name}</small>}
+                      <button className="message-reply" onClick={() => setReplyTo(message)}>
+                        Reply
+                      </button>
+                    </article>
+                  ))}
+                </div>
+                {replyTo && (
+                  <div className="reply-banner">
+                    Replying to <strong>{replyTo.text.slice(0, 80)}</strong>
+                    <button className="icon-button" onClick={() => setReplyTo(null)} aria-label="Cancel reply"><X size={14} /></button>
+                  </div>
+                )}
+                <div className="message-compose">
+                  <input
+                    className="ui-input"
+                    value={draft}
+                    onChange={(event) => setDraft(event.target.value)}
+                    onKeyDown={(event) => {
+                      if (event.key === "Enter" && !event.shiftKey) {
+                        event.preventDefault();
+                        send();
+                      }
+                    }}
+                    placeholder="Write a Telegram message"
+                    aria-label="Telegram message"
+                    disabled={loading}
+                  />
+                  <Button onClick={send} disabled={loading || !draft.trim()} icon={<Send size={15} />}>
+                    Send
+                  </Button>
+                </div>
+              </>
+            ) : (
+              <EmptyState icon={<MessageSquare size={24} />} title="Select a chat" body="Choose a Telegram conversation to load its message history." />
+            )}
+          </section>
+        </div>
+      )}
     </>
   );
 }
 
 function TelegramAuthorizationPage({
   status,
+  accountId,
   onBack,
   onStatusChanged,
 }: {
   status: TelegramStatus | null;
+  accountId: string;
   onBack: () => void;
   onStatusChanged: () => void;
 }) {
@@ -530,6 +851,7 @@ function TelegramAuthorizationPage({
       />
       <TelegramAuthorizationFlow
         status={status}
+        accountId={accountId}
         onStatusChanged={onStatusChanged}
         onCancel={onBack}
       />
@@ -1030,15 +1352,16 @@ function TelegramDiagnostics({ status }: { status: TelegramStatus | null }) {
 
 function TelegramAuthorizationFlow({
   status,
+  accountId,
   onStatusChanged,
   onCancel,
 }: {
   status: TelegramStatus | null;
+  accountId: string;
   onStatusChanged: () => void;
   onCancel: () => void;
 }) {
   const [method, setMethod] = useState<AuthorizationMethod>("qr");
-  const accountId = "telegram-primary";
   const [countryCode, setCountryCode] = useState("+998");
   const [phoneNumber, setPhoneNumber] = useState("");
   const [code, setCode] = useState("");
@@ -2913,11 +3236,13 @@ function EmptyState({
   title,
   body,
   action,
+  onAction,
 }: {
   icon: ReactNode;
   title: string;
   body: string;
   action?: string;
+  onAction?: () => void;
 }) {
   return (
     <div className="empty-state">
@@ -2925,9 +3250,9 @@ function EmptyState({
       <h3>{title}</h3>
       <p>{body}</p>
       {action && (
-        <span className="empty-action">
+        <button className="empty-action" onClick={onAction} disabled={!onAction}>
           {action} <ArrowRight size={14} />
-        </span>
+        </button>
       )}
     </div>
   );

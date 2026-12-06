@@ -829,6 +829,28 @@ code {
   margin: 0 0 10px;
   font-size: 13px;
 }
+.chat-column-heading {
+  display: grid;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+.chat-column-heading h3 {
+  margin: 0;
+}
+.account-list {
+  display: grid;
+  gap: 7px;
+  margin-top: 12px;
+}
+.account-row {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+}
+.account-row .list-item {
+  flex: 1;
+  margin-bottom: 0;
+}
 .list-item {
   display: flex;
   align-items: center;
@@ -936,6 +958,39 @@ code {
   margin: 4px 0 0;
   font-size: 12px;
   line-height: 1.45;
+}
+.message-reply,
+.link-button,
+.icon-button {
+  border: 0;
+  background: transparent;
+  color: var(--accent);
+  cursor: pointer;
+  font-size: 11px;
+  padding: 0;
+}
+.message-reply {
+  margin-top: 7px;
+}
+.reply-banner {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  border-left: 2px solid var(--accent);
+  background: var(--surface-2);
+  color: var(--text-muted);
+  margin-bottom: 8px;
+  padding: 7px 9px;
+  font-size: 11px;
+}
+.reply-banner strong {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.reply-banner .icon-button {
+  margin-left: auto;
 }
 .message-compose {
   display: flex;
@@ -1091,6 +1146,9 @@ code {
   display: inline-flex;
   align-items: center;
   gap: 5px;
+  border: 0;
+  background: transparent;
+  cursor: pointer;
   margin-top: 12px;
   color: var(--accent);
   font-size: 12px;

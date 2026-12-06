@@ -8,9 +8,10 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use wall_e_adapter_telegram::{
     NativeTdJsonTransport, NativeTdJsonTransportConfig, TelegramAccountSettings, TelegramAuthState,
-    TelegramAuthorizationSnapshot, TelegramTransport, TelegramTransportError,
+    TelegramAuthorizationSnapshot, TelegramChat, TelegramMessage, TelegramTransport,
+    TelegramTransportError,
 };
-use wall_e_core::{AccountId, SecretValue};
+use wall_e_core::{AccountId, RemoteId, RemoteTarget, SecretValue};
 
 use crate::storage::{ProtectedStorageStatus, ProtectedStorageStatusHandle};
 use crate::{TelegramClientState, TelegramConnectionState, TelegramNativeState};
@@ -64,6 +65,40 @@ impl TelegramAuthorizationHandle {
 
     pub(crate) fn is_ready(&self) -> bool {
         self.transport.lock().map(|transport| transport.is_some()).unwrap_or(false)
+    }
+
+    pub(crate) fn known_accounts(&self) -> Vec<(AccountId, TelegramAuthState)> {
+        let mut accounts: Vec<(AccountId, TelegramAuthState)> = self
+            .states
+            .lock()
+            .map(|states| {
+                states.iter().map(|(id, snapshot)| (id.clone(), snapshot.state)).collect()
+            })
+            .unwrap_or_default();
+        accounts.sort_by(|left, right| left.0.cmp(&right.0));
+        accounts
+    }
+
+    pub(crate) fn ensure_account(&self, account_id: AccountId) {
+        if let Ok(mut states) = self.states.lock() {
+            states
+                .entry(account_id)
+                .or_insert_with(|| TelegramAuthorizationSnapshot::new(TelegramAuthState::Closed));
+        }
+    }
+
+    pub(crate) fn forget_account(&self, account_id: &AccountId) {
+        if let Ok(mut states) = self.states.lock() {
+            states.remove(account_id);
+        }
+    }
+
+    pub(crate) fn ready_account(&self) -> Option<AccountId> {
+        self.states.lock().ok().and_then(|states| {
+            states.iter().find_map(|(id, snapshot)| {
+                (snapshot.state == TelegramAuthState::Ready).then(|| id.clone())
+            })
+        })
     }
 
     pub(crate) async fn initialize(
@@ -135,6 +170,62 @@ impl TelegramAuthorizationHandle {
         let snapshot = self.transport()?.log_out(account_id).await?;
         self.set_snapshot(account_id, snapshot.clone())?;
         Ok(snapshot)
+    }
+
+    async fn authorized_transport(
+        &self,
+        account_id: &AccountId,
+    ) -> Result<Arc<NativeTdJsonTransport>, TelegramTransportError> {
+        let snapshot = self.snapshot(account_id).await?;
+        if snapshot.state != TelegramAuthState::Ready {
+            return Err(TelegramTransportError::AuthorizationState(snapshot.state));
+        }
+        self.transport()
+    }
+
+    pub(crate) async fn list_chats(
+        &self,
+        account_id: &AccountId,
+    ) -> Result<Vec<TelegramChat>, TelegramTransportError> {
+        self.authorized_transport(account_id).await?.list_chats(account_id).await
+    }
+
+    pub(crate) async fn search_chats(
+        &self,
+        account_id: &AccountId,
+        query: &str,
+    ) -> Result<Vec<TelegramChat>, TelegramTransportError> {
+        self.authorized_transport(account_id).await?.search_chats(account_id, query, 100).await
+    }
+
+    pub(crate) async fn list_chat_history(
+        &self,
+        account_id: &AccountId,
+        chat_id: &RemoteId,
+        from_message_id: Option<&RemoteId>,
+    ) -> Result<Vec<TelegramMessage>, TelegramTransportError> {
+        self.authorized_transport(account_id)
+            .await?
+            .list_chat_history(account_id, chat_id, from_message_id, 100)
+            .await
+    }
+
+    pub(crate) async fn send_text(
+        &self,
+        account_id: &AccountId,
+        chat_id: &RemoteId,
+        text: &str,
+        reply_to_message_id: Option<&RemoteId>,
+    ) -> Result<(), TelegramTransportError> {
+        self.authorized_transport(account_id)
+            .await?
+            .send_text_reply(
+                account_id,
+                &RemoteTarget::Chat(chat_id.clone()),
+                text,
+                reply_to_message_id,
+            )
+            .await
     }
 
     fn transport(&self) -> Result<Arc<NativeTdJsonTransport>, TelegramTransportError> {

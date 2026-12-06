@@ -1,7 +1,7 @@
 use crate::PortResult;
 use crate::events::{EventDisposition, InboundEvent, SyncCursor};
 use crate::ids::{AccountId, ChatId};
-use crate::models::{Account, AuditEvent, Chat, OutboxItem, UnifiedMessage};
+use crate::models::{Account, AuditEvent, Chat, OutboxItem, Platform, UnifiedMessage};
 use crate::policy::{ChatPolicy, TargetScope};
 pub use crate::scheduler::TaskRepository;
 use crate::value_objects::UtcTimestamp;
@@ -10,12 +10,15 @@ use crate::value_objects::UtcTimestamp;
 pub trait AccountRepository: Send + Sync {
     async fn insert_account(&self, account: &Account) -> PortResult<()>;
     async fn load_account(&self, account_id: &AccountId) -> PortResult<Option<Account>>;
+    async fn list_accounts(&self, platform: Platform) -> PortResult<Vec<Account>>;
+    async fn delete_account(&self, account_id: &AccountId) -> PortResult<()>;
 }
 
 #[allow(async_fn_in_trait)]
 pub trait ChatRepository: Send + Sync {
     async fn insert_chat(&self, chat: &Chat) -> PortResult<()>;
     async fn load_chat(&self, chat_id: &ChatId) -> PortResult<Option<Chat>>;
+    async fn list_chats(&self, account_id: &AccountId) -> PortResult<Vec<Chat>>;
 }
 
 #[allow(async_fn_in_trait)]

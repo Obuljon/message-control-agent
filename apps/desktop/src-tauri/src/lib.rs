@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::TrayIconBuilder;
 use tauri::{AppHandle, Manager, WindowEvent};
+use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use tokio_util::sync::CancellationToken;
 use wall_e_adapter_ai::{
     AiProviderConfig, AiProviderEngine, AiProviderError, AiProviderSettings, AiResponse,
@@ -13,12 +14,16 @@ use wall_e_adapter_ai::{
 };
 use wall_e_adapter_max::{MaxAdapter, ReqwestMaxTransport};
 use wall_e_adapter_telegram::{
-    TelegramAccountSettings, TelegramAuthState, TelegramAuthorizationSnapshot,
+    TelegramAccountSettings, TelegramAuthState, TelegramAuthorizationSnapshot, TelegramChat,
+    TelegramMessage, TelegramMessageKind,
 };
+use wall_e_core::events::InboundEvent;
+use wall_e_core::ports::{AccountRepository, ChatRepository, EventRepository};
 use wall_e_core::{
-    AccountId, CredentialError, CredentialKey, CredentialStore, ProviderId, RuntimeStatus,
-    ScheduledTask, ScheduledTaskState, SecretValue, TaskAction, TaskId, TaskRepository,
-    TaskRunRecord, TaskSchedule, TimeZoneId, UtcTimestamp,
+    AccountId, AccountKind, AccountState, Capabilities, Chat, CredentialError, CredentialKey,
+    CredentialStore, DeliveryState, MessageDirection, MessageOrigin, Platform, ProviderId,
+    RemoteId, RuntimeStatus, ScheduledTask, ScheduledTaskState, SecretValue, TaskAction, TaskId,
+    TaskRepository, TaskRunRecord, TaskSchedule, TimeZoneId, UnifiedMessage, UtcTimestamp,
 };
 use wall_e_platform::OsCredentialStore;
 use wall_e_runtime::{
@@ -321,7 +326,7 @@ struct TelegramStatus {
     authorization_ready: bool,
     authorization_blocked_reason: Option<String>,
     authenticated: bool,
-    account: Option<&'static str>,
+    account: Option<String>,
     capabilities: [&'static str; 4],
     message: String,
 }
@@ -332,6 +337,262 @@ struct TelegramAuthorizationStatus {
     state: TelegramAuthState,
     qr_link: Option<String>,
     message: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct TelegramAccountSummary {
+    account_id: String,
+    label: String,
+    state: TelegramAuthState,
+    authenticated: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct TelegramClientChat {
+    account_id: String,
+    chat_id: String,
+    title: String,
+    kind: wall_e_core::models::ChatKind,
+    unread_count: u32,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct TelegramClientMessage {
+    message_id: String,
+    chat_id: String,
+    sender_id: String,
+    text: String,
+    timestamp_ms: i64,
+    outgoing: bool,
+    kind: TelegramMessageKind,
+    media_name: Option<String>,
+    reply_to_message_id: Option<String>,
+}
+
+fn telegram_client_gate(
+    state: &tauri::State<'_, Mutex<AppRuntime>>,
+) -> Result<TelegramAuthorizationHandle, String> {
+    let runtime = state.lock().map_err(|_| "runtime state is unavailable".to_owned())?;
+    let snapshot = runtime.telegram.as_ref().map(TelegramLifecycle::snapshot).ok_or_else(|| {
+        "the managed Telegram runtime is unavailable; restart WALL-E and try again".to_owned()
+    })?;
+    let storage = runtime
+        .storage
+        .as_ref()
+        .map(ProtectedStorageRuntime::status)
+        .unwrap_or(ProtectedStorageStatus::Unavailable("storage_state_unavailable".to_owned()));
+    let protected_storage = match storage {
+        ProtectedStorageStatus::Ready => TelegramStorageState::Available,
+        ProtectedStorageStatus::Starting => TelegramStorageState::Starting,
+        ProtectedStorageStatus::Unavailable(_) | ProtectedStorageStatus::Stopped => {
+            TelegramStorageState::Unavailable
+        }
+    };
+    let credential_vault = match &storage {
+        ProtectedStorageStatus::Ready => TelegramVaultState::Available,
+        _ => TelegramVaultState::Unavailable,
+    };
+    let enabled = telegram_authorization_enabled();
+    let reason = telegram_authorization_blocked_reason(
+        &snapshot,
+        &protected_storage,
+        &credential_vault,
+        &runtime.telegram_application_config_state,
+        enabled,
+    );
+    if let Some(reason) = reason {
+        return Err(reason);
+    }
+    runtime
+        .telegram
+        .as_ref()
+        .map(TelegramLifecycle::authorization)
+        .ok_or_else(|| "the managed Telegram runtime is unavailable".to_owned())
+}
+
+fn telegram_client_chat(account_id: &AccountId, chat: TelegramChat) -> TelegramClientChat {
+    TelegramClientChat {
+        account_id: account_id.as_str().to_owned(),
+        chat_id: chat.remote_chat_id.as_str().to_owned(),
+        title: chat.title.as_str().to_owned(),
+        kind: chat.kind,
+        unread_count: chat.unread_count,
+    }
+}
+
+fn telegram_client_message(message: TelegramMessage) -> TelegramClientMessage {
+    TelegramClientMessage {
+        message_id: message.message_id.as_str().to_owned(),
+        chat_id: message.chat_id.as_str().to_owned(),
+        sender_id: message.sender_id.as_str().to_owned(),
+        text: message.text.as_str().to_owned(),
+        timestamp_ms: message.timestamp_ms,
+        outgoing: message.outgoing,
+        kind: message.kind,
+        media_name: message.media_name,
+        reply_to_message_id: message.reply_to_message_id.map(|id| id.as_str().to_owned()),
+    }
+}
+
+fn telegram_repositories(
+    state: &tauri::State<'_, Mutex<AppRuntime>>,
+) -> Result<wall_e_storage::SqliteRepositories, String> {
+    let runtime = state.lock().map_err(|_| "runtime state is unavailable".to_owned())?;
+    let storage =
+        runtime.storage.as_ref().ok_or_else(|| "protected storage is unavailable".to_owned())?;
+    storage
+        .repositories()
+        .lock()
+        .map_err(|_| "protected storage state is unavailable".to_owned())?
+        .clone()
+        .ok_or_else(|| "protected storage is not ready".to_owned())
+}
+
+fn telegram_now() -> Result<UtcTimestamp, String> {
+    let now = OffsetDateTime::now_utc()
+        .format(&Rfc3339)
+        .map_err(|_| "the local clock could not be read".to_owned())?;
+    UtcTimestamp::parse(&now)
+        .map_err(|_| "the local clock returned an invalid timestamp".to_owned())
+}
+
+fn telegram_chat_id(
+    account_id: &AccountId,
+    remote_chat_id: &RemoteId,
+) -> Result<wall_e_core::ChatId, String> {
+    wall_e_core::ChatId::new(format!(
+        "telegram:{}:{}",
+        account_id.as_str(),
+        remote_chat_id.as_str()
+    ))
+    .map_err(|_| "Telegram chat identifier is too long".to_owned())
+}
+
+async fn ensure_telegram_account(
+    repositories: &wall_e_storage::SqliteRepositories,
+    account_id: &AccountId,
+) -> Result<(), String> {
+    if repositories
+        .load_account(account_id)
+        .await
+        .map_err(|error| format!("Telegram account could not be loaded: {error}"))?
+        .is_some()
+    {
+        return Ok(());
+    }
+    repositories
+        .insert_account(&wall_e_core::Account {
+            id: account_id.clone(),
+            platform: Platform::Telegram,
+            account_kind: AccountKind::Personal,
+            remote_id: RemoteId::new(account_id.as_str())
+                .map_err(|_| "Telegram account identifier is invalid".to_owned())?,
+            credential_ref: Some(format!("telegram:account:{}:tdlib_key", account_id.as_str())),
+            state: AccountState::AuthRequired,
+            capabilities: Capabilities {
+                inbound_updates: true,
+                outbound_text: true,
+                permitted_history: true,
+                ai_processing: false,
+            },
+            created_at: telegram_now()?,
+        })
+        .await
+        .map_err(|error| format!("Telegram account could not be stored: {error}"))
+}
+
+async fn persist_telegram_chats(
+    repositories: &wall_e_storage::SqliteRepositories,
+    account_id: &AccountId,
+    chats: &[TelegramChat],
+) -> Result<(), String> {
+    ensure_telegram_account(repositories, account_id).await?;
+    for chat in chats {
+        let result = repositories
+            .insert_chat(&Chat {
+                id: telegram_chat_id(account_id, &chat.remote_chat_id)?,
+                account_id: account_id.clone(),
+                remote_chat_id: chat.remote_chat_id.clone(),
+                title: chat.title.clone(),
+                kind: chat.kind,
+                updated_at: telegram_now()?,
+            })
+            .await;
+        if let Err(error) = result
+            && !matches!(error, wall_e_core::PortError::Conflict)
+        {
+            return Err(format!("Telegram chat could not be stored: {error}"));
+        }
+    }
+    Ok(())
+}
+
+async fn persist_telegram_messages(
+    repositories: &wall_e_storage::SqliteRepositories,
+    account_id: &AccountId,
+    messages: &[TelegramMessage],
+) -> Result<(), String> {
+    for message in messages {
+        let chat_id = telegram_chat_id(account_id, &message.chat_id)?;
+        let source_timestamp =
+            OffsetDateTime::from_unix_timestamp(message.timestamp_ms.div_euclid(1_000))
+                .map_err(|_| "Telegram returned an invalid message timestamp".to_owned())?
+                .format(&Rfc3339)
+                .map_err(|_| "Telegram message timestamp could not be formatted".to_owned())?;
+        let unified = UnifiedMessage {
+            id: wall_e_core::MessageId::new(format!(
+                "telegram:{}:{}:{}",
+                account_id.as_str(),
+                message.chat_id.as_str(),
+                message.message_id.as_str()
+            ))
+            .map_err(|_| "Telegram message identifier is too long".to_owned())?,
+            account_id: account_id.clone(),
+            chat_id,
+            remote_message_id: Some(message.message_id.clone()),
+            sender_identity: wall_e_core::IdentityId::new(format!(
+                "telegram:user:{}",
+                message.sender_id.as_str()
+            ))
+            .map_err(|_| "Telegram sender identifier is invalid".to_owned())?,
+            recipient_identity: None,
+            body: message.text.clone(),
+            direction: if message.outgoing {
+                MessageDirection::Outbound
+            } else {
+                MessageDirection::Inbound
+            },
+            source_timestamp: UtcTimestamp::parse(&source_timestamp)
+                .map_err(|_| "Telegram message timestamp is invalid".to_owned())?,
+            local_received_at: telegram_now()?,
+            reply_to_remote_id: message.reply_to_message_id.clone(),
+            origin: MessageOrigin::Remote,
+            delivery_state: DeliveryState::Delivered,
+        };
+        let event = InboundEvent {
+            account_id: account_id.clone(),
+            remote_event_id: RemoteId::new(format!(
+                "telegram:message:{}:{}",
+                message.chat_id.as_str(),
+                message.message_id.as_str()
+            ))
+            .map_err(|_| "Telegram event identifier is too long".to_owned())?,
+            normalized_payload: serde_json::json!({
+                "kind": "message",
+                "message_id": message.message_id.as_str(),
+                "chat_id": message.chat_id.as_str(),
+                "sender_id": message.sender_id.as_str(),
+                "content_kind": message.kind,
+                "text": message.text.as_str(),
+            }),
+            received_at: unified.local_received_at.clone(),
+        };
+        repositories
+            .persist_inbound_event(&event, Some(&unified), None)
+            .await
+            .map_err(|error| format!("Telegram message could not be stored: {error}"))?;
+    }
+    Ok(())
 }
 
 fn max_credential_key(account_id: &AccountId) -> Result<CredentialKey, String> {
@@ -441,6 +702,11 @@ fn get_telegram_status(state: tauri::State<'_, Mutex<AppRuntime>>) -> TelegramSt
     let security_ready = matches!(&protected_storage, TelegramStorageState::Available)
         && matches!(&credential_vault, TelegramVaultState::Available)
         && matches!(&snapshot.native_client, TelegramClientState::Verified);
+    let ready_account = runtime
+        .telegram
+        .as_ref()
+        .and_then(|telegram| telegram.authorization().ready_account())
+        .map(|account| account.as_str().to_owned());
     TelegramStatus {
         integration: "official_tdlib",
         native_transport: snapshot.native_transport,
@@ -455,8 +721,8 @@ fn get_telegram_status(state: tauri::State<'_, Mutex<AppRuntime>>) -> TelegramSt
         authorization_enabled,
         authorization_ready,
         authorization_blocked_reason,
-        authenticated: false,
-        account: None,
+        authenticated: ready_account.is_some(),
+        account: ready_account,
         capabilities: [
             "user_authorization",
             "chat_discovery",
@@ -752,6 +1018,8 @@ async fn start_telegram_authorization(
         return Err("native Telegram runtime is not ready".to_owned());
     }
     let store = OsCredentialStore;
+    let repositories = telegram_repositories(&state)?;
+    ensure_telegram_account(&repositories, &account_id).await?;
     let database_key = telegram_credential_key(&account_id, "tdlib_key")?;
     let database_key = load_or_create_telegram_database_key(&store, &database_key)?;
     let next = handle
@@ -880,6 +1148,160 @@ async fn logout_telegram_account(
         OsCredentialStore.delete(&key).map_err(map_telegram_credential_error)?;
     }
     Ok(authorization_status(&account_id, next))
+}
+
+#[tauri::command]
+async fn remove_telegram_account(
+    state: tauri::State<'_, Mutex<AppRuntime>>,
+    account_id: String,
+) -> Result<(), String> {
+    let account_id = telegram_account_id(account_id)?;
+    let handle = telegram_client_gate(&state)?;
+    handle.cancel(&account_id).await.map_err(map_telegram_transport_error)?;
+    let key = telegram_credential_key(&account_id, "tdlib_key")?;
+    match OsCredentialStore.delete(&key) {
+        Ok(()) | Err(CredentialError::NotFound) => {}
+        Err(error) => return Err(map_telegram_credential_error(error)),
+    }
+    let repositories = telegram_repositories(&state)?;
+    match repositories.delete_account(&account_id).await {
+        Ok(()) | Err(wall_e_core::PortError::NotFound) => {}
+        Err(error) => return Err(format!("Telegram account could not be removed: {error}")),
+    }
+    handle.forget_account(&account_id);
+    Ok(())
+}
+
+#[tauri::command]
+async fn get_telegram_accounts(
+    state: tauri::State<'_, Mutex<AppRuntime>>,
+) -> Result<Vec<TelegramAccountSummary>, String> {
+    let handle = telegram_client_gate(&state)?;
+    let repositories = telegram_repositories(&state)?;
+    let persisted = repositories
+        .list_accounts(Platform::Telegram)
+        .await
+        .map_err(|error| format!("Telegram accounts could not be loaded: {error}"))?;
+    for account in persisted {
+        handle.ensure_account(account.id);
+    }
+    Ok(handle
+        .known_accounts()
+        .into_iter()
+        .map(|(account_id, account_state)| TelegramAccountSummary {
+            label: if account_id.as_str() == "telegram-primary" {
+                "Telegram account".to_owned()
+            } else {
+                format!("Telegram account {}", account_id.as_str())
+            },
+            account_id: account_id.as_str().to_owned(),
+            authenticated: account_state == TelegramAuthState::Ready,
+            state: account_state,
+        })
+        .collect())
+}
+
+#[tauri::command]
+async fn create_telegram_account(
+    state: tauri::State<'_, Mutex<AppRuntime>>,
+    label: String,
+) -> Result<TelegramAccountSummary, String> {
+    let handle = telegram_client_gate(&state)?;
+    let label = label.trim();
+    if label.is_empty() || label.chars().count() > 64 || label.chars().any(char::is_control) {
+        return Err("account label must be between 1 and 64 characters".to_owned());
+    }
+    let mut bytes = [0_u8; 8];
+    getrandom::fill(&mut bytes)
+        .map_err(|_| "a new Telegram account could not be created".to_owned())?;
+    let account_id = AccountId::new(format!("telegram-account-{}", hex::encode(bytes)))
+        .map_err(|_| "a new Telegram account could not be created".to_owned())?;
+    handle.ensure_account(account_id.clone());
+    let repositories = telegram_repositories(&state)?;
+    ensure_telegram_account(&repositories, &account_id).await?;
+    Ok(TelegramAccountSummary {
+        account_id: account_id.as_str().to_owned(),
+        label: label.to_owned(),
+        state: TelegramAuthState::Closed,
+        authenticated: false,
+    })
+}
+
+#[tauri::command]
+async fn get_telegram_chats(
+    state: tauri::State<'_, Mutex<AppRuntime>>,
+    account_id: String,
+    query: Option<String>,
+) -> Result<Vec<TelegramClientChat>, String> {
+    let account_id = telegram_account_id(account_id)?;
+    let handle = telegram_client_gate(&state)?;
+    let chats = match query.as_deref().map(str::trim).filter(|query| !query.is_empty()) {
+        Some(query) => handle.search_chats(&account_id, query).await,
+        None => handle.list_chats(&account_id).await,
+    }
+    .map_err(map_telegram_transport_error)?;
+    let repositories = telegram_repositories(&state)?;
+    persist_telegram_chats(&repositories, &account_id, &chats).await?;
+    Ok(chats.into_iter().map(|chat| telegram_client_chat(&account_id, chat)).collect())
+}
+
+#[tauri::command]
+async fn get_telegram_messages(
+    state: tauri::State<'_, Mutex<AppRuntime>>,
+    account_id: String,
+    chat_id: String,
+    from_message_id: Option<String>,
+) -> Result<Vec<TelegramClientMessage>, String> {
+    let account_id = telegram_account_id(account_id)?;
+    let chat_id =
+        RemoteId::new(chat_id).map_err(|_| "Telegram chat identifier is invalid".to_owned())?;
+    let from_message_id = from_message_id
+        .map(RemoteId::new)
+        .transpose()
+        .map_err(|_| "Telegram message identifier is invalid".to_owned())?;
+    let handle = telegram_client_gate(&state)?;
+    let messages = handle
+        .list_chat_history(&account_id, &chat_id, from_message_id.as_ref())
+        .await
+        .map_err(map_telegram_transport_error)?;
+    let repositories = telegram_repositories(&state)?;
+    let internal_chat_id = telegram_chat_id(&account_id, &chat_id)?;
+    if repositories
+        .load_chat(&internal_chat_id)
+        .await
+        .map_err(|error| format!("Telegram chat could not be loaded: {error}"))?
+        .is_none()
+    {
+        return Err("Telegram chat is not part of the selected account".to_owned());
+    }
+    persist_telegram_messages(&repositories, &account_id, &messages).await?;
+    Ok(messages.into_iter().map(telegram_client_message).collect())
+}
+
+#[tauri::command]
+async fn send_telegram_message(
+    state: tauri::State<'_, Mutex<AppRuntime>>,
+    account_id: String,
+    chat_id: String,
+    body: String,
+    reply_to_message_id: Option<String>,
+) -> Result<(), String> {
+    let body = body.trim();
+    if body.is_empty() || body.chars().count() > 4_096 || body.chars().any(char::is_control) {
+        return Err("message text must be between 1 and 4096 characters".to_owned());
+    }
+    let account_id = telegram_account_id(account_id)?;
+    let chat_id =
+        RemoteId::new(chat_id).map_err(|_| "Telegram chat identifier is invalid".to_owned())?;
+    let reply_to_message_id = reply_to_message_id
+        .map(RemoteId::new)
+        .transpose()
+        .map_err(|_| "Telegram message identifier is invalid".to_owned())?;
+    let handle = telegram_client_gate(&state)?;
+    handle
+        .send_text(&account_id, &chat_id, body, reply_to_message_id.as_ref())
+        .await
+        .map_err(map_telegram_transport_error)
 }
 
 #[tauri::command]
@@ -1711,6 +2133,12 @@ pub fn run() {
             submit_telegram_password,
             cancel_telegram_authorization,
             logout_telegram_account,
+            remove_telegram_account,
+            get_telegram_accounts,
+            create_telegram_account,
+            get_telegram_chats,
+            get_telegram_messages,
+            send_telegram_message,
             get_protected_storage_status,
             get_synthetic_telegram_accounts,
             start_synthetic_telegram_authorization,
