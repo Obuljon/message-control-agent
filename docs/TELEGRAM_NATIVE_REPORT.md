@@ -164,6 +164,7 @@ The typed desktop status now exposes:
 - `not_checked`/`verified`/`verification_failed` native client state;
 - the verified TDLib version when available;
 - read-only credential-vault availability and protected-storage state;
+- `required`/`disabled` authorization state;
 - `security_ready: false`;
 - disabled authentication/disconnect/removal controls.
 

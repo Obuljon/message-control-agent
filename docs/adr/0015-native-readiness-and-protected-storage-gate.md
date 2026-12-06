@@ -39,7 +39,8 @@ method.
 
 The IPC response exposes separate native-library and native-client states,
 TDLib version when verified, credential-vault availability, protected-storage
-availability and the disabled authorization state. Security readiness remains
+availability and an explicit `required`/`disabled` authorization state.
+Security readiness remains
 false until protected storage and owner approval pass.
 
 Credential-vault readiness uses a read-only lookup under an ephemeral,
