@@ -154,12 +154,19 @@ fn tdlib_library_name() -> &'static str {
 }
 
 fn configured_tdlib_path(app: &AppHandle) -> Option<PathBuf> {
-    if cfg!(debug_assertions)
-        && let Some(path) = std::env::var_os("WALLE_TDLIB_LIBRARY")
-    {
-        let path = PathBuf::from(path);
-        if path.is_absolute() {
-            return Some(path);
+    if cfg!(debug_assertions) {
+        if let Some(path) = std::env::var_os("WALLE_TDLIB_LIBRARY") {
+            let path = PathBuf::from(path);
+            if path.is_absolute() {
+                return Some(path);
+            }
+        }
+
+        let local_build = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../.native/tdlib-build")
+            .join(tdlib_library_name());
+        if local_build.is_file() {
+            return Some(local_build);
         }
     }
     app.path().resource_dir().ok().map(|path| path.join("tdlib").join(tdlib_library_name()))

@@ -274,6 +274,23 @@ successful native GUI test. The scoped cleanup before the debug build removed
 13.2 GiB from the repository `target` directory and 4.3 GiB from the exact
 `.native/cargo-target` directory; `.native/tdlib-build` was preserved.
 
+## Owner Linux desktop verification
+
+The previous desktop failures were caused by the restricted command boundary:
+Vite loopback binding and GTK access were denied there. From the owner’s real
+Ubuntu GNOME Wayland session, `bun run tauri dev` started and remained alive;
+the Secret Service name was present on D-Bus and the ignored native-vault test
+passed. The running process opened `walle.db`, `walle.db-wal` and
+`walle.db-shm`; the database header and WAL contained no plaintext schema or
+fixture strings.
+
+The debug desktop now discovers `.native/tdlib-build/libtdjson.so` when the
+explicit `WALLE_TDLIB_LIBRARY` override is absent. The owner-session launch
+loaded TDLib 1.8.71, returned the pinned version from `getOption(version)`,
+closed the non-authenticating readiness client, and remained running. No
+TDLib parameters, account credentials, phone numbers, codes or messages were
+provided.
+
 The detailed implementation and security review are in
 `docs/ENCRYPTED_STORAGE_REPORT.md`; the design decision is in
 `docs/adr/0016-encrypted-sqlite-through-sqlcipher.md`.
