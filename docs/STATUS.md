@@ -1,10 +1,10 @@
 # Implementation status
 
-- State: `PHASE_4_FINAL_REVIEW_PASSED_READY_TO_MERGE`
+- State: `PHASE_4_MERGED_TELEGRAM_PREPARATION_ACTIVE`
 - Date: 2026-12-06
-- Branch: `feat/phase-4-secure-max-integration`
-- Local `main`: `71161ba` — Phase 3 finalized by fast-forward
-- Phase 4 baseline: `71161ba`
+- Branch: `feat/phase-4-telegram-integration`
+- Local `main`: `8dd676f` — Phase 4 finalized by fast-forward
+- Telegram baseline: `8dd676f`
 
 ## Completed
 
@@ -39,6 +39,19 @@ text send, typed rate/network/auth errors, development-only update polling,
 synthetic update normalization and explicit `RemoteTarget` binding. The
 desktop exposes a minimal write-only MAX credential setup and connection-test
 surface; token values never return through IPC or frontend state.
+
+Phase 4 finalization reviewed the complete Phase 4 diff and the runtime startup
+incident fix. No critical or high-severity issues remained, so the branch was
+fast-forwarded into local `main` at `8dd676f`. The owner-reported Linux GUI
+checklist is retained as manual evidence, not automated test evidence.
+
+Telegram preparation selects official TDLib behind a WALL-E-owned transport
+port. `adapters/telegram` now provides typed authorization states, native-vault
+credential-key derivation, normalized synthetic updates, explicit remote-target
+sends, conservative error mapping and a deterministic mock transport. Native
+TDLib FFI, live authentication, real personal messages and external AI remain
+disabled. The desktop reports this state explicitly and does not expose fake
+connect or disconnect success.
 
 ## Runtime startup incident
 
@@ -97,7 +110,7 @@ local development polling is explicitly capability-gated.
 |---|---|
 | `cargo fmt --all -- --check` | PASS |
 | `cargo check --workspace --locked` | PASS |
-| `cargo test --workspace --locked` | PASS — MAX 5, core 8, desktop 3, platform 2, runtime 13, storage 6 |
+| `cargo test --workspace --locked` | PASS — prior Phase 4 baseline: MAX 5, core 8, desktop 3, platform 2, runtime 13, storage 6 |
 | `cargo clippy --workspace --all-targets --locked -- -D warnings` | PASS |
 | `bun install --frozen-lockfile` | PASS — no changes |
 | `bun run lint` | PASS |
@@ -158,11 +171,13 @@ remove project files, user data, databases, credentials, or unrelated caches.
 - Native Windows/macOS/Linux credential-vault and desktop smoke tests remain
   outstanding; no native platform test is claimed as passing.
 - Dependency/advisory scanners listed above are unavailable in this session.
+- Native TDLib FFI and reproducible source builds are not implemented; no live
+  Telegram account or real message test is authorized.
 
 ## Phase 4 readiness
 
-Phase 4 final review passed and is ready for local fast-forward merge. Telegram
-integration preparation is the next authorized slice; Phase 5 remains
-explicitly blocked. The next roadmap decision must preserve the native-vault,
-default-deny, pause/kill-switch, remote-target and real-startup-smoke-test
-boundaries.
+Phase 4 final review passed and was fast-forwarded into local `main`.
+Telegram integration preparation is active on the current feature branch;
+Phase 5 remains explicitly blocked. The next roadmap decision must preserve the
+native-vault, default-deny, pause/kill-switch, remote-target and
+real-startup-smoke-test boundaries.

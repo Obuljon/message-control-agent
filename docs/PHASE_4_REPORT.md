@@ -1,8 +1,9 @@
 # WALL-E Phase 4 implementation report
 
-- Status: implemented, pending owner review
-- Branch: `feat/phase-4-secure-max-integration`
-- Baseline: `71161ba`
+- Status: finalized and fast-forwarded into local `main`
+- Final commit: `8dd676f`
+- Review branch: `feat/phase-4-secure-max-integration`
+- Baseline: `71161ba`; final local merge target: `8dd676f`
 - Date: 2026-12-06
 
 ## Outcome
@@ -12,9 +13,10 @@ API adapter. The implementation is bot-only, mock-transport tested and
 fail-closed. It does not connect a real account, send a real message, call an
 AI provider, persist a real personal message or provide a plaintext fallback.
 
-The local `main` branch already contains the reviewed Phase 3 fast-forward at
-`71161ba`. Phase 4 remains on this feature branch and has not been merged or
-pushed.
+The local `main` branch contains the reviewed Phase 3 baseline and Phase 4 was
+fast-forwarded locally at `8dd676f`. Nothing was pushed remotely. MAX remains
+secondary and is not registered in the default runtime; its commands are
+explicitly user-invoked.
 
 A post-implementation Linux startup smoke test exposed and then verified a
 critical Tokio-context regression. The fix and evidence are recorded in

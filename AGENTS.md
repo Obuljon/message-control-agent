@@ -27,12 +27,14 @@ specification is the source of truth; implement only the next incomplete phase.
 
 Phase 0 is the foundation only: environment report, Cargo/Bun workspace, Tauri
 skeleton, CI matrix, ADRs and status documentation. Phase 1, Phase 2 and Phase
-3 are finalized on local `main`. Phase 4 is active on
-`feat/phase-4-secure-max-integration` and is limited to native credential-vault
-boundaries, synthetic MAX Bot API transport tests and explicitly authorized bot
-operations. Do not implement external AI, personal-account sessions,
-production inbound webhooks, database encryption, real personal messages or
-automatic sending beyond the documented authorized adapter boundary.
+3 are finalized on local `main`. Phase 4 is fast-forwarded into local `main` at
+`8dd676f`; Telegram integration preparation is active on
+`feat/phase-4-telegram-integration`. The Telegram slice is limited to the
+official TDLib transport port, synthetic mocks, typed normalization and an
+explicitly disabled desktop status surface. Do not enable native TDLib, live
+personal-account sessions, production inbound webhooks, database encryption,
+real personal messages, external AI or automatic sending beyond the documented
+authorized adapter boundary.
 
 ## Phase -1 preparation
 
@@ -58,13 +60,14 @@ and platform limitations.
 
 ## Current milestone gate
 
-Phase -1 through Phase 3 are complete locally and Phase 3 is fast-forwarded
-into local `main`. Phase 4 is authorized and active on its feature branch; it
-must remain unmerged until owner review. Native Windows/macOS CI evidence is
-still a release-process blocker. Unavailable credential stores fail closed;
-they are never replaced with plaintext files or SQLite values.
+Phase -1 through Phase 3 are complete locally and Phase 4 is fast-forwarded
+into local `main` at `8dd676f`. Native Windows/macOS CI evidence is still a
+release-process blocker. Unavailable credential stores fail closed; they are
+never replaced with plaintext files or SQLite values.
 
-The current Phase 4 branch is under runtime-startup incident remediation after
-the Linux Tauri smoke test exposed a Tokio-context panic. Do not start Phase 5
-or merge Phase 4 until the incident report and real startup evidence are
-reviewed.
+The runtime-startup incident was fixed and reviewed before Phase 4 was merged
+locally. Any future desktop initialization, lifecycle, IPC or background
+runtime change must repeat a real application startup smoke test; a successful
+build is never proof of successful application execution. Do not start Phase 5
+or enable live Telegram authentication until the Telegram native transport,
+encrypted sensitive-data gate and owner review are complete.
