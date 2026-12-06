@@ -468,6 +468,22 @@ fn telegram_chat_id(
     .map_err(|_| "Telegram chat identifier is too long".to_owned())
 }
 
+async fn ensure_telegram_chat_access(
+    repositories: &wall_e_storage::SqliteRepositories,
+    account_id: &AccountId,
+    remote_chat_id: &RemoteId,
+) -> Result<(), String> {
+    let chat_id = telegram_chat_id(account_id, remote_chat_id)?;
+    let chat = repositories
+        .load_chat(&chat_id)
+        .await
+        .map_err(|error| format!("Telegram chat could not be loaded: {error}"))?;
+    if chat.as_ref().is_some_and(|chat| &chat.account_id == account_id) {
+        return Ok(());
+    }
+    Err("Telegram chat is not part of the selected account".to_owned())
+}
+
 async fn ensure_telegram_account(
     repositories: &wall_e_storage::SqliteRepositories,
     account_id: &AccountId,
@@ -1260,20 +1276,12 @@ async fn get_telegram_messages(
         .transpose()
         .map_err(|_| "Telegram message identifier is invalid".to_owned())?;
     let handle = telegram_client_gate(&state)?;
+    let repositories = telegram_repositories(&state)?;
+    ensure_telegram_chat_access(&repositories, &account_id, &chat_id).await?;
     let messages = handle
         .list_chat_history(&account_id, &chat_id, from_message_id.as_ref())
         .await
         .map_err(map_telegram_transport_error)?;
-    let repositories = telegram_repositories(&state)?;
-    let internal_chat_id = telegram_chat_id(&account_id, &chat_id)?;
-    if repositories
-        .load_chat(&internal_chat_id)
-        .await
-        .map_err(|error| format!("Telegram chat could not be loaded: {error}"))?
-        .is_none()
-    {
-        return Err("Telegram chat is not part of the selected account".to_owned());
-    }
     persist_telegram_messages(&repositories, &account_id, &messages).await?;
     Ok(messages.into_iter().map(telegram_client_message).collect())
 }
@@ -2182,6 +2190,48 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn telegram_chat_scope_is_verified_before_history_access() {
+        let store = wall_e_storage::SqliteStore::connect_in_memory().await.unwrap();
+        let repositories = store.repositories();
+        let owner = AccountId::new("telegram-owner").unwrap();
+        let other = AccountId::new("telegram-other").unwrap();
+        repositories
+            .insert_account(&wall_e_core::models::Account {
+                id: other.clone(),
+                platform: Platform::Telegram,
+                account_kind: AccountKind::Personal,
+                remote_id: RemoteId::new("telegram-other").unwrap(),
+                credential_ref: None,
+                state: AccountState::Connected,
+                capabilities: Capabilities {
+                    inbound_updates: true,
+                    permitted_history: true,
+                    ..Capabilities::default()
+                },
+                created_at: UtcTimestamp::parse("2026-12-07T00:00:00Z").unwrap(),
+            })
+            .await
+            .unwrap();
+        let remote_chat_id = RemoteId::new("42").unwrap();
+        repositories
+            .insert_chat(&Chat {
+                id: telegram_chat_id(&owner, &remote_chat_id).unwrap(),
+                account_id: other,
+                remote_chat_id,
+                title: wall_e_core::value_objects::DisplayName::new("Other account chat").unwrap(),
+                kind: wall_e_core::models::ChatKind::Direct,
+                updated_at: UtcTimestamp::parse("2026-12-07T00:00:00Z").unwrap(),
+            })
+            .await
+            .unwrap();
+
+        let result =
+            ensure_telegram_chat_access(&repositories, &owner, &RemoteId::new("42").unwrap()).await;
+
+        assert_eq!(result.unwrap_err(), "Telegram chat is not part of the selected account");
+    }
 
     #[test]
     fn persisted_state_is_backward_compatible_with_settings_only_files() {

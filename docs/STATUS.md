@@ -1,10 +1,10 @@
 # Implementation status
 
-- State: `PRODUCT_UI_REDESIGN_ACTIVE`
-- Date: 2026-12-06
-- Branch: `feat/product-ui-redesign`
+- State: `TELEGRAM_CLIENT_MVP_ACCEPTANCE`
+- Date: 2026-12-07
+- Branch: `feat/telegram-client-mvp`
 - Native verification baseline: `801723a`
-- Working tree: Product UI/UX redesign implemented; branch pending owner review
+- Working tree: clean after Telegram client acceptance review
 - Local `main`: `cb53c9b` — reviewed AI provider foundation fast-forward
 - Protected runtime: integrated and Linux-verified
 
@@ -39,6 +39,36 @@ Verification for this work:
 | `bun run tauri build --debug` | PASS |
 | Source-built TDLib readiness test without authentication | PASS |
 | Linux desktop startup smoke | PARTIAL — the built binary remained alive for the bounded 15-second run and exited only on timeout; interactive GUI verification was unavailable, while the dev-server path remains blocked because Vite cannot bind `127.0.0.1:1420` with `EPERM` before Tauri initialization |
+
+## Telegram client MVP acceptance review
+
+The acceptance review found and fixed one concrete isolation defect: the
+history command now verifies that the requested chat belongs to the selected
+account in protected SQLite before making the TDLib history request. A
+cross-account regression test covers the rejection path. Chat discovery,
+history, search, unread counts, switching, replies and manual text sending
+remain account-scoped; synthetic accounts and developer configuration remain
+inside Developer Tools and tests.
+
+The credential incident remains contained but not fully remediated: the secret
+guard passes, the current tree and scanned build artifacts/logs contain no
+matching assignments, and the only matching historical file is the known
+`.env.example` content in `14fbc77`. The owner must revoke or replace the
+application through Telegram's official application-management surface before
+any live authorization. No history rewrite was performed because explicit
+owner approval is still required.
+
+Acceptance verification:
+
+| Check | Result |
+|---|---|
+| Cross-account history boundary regression | PASS — desktop test suite: 13 passed |
+| Telegram adapter contract tests | PASS — 22 passed; native TDLib test intentionally ignored without the source-built library |
+| Workspace tests | PASS — 88 passed; 2 environment-dependent tests intentionally ignored |
+| Source-built TDLib readiness without authentication | PASS |
+| Frontend lint, typecheck, tests and build | PASS — 5 frontend tests |
+| Tauri debug build | PASS |
+| `bun run tauri dev` startup | PARTIAL — desktop process remained alive until bounded timeout with no panic, port error or secret-pattern output; GUI interaction was unavailable |
 
 ## Telegram credential security incident
 
