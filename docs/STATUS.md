@@ -1,6 +1,6 @@
 # Implementation status
 
-- State: `RUNTIME_STARTUP_FIXED_PENDING_OWNER_REVIEW`
+- State: `PHASE_4_FINAL_REVIEW_PASSED_READY_TO_MERGE`
 - Date: 2026-12-06
 - Branch: `feat/phase-4-secure-max-integration`
 - Local `main`: `71161ba` — Phase 3 finalized by fast-forward
@@ -52,10 +52,12 @@ The fix injects Tauri's existing runtime handle into the Tauri-independent
 background supervisor. It adds typed startup errors, readiness state and
 outside-context, inside-context, cancellation, repeated-shutdown and desktop
 supervisor-ownership tests. The post-fix process-launch smoke test reached the
-desktop executable and remained alive without the panic. GUI interaction could
-not be verified because no native app surface was available. The final run also
-emitted two GTK scale-factor critical warnings without terminating; these
-remain a native desktop-environment follow-up.
+desktop executable and remained alive without the panic. Automated GUI
+interaction was unavailable because no native app surface was exposed. The
+final run also emitted two GTK scale-factor critical warnings without
+terminating. The owner separately completed the full Linux GUI checklist; the
+results are recorded as manual evidence in `docs/PHASE_4_REPORT.md`, not as
+automated test passes.
 
 ## Database schema
 
@@ -159,7 +161,8 @@ remove project files, user data, databases, credentials, or unrelated caches.
 
 ## Phase 4 readiness
 
-Phase 4 remains unmerged on its feature branch and awaits owner review of the
-startup incident. Phase 5 is explicitly blocked. The next roadmap decision
-must preserve the native-vault, default-deny, pause/kill-switch, remote-target
-and real-startup-smoke-test boundaries.
+Phase 4 final review passed and is ready for local fast-forward merge. Telegram
+integration preparation is the next authorized slice; Phase 5 remains
+explicitly blocked. The next roadmap decision must preserve the native-vault,
+default-deny, pause/kill-switch, remote-target and real-startup-smoke-test
+boundaries.

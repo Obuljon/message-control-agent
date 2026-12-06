@@ -164,6 +164,24 @@ Not executed or unavailable:
 
 Unavailable scanners and native tests are not reported as passes.
 
+## Owner-reported Linux GUI verification
+
+The project owner manually completed the Linux GUI checklist after the startup
+fix. These are owner-reported manual results, not automated test results:
+
+- desktop window opens;
+- no Tokio startup panic;
+- runtime status is visible;
+- system tray works;
+- pause and resume work;
+- emergency stop works;
+- close-to-tray works;
+- window restoration works;
+- explicit Quit works.
+
+The GTK warnings recorded in the incident report did not prevent the owner from
+completing this checklist.
+
 ## Security review
 
 No critical or high-severity issue is known in the implemented scope. The
@@ -179,9 +197,7 @@ not suitable for real personal message persistence.
 
 ## Phase 5 readiness
 
-Phase 4 is ready for owner review, not merge. The visible window, tray,
-pause/resume, emergency-stop, close-to-tray and GUI quit interactions could not
-be verified because no native GUI surface was available. The next roadmap
-slice is blocked until the owner reviews the startup incident and native GUI
-verification gap. Production MAX inbound delivery, real personal data and
-external AI remain blocked until their separate security and policy reviews.
+Phase 4 final review is complete with no critical or high-severity findings.
+The branch is ready for local fast-forward merge. Production MAX inbound
+delivery, real personal data and external AI remain blocked until their
+separate security and policy reviews.
