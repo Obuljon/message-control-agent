@@ -8,6 +8,8 @@ export type MaxAccountStatus = {
 
 export type TelegramStatus = {
   integration: "official_tdlib";
+  native_transport: "feature_gated_unregistered";
+  security_ready: boolean;
   state: "disabled";
   authenticated: boolean;
   account: string | null;

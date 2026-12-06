@@ -56,6 +56,8 @@ enum TelegramConnectionState {
 #[derive(Debug, Clone, Serialize)]
 struct TelegramStatus {
     integration: &'static str,
+    native_transport: &'static str,
+    security_ready: bool,
     state: TelegramConnectionState,
     authenticated: bool,
     account: Option<&'static str>,
@@ -76,6 +78,8 @@ fn max_account_id(value: String) -> Result<AccountId, String> {
 fn get_telegram_status() -> TelegramStatus {
     TelegramStatus {
         integration: "official_tdlib",
+        native_transport: "feature_gated_unregistered",
+        security_ready: false,
         state: TelegramConnectionState::Disabled,
         authenticated: false,
         account: None,
@@ -85,7 +89,7 @@ fn get_telegram_status() -> TelegramStatus {
             "incoming_updates",
             "authorized_text",
         ],
-        message: "Native TDLib transport is not enabled in this build; no Telegram account is connected.",
+        message: "Native TDLib is feature-gated and not registered; secure session and encrypted-storage gates remain incomplete.",
     }
 }
 
