@@ -27,11 +27,11 @@ specification is the source of truth; implement only the next incomplete phase.
 
 Phase 0 is the foundation only: environment report, Cargo/Bun workspace, Tauri
 skeleton, CI matrix, ADRs and status documentation. Phase 1, Phase 2 and Phase
-3 are finalized on local `main`. Phase 4 is fast-forwarded into local `main` at
-`8dd676f`; Telegram integration preparation is active on
-`feat/phase-4-telegram-integration`. The Telegram slice is limited to the
-official TDLib transport port, synthetic mocks, typed normalization and an
-explicitly disabled desktop status surface. Do not enable native TDLib, live
+3 are finalized on local `main`. Phase 4 and the reviewed Telegram foundation
+are fast-forwarded into local `main` at `d7fc597`; native Telegram transport
+preparation is active on `feat/telegram-native-transport`. The native slice is
+feature-gated, uses the official TDLib JSON boundary, remains unregistered in
+the desktop shell and has no live authentication. Do not enable live
 personal-account sessions, production inbound webhooks, database encryption,
 real personal messages, external AI or automatic sending beyond the documented
 authorized adapter boundary.
@@ -60,14 +60,16 @@ and platform limitations.
 
 ## Current milestone gate
 
-Phase -1 through Phase 3 are complete locally and Phase 4 is fast-forwarded
-into local `main` at `8dd676f`. Native Windows/macOS CI evidence is still a
+Phase -1 through Phase 3 and the reviewed Telegram foundation are complete
+locally. Local `main` is at `d7fc597`; native transport preparation is active on
+its feature branch. Native Windows/macOS CI evidence is still a
 release-process blocker. Unavailable credential stores fail closed; they are
 never replaced with plaintext files or SQLite values.
 
 The runtime-startup incident was fixed and reviewed before Phase 4 was merged
 locally. Any future desktop initialization, lifecycle, IPC or background
 runtime change must repeat a real application startup smoke test; a successful
-build is never proof of successful application execution. Do not start Phase 5
-or enable live Telegram authentication until the Telegram native transport,
-encrypted sensitive-data gate and owner review are complete.
+build is never proof of successful application execution. The native TDLib
+feature must also be tested against a source-built library on native runners.
+Do not start Phase 5 or enable live Telegram authentication until the native
+build, encrypted sensitive-data gate and owner review are complete.

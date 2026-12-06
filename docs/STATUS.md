@@ -1,12 +1,12 @@
 # Implementation status
 
-- State: `PHASE_4_MERGED_TELEGRAM_PREPARATION_ACTIVE`
+- State: `PHASE_4_NATIVE_TELEGRAM_TRANSPORT_ACTIVE`
 - Date: 2026-12-06
-- Branch: `feat/phase-4-telegram-integration`
-- HEAD: `31f7d37`
+- Branch: `feat/telegram-native-transport`
+- Native implementation tip before final report commit: `587ace4`
 - Working tree: clean
-- Local `main`: `8dd676f` — Phase 4 finalized by fast-forward
-- Telegram baseline: `8dd676f`
+- Local `main`: `d7fc597` — reviewed Telegram foundation fast-forward
+- Native Telegram baseline: `d7fc597`
 
 ## Completed
 
@@ -54,6 +54,14 @@ sends, conservative error mapping and a deterministic mock transport. Native
 TDLib FFI, live authentication, real personal messages and external AI remain
 disabled. The desktop reports this state explicitly and does not expose fake
 connect or disconnect success.
+
+Native Telegram preparation adds an opt-in `native-tdlib` feature with a direct
+FFI boundary for the official `td_json_client_*` API. The native module owns
+library/client lifetimes, copies returned strings before the next native call,
+correlates `@extra`, bounds update queues, creates account-scoped directories,
+and exposes async shutdown. The default workspace and desktop remain free of a
+native TDLib dependency at runtime; the feature is not registered or enabled by
+the desktop composition layer.
 
 ## Runtime startup incident
 
@@ -112,7 +120,10 @@ local development polling is explicitly capability-gated.
 |---|---|
 | `cargo fmt --all -- --check` | PASS |
 | `cargo check --workspace --locked` | PASS |
-| `cargo test --workspace --locked` | PASS — 46 Rust tests: MAX 5, Telegram 9, core 8, desktop 3, platform 2, runtime 13, storage 6 |
+| `cargo test --workspace --locked` | PASS — 46 Rust tests: MAX 5, Telegram foundation 9, core 8, desktop 3, platform 2, runtime 13, storage 6 |
+| `cargo check --workspace --locked --all-features` | PASS — feature-gated native boundary compiles without a TDLib binary |
+| `cargo test --workspace --locked --all-features` | PASS — 54 tests, including 17 Telegram native/foundation tests |
+| `cargo clippy --workspace --all-targets --locked --all-features -- -D warnings` | PASS |
 | `cargo clippy --workspace --all-targets --locked -- -D warnings` | PASS |
 | `bun install --frozen-lockfile` | PASS — no changes |
 | `bun run lint` | PASS |
@@ -120,7 +131,7 @@ local development polling is explicitly capability-gated.
 | `bun run test` | PASS — 2 tests |
 | `bun run build` | PASS |
 | `bun run tauri build --debug` | PASS — Linux debug executable |
-| `RUST_BACKTRACE=full bun run tauri dev` | BLOCKED before launch by an occupied fixed port 1420; no application panic |
+| `RUST_BACKTRACE=full bun run tauri dev` | BLOCKED before launch by an occupied fixed port 1420; no owning process was visible afterward |
 | Temporary-port Linux Tauri launch (`--config`, port 1421) | PASS — Vite and `target/debug/wall-e-desktop` launched and remained alive for the timeout; no Tokio panic; GUI interaction not available in this run |
 | Native Windows/macOS desktop smoke tests | NOT RUN — requires native runners |
 | `cargo audit`, `cargo deny`, Gitleaks, Trivy, OSV Scanner | NOT AVAILABLE — not installed |
@@ -177,13 +188,16 @@ remove project files, user data, databases, credentials, or unrelated caches.
 - Native Windows/macOS/Linux credential-vault and desktop smoke tests remain
   outstanding; no native platform test is claimed as passing.
 - Dependency/advisory scanners listed above are unavailable in this session.
-- Native TDLib FFI and reproducible source builds are not implemented; no live
-  Telegram account or real message test is authorized.
+- Native TDLib FFI boundary is implemented, but reproducible source builds are
+  not verified; no live Telegram account or real message test is authorized.
+- CMake is not installed in this environment, so no source-built TDLib library
+  was loaded or native ABI smoke-tested.
 
 ## Phase 4 readiness
 
 Phase 4 final review passed and was fast-forwarded into local `main`.
 Telegram integration preparation is active on the current feature branch;
-Phase 5 remains explicitly blocked. The next roadmap decision must preserve the
+native TDLib preparation is active on the current feature branch. Phase 5
+remains explicitly blocked. The next roadmap decision must preserve the
 native-vault, default-deny, pause/kill-switch, remote-target and
 real-startup-smoke-test boundaries.
