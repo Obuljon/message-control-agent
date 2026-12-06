@@ -4,15 +4,20 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 
+[features]
+default = []
+native-tdlib = ["dep:libloading"]
+
 [dependencies]
 async-trait.workspace = true
+libloading = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 time.workspace = true
+tokio.workspace = true
 wall-e-core.workspace = true
 wall-e-runtime.workspace = true
 
 [dev-dependencies]
-tokio.workspace = true
 wall-e-platform.workspace = true

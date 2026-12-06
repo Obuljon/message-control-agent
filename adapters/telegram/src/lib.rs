@@ -1,10 +1,9 @@
 //! Telegram adapter contracts with an injected, mock-first transport.
 //!
-//! The production transport is intentionally not included in this crate yet.
-//! A future implementation will wrap the official TDLib JSON C interface
-//! behind [`TelegramTransport`]. Keeping that boundary here prevents TDLib,
-//! credentials and account-specific protocol details from leaking into the
-//! runtime or desktop layers.
+//! The native transport is feature-gated and remains unregistered by the
+//! desktop composition layer until native build and security gates pass.
+//! Keeping the boundary here prevents TDLib, credentials and account-specific
+//! protocol details from leaking into the runtime or desktop layers.
 
 use std::sync::{Arc, Mutex};
 
@@ -23,6 +22,12 @@ use wall_e_runtime::{
     MessengerAdapter, SendReceipt,
 };
 
+#[cfg(feature = "native-tdlib")]
+mod native;
+
+#[cfg(feature = "native-tdlib")]
+pub use native::{NativeTdJsonTransport, NativeTdJsonTransportConfig, NativeTransportError};
+
 const MAX_TELEGRAM_TEXT_CHARS: usize = 4_096;
 const TELEGRAM_UPDATE_STREAM: &str = "telegram:updates";
 
@@ -31,6 +36,7 @@ const TELEGRAM_UPDATE_STREAM: &str = "telegram:updates";
 #[serde(rename_all = "snake_case")]
 pub enum TelegramAuthState {
     WaitTdlibParameters,
+    WaitEncryptionKey,
     WaitPhoneNumber,
     WaitCode,
     WaitPassword,
@@ -98,6 +104,12 @@ pub enum TelegramTransportError {
     Cancelled,
     #[error("Telegram operation is unsupported by this transport")]
     Unsupported,
+    #[error("native Telegram transport is unavailable")]
+    NativeUnavailable,
+    #[error("native Telegram transport returned an invalid protocol response")]
+    NativeProtocol,
+    #[error("native Telegram transport is closed")]
+    NativeClosed,
 }
 
 /// Transport boundary for official TDLib or a deterministic synthetic test
@@ -208,6 +220,7 @@ where
         match state {
             TelegramAuthState::Ready => Ok(ConnectionState::Connected),
             TelegramAuthState::WaitTdlibParameters
+            | TelegramAuthState::WaitEncryptionKey
             | TelegramAuthState::WaitPhoneNumber
             | TelegramAuthState::WaitCode
             | TelegramAuthState::WaitPassword => Ok(ConnectionState::AuthRequired),
@@ -313,6 +326,7 @@ fn map_transport_error(error: TelegramTransportError) -> AdapterError {
         TelegramTransportError::AuthRequired
         | TelegramTransportError::AuthorizationState(
             TelegramAuthState::WaitTdlibParameters
+            | TelegramAuthState::WaitEncryptionKey
             | TelegramAuthState::WaitPhoneNumber
             | TelegramAuthState::WaitCode
             | TelegramAuthState::WaitPassword,
@@ -325,9 +339,11 @@ fn map_transport_error(error: TelegramTransportError) -> AdapterError {
         TelegramTransportError::InvalidResponse => AdapterError::InvalidResponse,
         TelegramTransportError::UnknownDelivery => AdapterError::UnknownDelivery,
         TelegramTransportError::Cancelled => AdapterError::Cancelled,
-        TelegramTransportError::AuthorizationState(_) | TelegramTransportError::Unsupported => {
-            AdapterError::Failure
-        }
+        TelegramTransportError::AuthorizationState(_)
+        | TelegramTransportError::Unsupported
+        | TelegramTransportError::NativeUnavailable
+        | TelegramTransportError::NativeClosed => AdapterError::Failure,
+        TelegramTransportError::NativeProtocol => AdapterError::InvalidResponse,
     }
 }
 
