@@ -233,6 +233,8 @@ struct TelegramStatus {
     state: TelegramConnectionState,
     authorization: TelegramAuthorizationState,
     authorization_enabled: bool,
+    authorization_ready: bool,
+    authorization_blocked_reason: Option<String>,
     authenticated: bool,
     account: Option<&'static str>,
     capabilities: [&'static str; 4],
@@ -332,26 +334,19 @@ fn get_telegram_status(state: tauri::State<'_, Mutex<AppRuntime>>) -> TelegramSt
             TelegramStorageState::Unavailable
         }
     };
-    let message = match snapshot.state {
-        TelegramConnectionState::ReadyForAuthorization
-            if matches!(protected_storage, TelegramStorageState::Available) =>
-        {
-            "Protected storage and native TDLib are ready for approved authorization testing; live authentication remains disabled."
-        }
-        TelegramConnectionState::WaitingForStorage | TelegramConnectionState::Disabled
-            if matches!(protected_storage, TelegramStorageState::Starting) =>
-        {
-            "WALL-E is opening protected storage before preparing the Telegram authorization interface."
-        }
-        TelegramConnectionState::Blocked => {
-            "Telegram preparation is blocked because protected storage or native TDLib verification is unavailable."
-        }
-        _ => {
-            "Telegram authorization is disabled until explicit owner approval and platform-policy gates pass."
-        }
-    };
-    let authorization = if matches!(snapshot.state, TelegramConnectionState::ReadyForAuthorization)
-    {
+    let authorization_enabled = telegram_authorization_enabled();
+    let authorization_blocked_reason = telegram_authorization_blocked_reason(
+        &snapshot,
+        &protected_storage,
+        &credential_vault,
+        authorization_enabled,
+    );
+    let authorization_ready = authorization_blocked_reason.is_none();
+    let message = authorization_blocked_reason.clone().unwrap_or_else(|| {
+        "Protected storage and native TDLib are ready for the separately approved authorization test."
+            .to_owned()
+    });
+    let authorization = if authorization_ready {
         TelegramAuthorizationState::Required
     } else {
         TelegramAuthorizationState::Disabled
@@ -369,7 +364,9 @@ fn get_telegram_status(state: tauri::State<'_, Mutex<AppRuntime>>) -> TelegramSt
         security_ready,
         state: snapshot.state,
         authorization,
-        authorization_enabled: telegram_authorization_enabled(),
+        authorization_enabled,
+        authorization_ready,
+        authorization_blocked_reason,
         authenticated: false,
         account: None,
         capabilities: [
@@ -404,6 +401,51 @@ fn telegram_authorization_enabled() -> bool {
 
 fn telegram_authorization_enabled_for(debug_build: bool, gate_value: Option<&str>) -> bool {
     debug_build && gate_value == Some("1")
+}
+
+fn telegram_authorization_blocked_reason(
+    snapshot: &telegram_lifecycle::TelegramLifecycleSnapshot,
+    protected_storage: &TelegramStorageState,
+    credential_vault: &TelegramVaultState,
+    authorization_enabled: bool,
+) -> Option<String> {
+    if !cfg!(debug_assertions) {
+        return Some(
+            "Live Telegram authorization is unavailable in release builds; use a separately approved debug test."
+                .to_owned(),
+        );
+    }
+    if !authorization_enabled {
+        return Some(
+            "Live Telegram authorization is disabled. A separately approved debug test must set WALLE_ENABLE_TELEGRAM_AUTHORIZATION=1; TDLib readiness alone does not enable account authorization."
+                .to_owned(),
+        );
+    }
+    if !matches!(protected_storage, TelegramStorageState::Available) {
+        return Some(
+            "Protected storage is not ready. Resolve the encrypted database or Secret Service state before authorizing Telegram."
+                .to_owned(),
+        );
+    }
+    if !matches!(credential_vault, TelegramVaultState::Available) {
+        return Some(
+            "The native credential vault is unavailable. Telegram API and session secrets cannot be accessed."
+                .to_owned(),
+        );
+    }
+    if !matches!(snapshot.native_client, TelegramClientState::Verified) {
+        return Some(
+            "The native TDLib client is not verified. The disposable readiness probe must complete before authorization."
+                .to_owned(),
+        );
+    }
+    if !matches!(snapshot.state, TelegramConnectionState::ReadyForAuthorization) {
+        return Some(
+            "The managed Telegram runtime is not ready for an account-scoped authorization session."
+                .to_owned(),
+        );
+    }
+    None
 }
 
 fn telegram_account_id(value: String) -> Result<AccountId, String> {
@@ -1668,6 +1710,43 @@ mod tests {
         assert!(!telegram_authorization_enabled_for(true, None));
         assert!(!telegram_authorization_enabled_for(true, Some("0")));
         assert!(telegram_authorization_enabled_for(true, Some("1")));
+    }
+
+    #[test]
+    fn telegram_authorization_status_explains_gate_and_runtime_blockers() {
+        let snapshot = telegram_lifecycle::TelegramLifecycleSnapshot {
+            native_transport: TelegramNativeState::LibraryAvailable,
+            native_client: TelegramClientState::Verified,
+            tdlib_version: Some("1.8.71".to_owned()),
+            state: TelegramConnectionState::ReadyForAuthorization,
+        };
+        let ready_storage = TelegramStorageState::Available;
+        let ready_vault = TelegramVaultState::Available;
+
+        let gate_reason =
+            telegram_authorization_blocked_reason(&snapshot, &ready_storage, &ready_vault, false)
+                .unwrap();
+        assert!(gate_reason.contains("WALLE_ENABLE_TELEGRAM_AUTHORIZATION=1"));
+
+        assert!(
+            telegram_authorization_blocked_reason(&snapshot, &ready_storage, &ready_vault, true,)
+                .is_none()
+        );
+
+        let blocked_snapshot = telegram_lifecycle::TelegramLifecycleSnapshot {
+            state: TelegramConnectionState::WaitingForStorage,
+            ..snapshot
+        };
+        assert!(
+            telegram_authorization_blocked_reason(
+                &blocked_snapshot,
+                &ready_storage,
+                &ready_vault,
+                true,
+            )
+            .unwrap()
+            .contains("managed Telegram runtime")
+        );
     }
 
     #[test]

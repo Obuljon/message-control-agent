@@ -33,8 +33,10 @@ use crate::{
 const NATIVE_POLL_INTERVAL: Duration = Duration::from_millis(10);
 const MAX_DRAIN_PER_POLL: usize = 32;
 const MAX_CHAT_LIST: i64 = 100;
+const TDLIB_LOG_VERBOSITY_LEVEL: i32 = 0;
 
 type CreateFn = unsafe extern "C" fn() -> *mut c_void;
+type ExecuteFn = unsafe extern "C" fn(*mut c_void, *const c_char) -> *const c_char;
 type SendFn = unsafe extern "C" fn(*mut c_void, *const c_char);
 type ReceiveFn = unsafe extern "C" fn(*mut c_void, c_double) -> *const c_char;
 type DestroyFn = unsafe extern "C" fn(*mut c_void);
@@ -86,6 +88,7 @@ impl NativeTdJsonTransportConfig {
 #[derive(Clone, Copy)]
 struct NativeSymbols {
     create: CreateFn,
+    execute: ExecuteFn,
     send: SendFn,
     receive: ReceiveFn,
     destroy: DestroyFn,
@@ -110,6 +113,9 @@ impl NativeLibrary {
                 create: *library
                     .get(b"td_json_client_create\0")
                     .map_err(|_| NativeTransportError::MissingSymbol("td_json_client_create"))?,
+                execute: *library
+                    .get(b"td_json_client_execute\0")
+                    .map_err(|_| NativeTransportError::MissingSymbol("td_json_client_execute"))?,
                 send: *library
                     .get(b"td_json_client_send\0")
                     .map_err(|_| NativeTransportError::MissingSymbol("td_json_client_send"))?,
@@ -158,6 +164,16 @@ impl TdJsonClient {
         Ok(())
     }
 
+    fn execute(&self, request: &str) -> Result<(), TelegramTransportError> {
+        let request = CString::new(request).map_err(|_| TelegramTransportError::NativeProtocol)?;
+        // SAFETY: `pointer` is owned by self and `request` is NUL-terminated
+        // for the duration of the synchronous execute call.
+        unsafe {
+            (self.library.symbols.execute)(self.pointer.as_ptr(), request.as_ptr());
+        }
+        Ok(())
+    }
+
     fn receive_now(&self) -> Result<Option<String>, TelegramTransportError> {
         // SAFETY: A zero timeout is non-blocking. The returned pointer is
         // copied immediately while TDLib guarantees it remains valid until
@@ -198,8 +214,12 @@ impl TdSession {
         storage_path: PathBuf,
         queue_capacity: usize,
     ) -> Result<Arc<Self>, TelegramTransportError> {
+        let client = TdJsonClient::new(library)?;
+        client.execute(&format!(
+            "{{\"@type\":\"setLogVerbosityLevel\",\"new_verbosity_level\":{TDLIB_LOG_VERBOSITY_LEVEL}}}"
+        ))?;
         Ok(Arc::new(Self {
-            client: Mutex::new(TdJsonClient::new(library)?),
+            client: Mutex::new(client),
             request_lock: AsyncMutex::new(()),
             updates: Mutex::new(VecDeque::with_capacity(queue_capacity)),
             next_extra: AtomicU64::new(1),
@@ -850,6 +870,13 @@ mod tests {
 
     unsafe extern "C" fn fake_send(_client: *mut c_void, _request: *const c_char) {}
 
+    unsafe extern "C" fn fake_execute(
+        _client: *mut c_void,
+        _request: *const c_char,
+    ) -> *const c_char {
+        std::ptr::null()
+    }
+
     unsafe extern "C" fn fake_receive(_client: *mut c_void, _timeout: c_double) -> *const c_char {
         OK_RESPONSE.as_ptr().cast()
     }
@@ -866,6 +893,7 @@ mod tests {
     fn fake_library(create: CreateFn) -> Arc<NativeLibrary> {
         NativeLibrary::test(NativeSymbols {
             create,
+            execute: fake_execute,
             send: fake_send,
             receive: fake_receive,
             destroy: fake_destroy,

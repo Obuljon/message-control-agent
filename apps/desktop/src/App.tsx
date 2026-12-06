@@ -1011,8 +1011,9 @@ function TelegramPanel({
         />
       </div>
       <p className="platform-note">
-        <ShieldCheck size={16} /> Live authentication stays disabled until the
-        separately approved, platform-compliant test gate is enabled.
+        <ShieldCheck size={16} />
+        {status?.authorization_blocked_reason ??
+          "The backend will report when the approved authorization session is ready."}
       </p>
       <div className="control-row secondary-row">
         <Button icon={<Send size={15} />} onClick={onConnect}>
@@ -1108,7 +1109,7 @@ function TelegramAuthorizationFlow({
 
   const account = accountId.trim();
   useEffect(() => {
-    if (!status?.authorization_enabled || !account) return;
+    if (!status?.authorization_ready || !account) return;
     let active = true;
     const refresh = () => {
       void getTelegramAuthorizationStatus(account)
@@ -1128,7 +1129,7 @@ function TelegramAuthorizationFlow({
       active = false;
       window.clearInterval(interval);
     };
-  }, [status?.authorization_enabled, account]);
+  }, [status?.authorization_ready, account]);
 
   const run = (
     operation: () => Promise<TelegramAuthorizationStatus>,
@@ -1164,7 +1165,7 @@ function TelegramAuthorizationFlow({
   const view = authorizationView(
     state,
     method,
-    status?.authorization_enabled ?? false,
+    status?.authorization_ready ?? false,
     loading,
     cancelled,
     error,
@@ -1244,7 +1245,10 @@ function TelegramAuthorizationFlow({
         {view === "gate_disabled" && (
           <AuthorizationNotice
             title="Authorization is disabled"
-            body="Live Telegram authorization remains closed by default. A separately approved test gate is required; this page does not accept account data while it is disabled."
+            body={
+              status?.authorization_blocked_reason ??
+              "The backend has not approved an account authorization session."
+            }
             tone="warning"
           />
         )}
@@ -1260,6 +1264,7 @@ function TelegramAuthorizationFlow({
             state={state}
             qrLink={authorization?.qr_link ?? null}
             busy={loading}
+            setupReady={hasSetup}
             onStart={start}
             onUsePhone={() => setMethod("phone")}
           />
@@ -1361,7 +1366,7 @@ function TelegramAuthorizationFlow({
           <Button
             variant="ghost"
             onClick={
-              state !== "closed" && status?.authorization_enabled
+              state !== "closed" && status?.authorization_ready
                 ? () =>
                     run(() => cancelTelegramAuthorization(account), false, true)
                 : onCancel
@@ -1379,7 +1384,7 @@ function TelegramAuthorizationFlow({
             <LogOut size={15} /> Log out
           </Button>
         )}
-        {!hasSetup && status?.authorization_enabled && (
+        {!hasSetup && status?.authorization_ready && (
           <Button variant="ghost" onClick={onOpenDeveloperTools}>
             <KeyRound size={15} /> Open developer setup
           </Button>
@@ -1439,12 +1444,14 @@ function QrAuthorizationView({
   state,
   qrLink,
   busy,
+  setupReady,
   onStart,
   onUsePhone,
 }: {
   state: TelegramAuthState;
   qrLink: string | null;
   busy: boolean;
+  setupReady: boolean;
   onStart: () => void;
   onUsePhone: () => void;
 }) {
@@ -1469,7 +1476,13 @@ function QrAuthorizationView({
               : "TDLib is waiting for a verified QR link. The development UI never creates a token locally."
             : "Open Telegram on an already authorized device and scan the QR code supplied by the approved TDLib flow."}
         </p>
-        <Button disabled={busy} onClick={onStart}>
+        {!setupReady && (
+          <p className="inline-message">
+            Add the owner-provided API ID and API hash in Developer Tools before
+            starting this account-scoped session.
+          </p>
+        )}
+        <Button disabled={busy || !setupReady} onClick={onStart}>
           {busy ? "Starting…" : "Start QR authorization"}
         </Button>
         <Button variant="ghost" onClick={onUsePhone}>

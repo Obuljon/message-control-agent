@@ -8,6 +8,40 @@
 - Local `main`: `cb53c9b` — reviewed AI provider foundation fast-forward
 - Protected runtime: integrated and Linux-verified
 
+## Telegram authorization runtime and UX fix
+
+Root cause: the readiness probe was successful, but the live authorization
+gate was not enabled. `authorization_enabled` requires a debug build plus
+`WALLE_ENABLE_TELEGRAM_AUTHORIZATION=1`; TDLib `getOption(version)` readiness
+does not authorize an account or open the live gate. The UI now receives
+separate typed `authorization_ready` and `authorization_blocked_reason` values
+covering the gate, protected storage, credential vault, verified native client
+and managed runtime state.
+
+The authorization page polls only when the backend reports readiness. QR and
+phone controls remain disabled with an explicit explanation until the backend
+is ready, and API ID/hash setup is required before starting an account session.
+TDLib internal verbosity is set to fatal-only through the native execute
+boundary before normal requests. WALL-E does not log authentication secrets,
+QR links or session credentials.
+
+Verification:
+
+| Check | Result |
+|---|---|
+| `cargo fmt --all -- --check` | PASS |
+| `cargo check --workspace --locked` | PASS |
+| `cargo clippy --workspace --all-targets --locked -- -D warnings` | PASS |
+| `cargo test --workspace --locked --quiet` | PASS — workspace tests; environment/native tests intentionally ignored |
+| `cargo test -p wall-e-adapter-telegram --features native-tdlib --locked` | PASS — 21 tests; 1 real-TDLib test intentionally ignored |
+| `bun run lint`, `bun run typecheck`, `bun run test`, `bun run build` | PASS — 5 frontend tests |
+| Linux `bun run tauri dev` | STARTUP PASS — Vite and Tauri reached the desktop process without panic; no observable window for click-level verification |
+
+Live authentication remains disabled and no account credentials, messages or
+real authorization token were used. An eligible, separately approved live
+test still requires the owner to set the debug gate explicitly and confirm
+API configuration, Secret Service/vault availability and protected storage.
+
 ## Telegram native authorization UX
 
 The current branch adds a dedicated Telegram authorization workspace rather

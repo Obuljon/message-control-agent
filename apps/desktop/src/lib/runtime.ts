@@ -28,6 +28,8 @@ export type TelegramStatus = {
     | "stopped";
   authorization: "required" | "disabled";
   authorization_enabled: boolean;
+  authorization_ready: boolean;
+  authorization_blocked_reason: string | null;
   authenticated: boolean;
   account: string | null;
   capabilities: [
