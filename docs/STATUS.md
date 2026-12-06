@@ -38,7 +38,7 @@ Verification for this work:
 | `bun run build` | PASS |
 | `bun run tauri build --debug` | PASS |
 | Source-built TDLib readiness test without authentication | PASS |
-| Linux desktop startup smoke | PARTIAL — the built binary remained alive for the bounded 15-second run and exited only on timeout; interactive GUI verification was unavailable, while the dev-server path remains blocked because Vite cannot bind `127.0.0.1:1420` with `EPERM` before Tauri initialization |
+| Linux desktop startup smoke | PARTIAL — the built binary and bounded `bun run tauri dev` process remained alive until timeout with no panic or port error; interactive GUI verification was unavailable |
 
 ## Telegram client MVP acceptance review
 
