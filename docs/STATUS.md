@@ -50,6 +50,10 @@ history, search, unread counts, switching, replies and manual text sending
 remain account-scoped; synthetic accounts and developer configuration remain
 inside Developer Tools and tests.
 
+The login page now exposes an explicit `Open Chats` action after the backend
+reports `authorizationStateReady`, completing the UI transition without
+assuming authorization from an intermediate state.
+
 The credential incident remains contained but not fully remediated: the secret
 guard passes, the current tree and scanned build artifacts/logs contain no
 matching assignments, and the only matching historical file is the known

@@ -204,6 +204,7 @@ function App() {
             accountId={telegramAccountId}
             onBack={() => setActivePage("accounts")}
             onStatusChanged={refreshTelegramStatus}
+            onOpenChats={() => setActivePage("chats")}
           />
         );
       case "developer-tools":
@@ -827,11 +828,13 @@ function TelegramAuthorizationPage({
   accountId,
   onBack,
   onStatusChanged,
+  onOpenChats,
 }: {
   status: TelegramStatus | null;
   accountId: string;
   onBack: () => void;
   onStatusChanged: () => void;
+  onOpenChats: () => void;
 }) {
   return (
     <>
@@ -854,6 +857,7 @@ function TelegramAuthorizationPage({
         accountId={accountId}
         onStatusChanged={onStatusChanged}
         onCancel={onBack}
+        onOpenChats={onOpenChats}
       />
     </>
   );
@@ -1355,11 +1359,13 @@ function TelegramAuthorizationFlow({
   accountId,
   onStatusChanged,
   onCancel,
+  onOpenChats,
 }: {
   status: TelegramStatus | null;
   accountId: string;
   onStatusChanged: () => void;
   onCancel: () => void;
+  onOpenChats: () => void;
 }) {
   const [method, setMethod] = useState<AuthorizationMethod>("qr");
   const [countryCode, setCountryCode] = useState("+998");
@@ -1577,11 +1583,16 @@ function TelegramAuthorizationFlow({
           />
         )}
         {view === "ready" && (
-          <AuthorizationNotice
-            title="Telegram is connected"
-            body="TDLib confirmed authorization. WALL-E will not show chats or process messages until the corresponding product permissions are enabled."
-            tone="success"
-          />
+          <>
+            <AuthorizationNotice
+              title="Telegram is connected"
+              body="TDLib confirmed authorization. WALL-E will not show chats or process messages until the corresponding product permissions are enabled."
+              tone="success"
+            />
+            <Button icon={<MessageSquare size={15} />} onClick={onOpenChats}>
+              Open Chats
+            </Button>
+          </>
         )}
         {view === "cancelled" && (
           <AuthorizationNotice
