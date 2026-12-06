@@ -1,4 +1,4 @@
-import { useEffect, useState, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import {
   ArrowRight,
   Activity,
@@ -29,6 +29,7 @@ import {
   X,
 } from "lucide-react";
 import { NAV_ITEMS, type PageId, pageTitle } from "./lib/navigation";
+import QRCode from "qrcode";
 import {
   authorizationStateExplanation,
   authorizationStateLabel,
@@ -64,6 +65,7 @@ import {
   setTaskState,
   startSyntheticTelegramAuthorization,
   startTelegramAuthorization,
+  requestTelegramQr,
   submitSyntheticTelegramCode,
   submitSyntheticTelegramPhone,
   submitTelegramCode,
@@ -1107,10 +1109,25 @@ function TelegramAuthorizationFlow({
   const account = accountId.trim();
   useEffect(() => {
     if (!status?.authorization_enabled || !account) return;
-    void getTelegramAuthorizationStatus(account)
-      .then(setAuthorization)
-      .catch(() => setMessage("Authorization status could not be loaded."))
-      .finally(() => setLoading(false));
+    let active = true;
+    const refresh = () => {
+      void getTelegramAuthorizationStatus(account)
+        .then((next) => {
+          if (active) setAuthorization(next);
+        })
+        .catch(() => {
+          if (active) setMessage("Authorization status could not be loaded.");
+        })
+        .finally(() => {
+          if (active) setLoading(false);
+        });
+    };
+    refresh();
+    const interval = window.setInterval(refresh, 1_000);
+    return () => {
+      active = false;
+      window.clearInterval(interval);
+    };
   }, [status?.authorization_enabled, account]);
 
   const run = (
@@ -1165,10 +1182,17 @@ function TelegramAuthorizationFlow({
       setError(true);
       return;
     }
-    run(
-      () => startTelegramAuthorization(account, parsedApiId, setup.apiHash),
-      true,
-    );
+    run(async () => {
+      const next = await startTelegramAuthorization(
+        account,
+        parsedApiId,
+        setup.apiHash,
+      );
+      if (method === "qr" && next.state === "wait_phone_number") {
+        return requestTelegramQr(account);
+      }
+      return next;
+    }, true);
   };
 
   return (
@@ -1234,6 +1258,7 @@ function TelegramAuthorizationFlow({
         {view === "qr" && (
           <QrAuthorizationView
             state={state}
+            qrLink={authorization?.qr_link ?? null}
             busy={loading}
             onStart={start}
             onUsePhone={() => setMethod("phone")}
@@ -1368,27 +1393,64 @@ function TelegramAuthorizationFlow({
   );
 }
 
+function QrCodeDisplay({ link }: { link: string | null }) {
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const [renderErrorLink, setRenderErrorLink] = useState<string | null>(null);
+
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas || !link) return;
+    let active = true;
+    void QRCode.toCanvas(canvas, link, {
+      errorCorrectionLevel: "M",
+      margin: 2,
+      width: 220,
+      color: { dark: "#07111f", light: "#ffffff" },
+    }).catch(() => {
+      if (active) setRenderErrorLink(link);
+    });
+    return () => {
+      active = false;
+    };
+  }, [link]);
+
+  if (!link || renderErrorLink === link) {
+    return (
+      <div className="qr-placeholder" aria-label="Non-scannable QR placeholder">
+        <span>QR</span>
+        <small>
+          Synthetic preview
+          <br />
+          not scannable
+        </small>
+      </div>
+    );
+  }
+
+  return (
+    <div className="qr-placeholder qr-live" aria-label="Telegram QR code">
+      <canvas ref={canvasRef} />
+      <small>Current TDLib link</small>
+    </div>
+  );
+}
+
 function QrAuthorizationView({
   state,
+  qrLink,
   busy,
   onStart,
   onUsePhone,
 }: {
   state: TelegramAuthState;
+  qrLink: string | null;
   busy: boolean;
   onStart: () => void;
   onUsePhone: () => void;
 }) {
   return (
     <div className="qr-flow">
-      <div className="qr-placeholder" aria-label="Non-scannable QR placeholder">
-        <span>QR</span>
-        <small>
-          TDLib link
-          <br />
-          appears here
-        </small>
-      </div>
+      <QrCodeDisplay link={qrLink} />
       <div className="qr-copy">
         <span className="eyebrow">
           {state === "wait_other_device_confirmation"
@@ -1402,7 +1464,9 @@ function QrAuthorizationView({
         </h3>
         <p>
           {state === "wait_other_device_confirmation"
-            ? "This state is reported by TDLib. The development UI intentionally does not generate or display a live QR token."
+            ? qrLink
+              ? "Scan this current QR code with Telegram on an already authorized device. TDLib refreshes the link frequently."
+              : "TDLib is waiting for a verified QR link. The development UI never creates a token locally."
             : "Open Telegram on an already authorized device and scan the QR code supplied by the approved TDLib flow."}
         </p>
         <Button disabled={busy} onClick={onStart}>

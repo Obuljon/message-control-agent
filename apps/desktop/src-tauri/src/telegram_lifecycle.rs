@@ -8,7 +8,7 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use wall_e_adapter_telegram::{
     NativeTdJsonTransport, NativeTdJsonTransportConfig, TelegramAccountSettings, TelegramAuthState,
-    TelegramTransport, TelegramTransportError,
+    TelegramAuthorizationSnapshot, TelegramTransport, TelegramTransportError,
 };
 use wall_e_core::{AccountId, SecretValue};
 
@@ -26,7 +26,7 @@ pub(crate) struct TelegramLifecycleSnapshot {
 #[derive(Clone)]
 pub(crate) struct TelegramAuthorizationHandle {
     transport: Arc<Mutex<Option<Arc<NativeTdJsonTransport>>>>,
-    states: Arc<Mutex<BTreeMap<AccountId, TelegramAuthState>>>,
+    states: Arc<Mutex<BTreeMap<AccountId, TelegramAuthorizationSnapshot>>>,
 }
 
 impl TelegramAuthorizationHandle {
@@ -37,8 +37,29 @@ impl TelegramAuthorizationHandle {
         }
     }
 
-    pub(crate) fn state(&self, account_id: &AccountId) -> Option<TelegramAuthState> {
-        self.states.lock().ok()?.get(account_id).copied()
+    pub(crate) async fn snapshot(
+        &self,
+        account_id: &AccountId,
+    ) -> Result<TelegramAuthorizationSnapshot, TelegramTransportError> {
+        let transport =
+            self.transport.lock().map_err(|_| TelegramTransportError::NativeClosed)?.clone();
+        if let Some(transport) = transport {
+            match transport.authorization_snapshot(account_id).await {
+                Ok(snapshot) => {
+                    self.set_snapshot(account_id, snapshot.clone())?;
+                    return Ok(snapshot);
+                }
+                Err(TelegramTransportError::AuthRequired) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(self
+            .states
+            .lock()
+            .map_err(|_| TelegramTransportError::NativeClosed)?
+            .get(account_id)
+            .cloned()
+            .unwrap_or_else(|| TelegramAuthorizationSnapshot::new(TelegramAuthState::Closed)))
     }
 
     pub(crate) fn is_ready(&self) -> bool {
@@ -51,42 +72,52 @@ impl TelegramAuthorizationHandle {
         settings: TelegramAccountSettings,
         api_hash: &SecretValue,
         database_key: &SecretValue,
-    ) -> Result<TelegramAuthState, TelegramTransportError> {
+    ) -> Result<TelegramAuthorizationSnapshot, TelegramTransportError> {
         let transport = self.transport()?;
-        let state = transport.initialize(account_id, settings, api_hash, database_key).await?;
-        self.set_state(account_id, state)?;
-        Ok(state)
+        let snapshot = transport.initialize(account_id, settings, api_hash, database_key).await?;
+        self.set_snapshot(account_id, snapshot.clone())?;
+        Ok(snapshot)
     }
 
     pub(crate) async fn set_phone_number(
         &self,
         account_id: &AccountId,
         phone_number: &str,
-    ) -> Result<TelegramAuthState, TelegramTransportError> {
-        let state =
+    ) -> Result<TelegramAuthorizationSnapshot, TelegramTransportError> {
+        let snapshot =
             self.transport()?.set_authentication_phone_number(account_id, phone_number).await?;
-        self.set_state(account_id, state)?;
-        Ok(state)
+        self.set_snapshot(account_id, snapshot.clone())?;
+        Ok(snapshot)
     }
 
     pub(crate) async fn check_code(
         &self,
         account_id: &AccountId,
         code: &str,
-    ) -> Result<TelegramAuthState, TelegramTransportError> {
-        let state = self.transport()?.check_authentication_code(account_id, code).await?;
-        self.set_state(account_id, state)?;
-        Ok(state)
+    ) -> Result<TelegramAuthorizationSnapshot, TelegramTransportError> {
+        let snapshot = self.transport()?.check_authentication_code(account_id, code).await?;
+        self.set_snapshot(account_id, snapshot.clone())?;
+        Ok(snapshot)
     }
 
     pub(crate) async fn check_password(
         &self,
         account_id: &AccountId,
         password: &SecretValue,
-    ) -> Result<TelegramAuthState, TelegramTransportError> {
-        let state = self.transport()?.check_authentication_password(account_id, password).await?;
-        self.set_state(account_id, state)?;
-        Ok(state)
+    ) -> Result<TelegramAuthorizationSnapshot, TelegramTransportError> {
+        let snapshot =
+            self.transport()?.check_authentication_password(account_id, password).await?;
+        self.set_snapshot(account_id, snapshot.clone())?;
+        Ok(snapshot)
+    }
+
+    pub(crate) async fn request_qr(
+        &self,
+        account_id: &AccountId,
+    ) -> Result<TelegramAuthorizationSnapshot, TelegramTransportError> {
+        let snapshot = self.transport()?.request_qr_code_authentication(account_id).await?;
+        self.set_snapshot(account_id, snapshot.clone())?;
+        Ok(snapshot)
     }
 
     pub(crate) async fn cancel(
@@ -94,16 +125,16 @@ impl TelegramAuthorizationHandle {
         account_id: &AccountId,
     ) -> Result<(), TelegramTransportError> {
         self.transport()?.cancel_authorization(account_id).await?;
-        self.set_state(account_id, TelegramAuthState::Closed)
+        self.set_snapshot(account_id, TelegramAuthorizationSnapshot::new(TelegramAuthState::Closed))
     }
 
     pub(crate) async fn log_out(
         &self,
         account_id: &AccountId,
-    ) -> Result<TelegramAuthState, TelegramTransportError> {
-        let state = self.transport()?.log_out(account_id).await?;
-        self.set_state(account_id, state)?;
-        Ok(state)
+    ) -> Result<TelegramAuthorizationSnapshot, TelegramTransportError> {
+        let snapshot = self.transport()?.log_out(account_id).await?;
+        self.set_snapshot(account_id, snapshot.clone())?;
+        Ok(snapshot)
     }
 
     fn transport(&self) -> Result<Arc<NativeTdJsonTransport>, TelegramTransportError> {
@@ -114,15 +145,15 @@ impl TelegramAuthorizationHandle {
             .ok_or(TelegramTransportError::NativeUnavailable)
     }
 
-    fn set_state(
+    fn set_snapshot(
         &self,
         account_id: &AccountId,
-        state: TelegramAuthState,
+        snapshot: TelegramAuthorizationSnapshot,
     ) -> Result<(), TelegramTransportError> {
         self.states
             .lock()
             .map_err(|_| TelegramTransportError::NativeClosed)?
-            .insert(account_id.clone(), state);
+            .insert(account_id.clone(), snapshot);
         Ok(())
     }
 

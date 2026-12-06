@@ -3,7 +3,13 @@ import type { RuntimeSettings, RuntimeStatus } from "./status";
 
 export type MaxAccountStatus = {
   configured: boolean;
-  state: "credential_saved" | "connected" | "auth_required" | "permission_denied" | "unavailable" | "failed";
+  state:
+    | "credential_saved"
+    | "connected"
+    | "auth_required"
+    | "permission_denied"
+    | "unavailable"
+    | "failed";
 };
 
 export type TelegramStatus = {
@@ -14,12 +20,22 @@ export type TelegramStatus = {
   credential_vault: "available" | "unavailable";
   protected_storage: "starting" | "available" | "unavailable";
   security_ready: boolean;
-  state: "disabled" | "waiting_for_storage" | "ready_for_authorization" | "blocked" | "stopped";
+  state:
+    | "disabled"
+    | "waiting_for_storage"
+    | "ready_for_authorization"
+    | "blocked"
+    | "stopped";
   authorization: "required" | "disabled";
   authorization_enabled: boolean;
   authenticated: boolean;
   account: string | null;
-  capabilities: ["user_authorization", "chat_discovery", "incoming_updates", "authorized_text"];
+  capabilities: [
+    "user_authorization",
+    "chat_discovery",
+    "incoming_updates",
+    "authorized_text",
+  ];
   message: string;
 };
 
@@ -43,10 +59,16 @@ export type TelegramAuthState =
 export type TelegramAuthorizationStatus = {
   account_id: string;
   state: TelegramAuthState;
+  qr_link: string | null;
   message: string;
 };
 
-export type SyntheticAuthorizationState = "not_configured" | "waiting_phone_number" | "waiting_code" | "ready" | "disconnected";
+export type SyntheticAuthorizationState =
+  | "not_configured"
+  | "waiting_phone_number"
+  | "waiting_code"
+  | "ready"
+  | "disconnected";
 
 export type SyntheticTelegramAccount = {
   id: string;
@@ -112,7 +134,12 @@ export type TaskSchedule =
 export type TaskAction =
   | { type: "notification"; title: string; body: string }
   | { type: "ai_prompt"; prompt: string }
-  | { type: "synthetic_messenger"; account_id: string; chat_id: string; body: string };
+  | {
+      type: "synthetic_messenger";
+      account_id: string;
+      chat_id: string;
+      body: string;
+    };
 
 export type ScheduledTaskState = "enabled" | "disabled" | "cancelled";
 
@@ -156,7 +183,9 @@ export function getRuntimeSettings(): Promise<RuntimeSettings> {
   return invoke<RuntimeSettings>("get_runtime_settings");
 }
 
-export function setRuntimeSettings(settings: RuntimeSettings): Promise<RuntimeSettings> {
+export function setRuntimeSettings(
+  settings: RuntimeSettings,
+): Promise<RuntimeSettings> {
   return invoke<RuntimeSettings>("set_runtime_settings", { settings });
 }
 
@@ -165,20 +194,31 @@ export function setAutostart(enabled: boolean): Promise<RuntimeSettings> {
 }
 
 export function updateRuntimeStatus(
-  command: "pause_automation" | "resume_automation" | "emergency_stop" | "reset_emergency_stop",
+  command:
+    | "pause_automation"
+    | "resume_automation"
+    | "emergency_stop"
+    | "reset_emergency_stop",
 ): Promise<RuntimeStatus> {
   return invoke<RuntimeStatus>(command);
 }
 
-export function saveMaxCredential(accountId: string, token: string): Promise<MaxAccountStatus> {
+export function saveMaxCredential(
+  accountId: string,
+  token: string,
+): Promise<MaxAccountStatus> {
   return invoke<MaxAccountStatus>("save_max_credential", { accountId, token });
 }
 
-export function testMaxConnection(accountId: string): Promise<MaxAccountStatus> {
+export function testMaxConnection(
+  accountId: string,
+): Promise<MaxAccountStatus> {
   return invoke<MaxAccountStatus>("test_max_connection", { accountId });
 }
 
-export function deleteMaxCredential(accountId: string): Promise<MaxAccountStatus> {
+export function deleteMaxCredential(
+  accountId: string,
+): Promise<MaxAccountStatus> {
   return invoke<MaxAccountStatus>("delete_max_credential", { accountId });
 }
 
@@ -186,72 +226,162 @@ export function getTelegramStatus(): Promise<TelegramStatus> {
   return invoke<TelegramStatus>("get_telegram_status");
 }
 
-export function getTelegramAuthorizationStatus(accountId: string): Promise<TelegramAuthorizationStatus> {
-  return invoke<TelegramAuthorizationStatus>("get_telegram_authorization_status", { accountId });
+export function getTelegramAuthorizationStatus(
+  accountId: string,
+): Promise<TelegramAuthorizationStatus> {
+  return invoke<TelegramAuthorizationStatus>(
+    "get_telegram_authorization_status",
+    { accountId },
+  );
 }
 
-export function startTelegramAuthorization(accountId: string, apiId: number, apiHash: string): Promise<TelegramAuthorizationStatus> {
-  return invoke<TelegramAuthorizationStatus>("start_telegram_authorization", { accountId, apiId, apiHash });
+export function startTelegramAuthorization(
+  accountId: string,
+  apiId: number,
+  apiHash: string,
+): Promise<TelegramAuthorizationStatus> {
+  return invoke<TelegramAuthorizationStatus>("start_telegram_authorization", {
+    accountId,
+    apiId,
+    apiHash,
+  });
 }
 
-export function submitTelegramPhone(accountId: string, phoneNumber: string): Promise<TelegramAuthorizationStatus> {
-  return invoke<TelegramAuthorizationStatus>("submit_telegram_phone", { accountId, phoneNumber });
+export function requestTelegramQr(
+  accountId: string,
+): Promise<TelegramAuthorizationStatus> {
+  return invoke<TelegramAuthorizationStatus>("request_telegram_qr", {
+    accountId,
+  });
 }
 
-export function submitTelegramCode(accountId: string, code: string): Promise<TelegramAuthorizationStatus> {
-  return invoke<TelegramAuthorizationStatus>("submit_telegram_code", { accountId, code });
+export function submitTelegramPhone(
+  accountId: string,
+  phoneNumber: string,
+): Promise<TelegramAuthorizationStatus> {
+  return invoke<TelegramAuthorizationStatus>("submit_telegram_phone", {
+    accountId,
+    phoneNumber,
+  });
 }
 
-export function submitTelegramPassword(accountId: string, password: string): Promise<TelegramAuthorizationStatus> {
-  return invoke<TelegramAuthorizationStatus>("submit_telegram_password", { accountId, password });
+export function submitTelegramCode(
+  accountId: string,
+  code: string,
+): Promise<TelegramAuthorizationStatus> {
+  return invoke<TelegramAuthorizationStatus>("submit_telegram_code", {
+    accountId,
+    code,
+  });
 }
 
-export function cancelTelegramAuthorization(accountId: string): Promise<TelegramAuthorizationStatus> {
-  return invoke<TelegramAuthorizationStatus>("cancel_telegram_authorization", { accountId });
+export function submitTelegramPassword(
+  accountId: string,
+  password: string,
+): Promise<TelegramAuthorizationStatus> {
+  return invoke<TelegramAuthorizationStatus>("submit_telegram_password", {
+    accountId,
+    password,
+  });
 }
 
-export function logoutTelegramAccount(accountId: string): Promise<TelegramAuthorizationStatus> {
-  return invoke<TelegramAuthorizationStatus>("logout_telegram_account", { accountId });
+export function cancelTelegramAuthorization(
+  accountId: string,
+): Promise<TelegramAuthorizationStatus> {
+  return invoke<TelegramAuthorizationStatus>("cancel_telegram_authorization", {
+    accountId,
+  });
 }
 
-export function getSyntheticTelegramAccounts(): Promise<SyntheticTelegramAccount[]> {
+export function logoutTelegramAccount(
+  accountId: string,
+): Promise<TelegramAuthorizationStatus> {
+  return invoke<TelegramAuthorizationStatus>("logout_telegram_account", {
+    accountId,
+  });
+}
+
+export function getSyntheticTelegramAccounts(): Promise<
+  SyntheticTelegramAccount[]
+> {
   return invoke<SyntheticTelegramAccount[]>("get_synthetic_telegram_accounts");
 }
 
-export function startSyntheticTelegramAuthorization(accountId: string): Promise<SyntheticAuthorizationStatus> {
-  return invoke<SyntheticAuthorizationStatus>("start_synthetic_telegram_authorization", { accountId });
+export function startSyntheticTelegramAuthorization(
+  accountId: string,
+): Promise<SyntheticAuthorizationStatus> {
+  return invoke<SyntheticAuthorizationStatus>(
+    "start_synthetic_telegram_authorization",
+    { accountId },
+  );
 }
 
-export function submitSyntheticTelegramPhone(accountId: string, phone: string): Promise<SyntheticAuthorizationStatus> {
-  return invoke<SyntheticAuthorizationStatus>("submit_synthetic_telegram_phone", { accountId, phone });
+export function submitSyntheticTelegramPhone(
+  accountId: string,
+  phone: string,
+): Promise<SyntheticAuthorizationStatus> {
+  return invoke<SyntheticAuthorizationStatus>(
+    "submit_synthetic_telegram_phone",
+    { accountId, phone },
+  );
 }
 
-export function submitSyntheticTelegramCode(accountId: string, code: string): Promise<SyntheticAuthorizationStatus> {
-  return invoke<SyntheticAuthorizationStatus>("submit_synthetic_telegram_code", { accountId, code });
+export function submitSyntheticTelegramCode(
+  accountId: string,
+  code: string,
+): Promise<SyntheticAuthorizationStatus> {
+  return invoke<SyntheticAuthorizationStatus>(
+    "submit_synthetic_telegram_code",
+    { accountId, code },
+  );
 }
 
-export function disconnectSyntheticTelegram(accountId: string): Promise<SyntheticAuthorizationStatus> {
-  return invoke<SyntheticAuthorizationStatus>("disconnect_synthetic_telegram", { accountId });
+export function disconnectSyntheticTelegram(
+  accountId: string,
+): Promise<SyntheticAuthorizationStatus> {
+  return invoke<SyntheticAuthorizationStatus>("disconnect_synthetic_telegram", {
+    accountId,
+  });
 }
 
 export function getSyntheticChats(accountId: string): Promise<SyntheticChat[]> {
   return invoke<SyntheticChat[]>("get_synthetic_chats", { accountId });
 }
 
-export function getSyntheticMessages(accountId: string, chatId: string): Promise<SyntheticMessage[]> {
-  return invoke<SyntheticMessage[]>("get_synthetic_messages", { accountId, chatId });
+export function getSyntheticMessages(
+  accountId: string,
+  chatId: string,
+): Promise<SyntheticMessage[]> {
+  return invoke<SyntheticMessage[]>("get_synthetic_messages", {
+    accountId,
+    chatId,
+  });
 }
 
-export function sendSyntheticMessage(accountId: string, chatId: string, body: string): Promise<SyntheticMessage> {
-  return invoke<SyntheticMessage>("send_synthetic_message", { accountId, chatId, body });
+export function sendSyntheticMessage(
+  accountId: string,
+  chatId: string,
+  body: string,
+): Promise<SyntheticMessage> {
+  return invoke<SyntheticMessage>("send_synthetic_message", {
+    accountId,
+    chatId,
+    body,
+  });
 }
 
 export function getAiProviderSettings(): Promise<AiProviderSettings> {
   return invoke<AiProviderSettings>("get_ai_provider_settings");
 }
 
-export function saveAiProviderSettings(settings: AiProviderSettings, apiKey: string): Promise<AiProviderSettings> {
-  return invoke<AiProviderSettings>("save_ai_provider_settings", { settings, apiKey });
+export function saveAiProviderSettings(
+  settings: AiProviderSettings,
+  apiKey: string,
+): Promise<AiProviderSettings> {
+  return invoke<AiProviderSettings>("save_ai_provider_settings", {
+    settings,
+    apiKey,
+  });
 }
 
 export function removeAiProviderKey(): Promise<AiProviderSettings> {
@@ -282,7 +412,10 @@ export function updateTask(task: ScheduledTask): Promise<ScheduledTask> {
   return invoke<ScheduledTask>("update_task", { task });
 }
 
-export function setTaskState(taskId: string, taskState: ScheduledTaskState): Promise<ScheduledTask> {
+export function setTaskState(
+  taskId: string,
+  taskState: ScheduledTaskState,
+): Promise<ScheduledTask> {
   return invoke<ScheduledTask>("set_task_state", { taskId, taskState });
 }
 

@@ -26,8 +26,8 @@ use wall_e_core::models::{ChatKind, RemoteTarget};
 use wall_e_core::value_objects::{DisplayName, MessageBody};
 
 use crate::{
-    TelegramAccountSettings, TelegramAuthState, TelegramChat, TelegramMessage, TelegramTransport,
-    TelegramTransportError, TelegramUpdatePage,
+    TelegramAccountSettings, TelegramAuthState, TelegramAuthorizationSnapshot, TelegramChat,
+    TelegramMessage, TelegramTransport, TelegramTransportError, TelegramUpdatePage,
 };
 
 const NATIVE_POLL_INTERVAL: Duration = Duration::from_millis(10);
@@ -233,9 +233,11 @@ impl TdSession {
         Ok(())
     }
 
-    fn queued_auth_state(&self) -> Result<Option<TelegramAuthState>, TelegramTransportError> {
+    fn queued_auth_snapshot(
+        &self,
+    ) -> Result<Option<TelegramAuthorizationSnapshot>, TelegramTransportError> {
         let updates = self.updates.lock().map_err(|_| TelegramTransportError::NativeClosed)?;
-        Ok(updates.iter().find_map(auth_state_from_update))
+        Ok(updates.iter().rev().find_map(auth_snapshot_from_update))
     }
 
     fn drain_updates(&self) -> Result<Vec<Value>, TelegramTransportError> {
@@ -337,19 +339,19 @@ impl NativeTdJsonTransport {
         }
     }
 
-    async fn wait_for_auth_state(
+    async fn wait_for_auth_snapshot(
         &self,
         session: &Arc<TdSession>,
-    ) -> Result<TelegramAuthState, TelegramTransportError> {
+    ) -> Result<TelegramAuthorizationSnapshot, TelegramTransportError> {
         let deadline = Instant::now() + self.config.request_timeout;
         loop {
-            if let Some(state) = session.queued_auth_state()? {
-                return Ok(state);
+            if let Some(snapshot) = session.queued_auth_snapshot()? {
+                return Ok(snapshot);
             }
             if let Some(value) = session.receive_now()? {
-                if let Some(state) = auth_state_from_update(&value) {
+                if let Some(snapshot) = auth_snapshot_from_update(&value) {
                     session.push_update(value)?;
-                    return Ok(state);
+                    return Ok(snapshot);
                 }
                 if value.get("@type") == Some(&Value::String("error".to_owned())) {
                     return Err(map_tdlib_error(&value));
@@ -368,7 +370,7 @@ impl NativeTdJsonTransport {
         settings: TelegramAccountSettings,
         api_hash: &SecretValue,
         database_key: &SecretValue,
-    ) -> Result<TelegramAuthState, TelegramTransportError> {
+    ) -> Result<TelegramAuthorizationSnapshot, TelegramTransportError> {
         session.clear_auth_states()?;
         let params = json!({
             "@type": "setTdlibParameters",
@@ -389,26 +391,49 @@ impl NativeTdJsonTransport {
             "enable_storage_optimizer": true,
         });
         self.request(session, params).await?;
-        let state = self.wait_for_auth_state(session).await?;
-        if state == TelegramAuthState::WaitEncryptionKey {
+        let snapshot = self.wait_for_auth_snapshot(session).await?;
+        if snapshot.state == TelegramAuthState::WaitEncryptionKey {
             // The current TDLib contract receives the database key as bytes
             // in setTdlibParameters. A second checkDatabaseEncryptionKey
             // request would follow an obsolete flow, so fail closed if TDLib
             // still asks for a separate key operation.
             return Err(TelegramTransportError::NativeProtocol);
         }
-        Ok(state)
+        Ok(snapshot)
     }
 
     async fn authentication_request(
         &self,
         account_id: &AccountId,
         request: Value,
-    ) -> Result<TelegramAuthState, TelegramTransportError> {
+    ) -> Result<TelegramAuthorizationSnapshot, TelegramTransportError> {
         let session = self.session(account_id)?.ok_or(TelegramTransportError::AuthRequired)?;
         session.clear_auth_states()?;
         self.request(&session, request).await?;
-        self.wait_for_auth_state(&session).await
+        self.wait_for_auth_snapshot(&session).await
+    }
+
+    pub async fn authorization_snapshot(
+        &self,
+        account_id: &AccountId,
+    ) -> Result<TelegramAuthorizationSnapshot, TelegramTransportError> {
+        let session = self.session(account_id)?.ok_or(TelegramTransportError::AuthRequired)?;
+        let _request_guard = session.request_lock.lock().await;
+        for _ in 0..MAX_DRAIN_PER_POLL {
+            let Some(value) = session.receive_now()? else {
+                break;
+            };
+            if value
+                .get("@type")
+                .and_then(Value::as_str)
+                .is_some_and(|kind| kind.starts_with("update"))
+            {
+                session.push_update(value)?;
+            } else if value.get("@type") == Some(&Value::String("error".to_owned())) {
+                return Err(map_tdlib_error(&value));
+            }
+        }
+        session.queued_auth_snapshot()?.ok_or(TelegramTransportError::AuthRequired)
     }
 
     async fn close_session(&self, session: Arc<TdSession>) -> Result<(), TelegramTransportError> {
@@ -476,7 +501,7 @@ impl TelegramTransport for NativeTdJsonTransport {
         settings: TelegramAccountSettings,
         api_hash: &SecretValue,
         database_key: &SecretValue,
-    ) -> Result<TelegramAuthState, TelegramTransportError> {
+    ) -> Result<TelegramAuthorizationSnapshot, TelegramTransportError> {
         let settings = settings.validate()?;
         let session = self.session(account_id)?.unwrap_or(self.create_session(account_id)?);
         self.initialize_session(&session, settings, api_hash, database_key).await
@@ -495,7 +520,7 @@ impl TelegramTransport for NativeTdJsonTransport {
         &self,
         account_id: &AccountId,
         phone_number: &str,
-    ) -> Result<TelegramAuthState, TelegramTransportError> {
+    ) -> Result<TelegramAuthorizationSnapshot, TelegramTransportError> {
         self.authentication_request(
             account_id,
             json!({
@@ -511,7 +536,7 @@ impl TelegramTransport for NativeTdJsonTransport {
         &self,
         account_id: &AccountId,
         code: &str,
-    ) -> Result<TelegramAuthState, TelegramTransportError> {
+    ) -> Result<TelegramAuthorizationSnapshot, TelegramTransportError> {
         self.authentication_request(
             account_id,
             json!({ "@type": "checkAuthenticationCode", "code": code }),
@@ -523,10 +548,24 @@ impl TelegramTransport for NativeTdJsonTransport {
         &self,
         account_id: &AccountId,
         password: &SecretValue,
-    ) -> Result<TelegramAuthState, TelegramTransportError> {
+    ) -> Result<TelegramAuthorizationSnapshot, TelegramTransportError> {
         self.authentication_request(
             account_id,
             json!({ "@type": "checkAuthenticationPassword", "password": password.expose() }),
+        )
+        .await
+    }
+
+    async fn request_qr_code_authentication(
+        &self,
+        account_id: &AccountId,
+    ) -> Result<TelegramAuthorizationSnapshot, TelegramTransportError> {
+        self.authentication_request(
+            account_id,
+            json!({
+                "@type": "requestQrCodeAuthentication",
+                "other_user_ids": [],
+            }),
         )
         .await
     }
@@ -541,23 +580,23 @@ impl TelegramTransport for NativeTdJsonTransport {
     async fn log_out(
         &self,
         account_id: &AccountId,
-    ) -> Result<TelegramAuthState, TelegramTransportError> {
+    ) -> Result<TelegramAuthorizationSnapshot, TelegramTransportError> {
         let session = self.session(account_id)?.ok_or(TelegramTransportError::AuthRequired)?;
         session.clear_auth_states()?;
         self.request(&session, json!({ "@type": "logOut" })).await?;
-        let state = self.wait_for_auth_state(&session).await?;
-        let state = if state == TelegramAuthState::LoggingOut {
-            self.wait_for_auth_state(&session).await?
+        let snapshot = self.wait_for_auth_snapshot(&session).await?;
+        let snapshot = if snapshot.state == TelegramAuthState::LoggingOut {
+            self.wait_for_auth_snapshot(&session).await?
         } else {
-            state
+            snapshot
         };
-        if state == TelegramAuthState::Closed {
+        if snapshot.state == TelegramAuthState::Closed {
             self.sessions
                 .lock()
                 .map_err(|_| TelegramTransportError::NativeClosed)?
                 .remove(account_id);
         }
-        Ok(state)
+        Ok(snapshot)
     }
 
     async fn poll_updates(
@@ -654,28 +693,43 @@ impl TelegramTransport for NativeTdJsonTransport {
 }
 
 fn auth_state_from_update(value: &Value) -> Option<TelegramAuthState> {
+    auth_snapshot_from_update(value).map(|snapshot| snapshot.state)
+}
+
+fn auth_snapshot_from_update(value: &Value) -> Option<TelegramAuthorizationSnapshot> {
     if value.get("@type").and_then(Value::as_str) != Some("updateAuthorizationState") {
         return None;
     }
-    match value.pointer("/authorization_state/@type").and_then(Value::as_str)? {
-        "authorizationStateWaitTdlibParameters" => Some(TelegramAuthState::WaitTdlibParameters),
-        "authorizationStateWaitEncryptionKey" => Some(TelegramAuthState::WaitEncryptionKey),
-        "authorizationStateWaitPhoneNumber" => Some(TelegramAuthState::WaitPhoneNumber),
-        "authorizationStateWaitCode" => Some(TelegramAuthState::WaitCode),
-        "authorizationStateWaitPassword" => Some(TelegramAuthState::WaitPassword),
-        "authorizationStateWaitEmailAddress" => Some(TelegramAuthState::WaitEmailAddress),
-        "authorizationStateWaitEmailCode" => Some(TelegramAuthState::WaitEmailCode),
+    let authorization_state = value.get("authorization_state")?;
+    let state = match authorization_state.get("@type").and_then(Value::as_str)? {
+        "authorizationStateWaitTdlibParameters" => TelegramAuthState::WaitTdlibParameters,
+        "authorizationStateWaitEncryptionKey" => TelegramAuthState::WaitEncryptionKey,
+        "authorizationStateWaitPhoneNumber" => TelegramAuthState::WaitPhoneNumber,
+        "authorizationStateWaitCode" => TelegramAuthState::WaitCode,
+        "authorizationStateWaitPassword" => TelegramAuthState::WaitPassword,
+        "authorizationStateWaitEmailAddress" => TelegramAuthState::WaitEmailAddress,
+        "authorizationStateWaitEmailCode" => TelegramAuthState::WaitEmailCode,
         "authorizationStateWaitOtherDeviceConfirmation" => {
-            Some(TelegramAuthState::WaitOtherDeviceConfirmation)
+            TelegramAuthState::WaitOtherDeviceConfirmation
         }
-        "authorizationStateWaitRegistration" => Some(TelegramAuthState::WaitRegistration),
-        "authorizationStateWaitPremiumPurchase" => Some(TelegramAuthState::WaitPremiumPurchase),
-        "authorizationStateReady" => Some(TelegramAuthState::Ready),
-        "authorizationStateLoggingOut" => Some(TelegramAuthState::LoggingOut),
-        "authorizationStateClosing" => Some(TelegramAuthState::Closing),
-        "authorizationStateClosed" => Some(TelegramAuthState::Closed),
-        _ => Some(TelegramAuthState::Failed),
-    }
+        "authorizationStateWaitRegistration" => TelegramAuthState::WaitRegistration,
+        "authorizationStateWaitPremiumPurchase" => TelegramAuthState::WaitPremiumPurchase,
+        "authorizationStateReady" => TelegramAuthState::Ready,
+        "authorizationStateLoggingOut" => TelegramAuthState::LoggingOut,
+        "authorizationStateClosing" => TelegramAuthState::Closing,
+        "authorizationStateClosed" => TelegramAuthState::Closed,
+        _ => TelegramAuthState::Failed,
+    };
+    let qr_link = (state == TelegramAuthState::WaitOtherDeviceConfirmation)
+        .then(|| authorization_state.get("link").and_then(Value::as_str))
+        .flatten()
+        .filter(|link| {
+            link.len() <= 4096
+                && link.starts_with("tg://login?token=")
+                && !link.chars().any(char::is_control)
+        })
+        .map(ToOwned::to_owned);
+    Some(TelegramAuthorizationSnapshot { state, qr_link })
 }
 
 fn telegram_message_from_update(
@@ -878,6 +932,29 @@ mod tests {
             "authorization_state": { "@type": "authorizationStateReady" }
         });
         assert_eq!(auth_state_from_update(&ready), Some(TelegramAuthState::Ready));
+    }
+
+    #[test]
+    fn qr_links_are_extracted_only_from_verified_tdlib_states() {
+        let first = json!({
+            "@type": "updateAuthorizationState",
+            "authorization_state": {
+                "@type": "authorizationStateWaitOtherDeviceConfirmation",
+                "link": "tg://login?token=synthetic-one"
+            }
+        });
+        let snapshot = auth_snapshot_from_update(&first).unwrap();
+        assert_eq!(snapshot.state, TelegramAuthState::WaitOtherDeviceConfirmation);
+        assert_eq!(snapshot.qr_link.as_deref(), Some("tg://login?token=synthetic-one"));
+
+        let malformed = json!({
+            "@type": "updateAuthorizationState",
+            "authorization_state": {
+                "@type": "authorizationStateWaitOtherDeviceConfirmation",
+                "link": "https://example.invalid/token"
+            }
+        });
+        assert_eq!(auth_snapshot_from_update(&malformed).unwrap().qr_link, None);
     }
 
     #[test]

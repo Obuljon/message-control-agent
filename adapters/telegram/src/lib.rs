@@ -71,6 +71,21 @@ impl TelegramAuthState {
     }
 }
 
+/// Verified authorization state returned by a Telegram transport. The QR link
+/// is present only for TDLib's `authorizationStateWaitOtherDeviceConfirmation`
+/// state and is never logged or persisted by the adapter.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TelegramAuthorizationSnapshot {
+    pub state: TelegramAuthState,
+    pub qr_link: Option<String>,
+}
+
+impl TelegramAuthorizationSnapshot {
+    pub fn new(state: TelegramAuthState) -> Self {
+        Self { state, qr_link: None }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TelegramAccountSettings {
     pub api_id: i32,
@@ -148,7 +163,7 @@ pub trait TelegramTransport: Send + Sync {
         settings: TelegramAccountSettings,
         api_hash: &SecretValue,
         database_key: &SecretValue,
-    ) -> Result<TelegramAuthState, TelegramTransportError>;
+    ) -> Result<TelegramAuthorizationSnapshot, TelegramTransportError>;
 
     async fn disconnect(&self, account_id: &AccountId) -> Result<(), TelegramTransportError>;
 
@@ -156,7 +171,7 @@ pub trait TelegramTransport: Send + Sync {
         &self,
         _account_id: &AccountId,
         _phone_number: &str,
-    ) -> Result<TelegramAuthState, TelegramTransportError> {
+    ) -> Result<TelegramAuthorizationSnapshot, TelegramTransportError> {
         Err(TelegramTransportError::Unsupported)
     }
 
@@ -164,7 +179,7 @@ pub trait TelegramTransport: Send + Sync {
         &self,
         _account_id: &AccountId,
         _code: &str,
-    ) -> Result<TelegramAuthState, TelegramTransportError> {
+    ) -> Result<TelegramAuthorizationSnapshot, TelegramTransportError> {
         Err(TelegramTransportError::Unsupported)
     }
 
@@ -172,7 +187,14 @@ pub trait TelegramTransport: Send + Sync {
         &self,
         _account_id: &AccountId,
         _password: &SecretValue,
-    ) -> Result<TelegramAuthState, TelegramTransportError> {
+    ) -> Result<TelegramAuthorizationSnapshot, TelegramTransportError> {
+        Err(TelegramTransportError::Unsupported)
+    }
+
+    async fn request_qr_code_authentication(
+        &self,
+        _account_id: &AccountId,
+    ) -> Result<TelegramAuthorizationSnapshot, TelegramTransportError> {
         Err(TelegramTransportError::Unsupported)
     }
 
@@ -186,7 +208,7 @@ pub trait TelegramTransport: Send + Sync {
     async fn log_out(
         &self,
         _account_id: &AccountId,
-    ) -> Result<TelegramAuthState, TelegramTransportError> {
+    ) -> Result<TelegramAuthorizationSnapshot, TelegramTransportError> {
         Err(TelegramTransportError::Unsupported)
     }
 
@@ -275,12 +297,12 @@ where
     async fn connect(&self, account_id: &AccountId) -> Result<ConnectionState, AdapterError> {
         let settings = self.settings.validate().map_err(map_transport_error)?;
         let (api_hash, database_key) = self.credentials(account_id)?;
-        let state = self
+        let snapshot = self
             .transport
             .initialize(account_id, settings, &api_hash, &database_key)
             .await
             .map_err(map_transport_error)?;
-        match state {
+        match snapshot.state {
             TelegramAuthState::Ready => Ok(ConnectionState::Connected),
             TelegramAuthState::WaitTdlibParameters
             | TelegramAuthState::WaitEncryptionKey
@@ -434,6 +456,7 @@ fn map_send_error(error: TelegramTransportError) -> AdapterError {
 /// never opens a network connection and ignores secret contents.
 pub struct MockTelegramTransport {
     auth_state: Mutex<TelegramAuthState>,
+    qr_link: Mutex<Option<String>>,
     update_page: Mutex<TelegramUpdatePage>,
     chats: Mutex<Vec<TelegramChat>>,
     send_error: Mutex<Option<TelegramTransportError>>,
@@ -444,6 +467,7 @@ impl Default for MockTelegramTransport {
     fn default() -> Self {
         Self {
             auth_state: Mutex::new(TelegramAuthState::WaitPhoneNumber),
+            qr_link: Mutex::new(None),
             update_page: Mutex::new(TelegramUpdatePage::default()),
             chats: Mutex::new(Vec::new()),
             send_error: Mutex::new(None),
@@ -459,6 +483,23 @@ impl MockTelegramTransport {
 
     pub fn set_auth_state(&self, state: TelegramAuthState) {
         *self.auth_state.lock().expect("mock Telegram auth lock is not poisoned") = state;
+        if state != TelegramAuthState::WaitOtherDeviceConfirmation {
+            *self.qr_link.lock().expect("mock Telegram QR lock is not poisoned") = None;
+        }
+    }
+
+    pub fn set_qr_link(&self, link: Option<String>) {
+        *self.qr_link.lock().expect("mock Telegram QR lock is not poisoned") = link;
+    }
+
+    fn authorization_snapshot(&self) -> TelegramAuthorizationSnapshot {
+        let state = *self.auth_state.lock().expect("mock Telegram auth lock is not poisoned");
+        let qr_link = if state == TelegramAuthState::WaitOtherDeviceConfirmation {
+            self.qr_link.lock().expect("mock Telegram QR lock is not poisoned").clone()
+        } else {
+            None
+        };
+        TelegramAuthorizationSnapshot { state, qr_link }
     }
 
     pub fn set_update_page(&self, page: TelegramUpdatePage) {
@@ -486,8 +527,8 @@ impl TelegramTransport for MockTelegramTransport {
         _settings: TelegramAccountSettings,
         _api_hash: &SecretValue,
         _database_key: &SecretValue,
-    ) -> Result<TelegramAuthState, TelegramTransportError> {
-        Ok(*self.auth_state.lock().expect("mock Telegram auth lock is not poisoned"))
+    ) -> Result<TelegramAuthorizationSnapshot, TelegramTransportError> {
+        Ok(self.authorization_snapshot())
     }
 
     async fn disconnect(&self, _account_id: &AccountId) -> Result<(), TelegramTransportError> {
@@ -498,39 +539,39 @@ impl TelegramTransport for MockTelegramTransport {
         &self,
         _account_id: &AccountId,
         _phone_number: &str,
-    ) -> Result<TelegramAuthState, TelegramTransportError> {
+    ) -> Result<TelegramAuthorizationSnapshot, TelegramTransportError> {
         let mut state = self.auth_state.lock().expect("mock Telegram auth lock is not poisoned");
         if *state != TelegramAuthState::WaitPhoneNumber {
             return Err(TelegramTransportError::AuthorizationState(*state));
         }
         *state = TelegramAuthState::WaitCode;
-        Ok(*state)
+        Ok(TelegramAuthorizationSnapshot::new(*state))
     }
 
     async fn check_authentication_code(
         &self,
         _account_id: &AccountId,
         _code: &str,
-    ) -> Result<TelegramAuthState, TelegramTransportError> {
+    ) -> Result<TelegramAuthorizationSnapshot, TelegramTransportError> {
         let mut state = self.auth_state.lock().expect("mock Telegram auth lock is not poisoned");
         if *state != TelegramAuthState::WaitCode {
             return Err(TelegramTransportError::AuthorizationState(*state));
         }
         *state = TelegramAuthState::WaitPassword;
-        Ok(*state)
+        Ok(TelegramAuthorizationSnapshot::new(*state))
     }
 
     async fn check_authentication_password(
         &self,
         _account_id: &AccountId,
         _password: &SecretValue,
-    ) -> Result<TelegramAuthState, TelegramTransportError> {
+    ) -> Result<TelegramAuthorizationSnapshot, TelegramTransportError> {
         let mut state = self.auth_state.lock().expect("mock Telegram auth lock is not poisoned");
         if *state != TelegramAuthState::WaitPassword {
             return Err(TelegramTransportError::AuthorizationState(*state));
         }
         *state = TelegramAuthState::Ready;
-        Ok(*state)
+        Ok(TelegramAuthorizationSnapshot::new(*state))
     }
 
     async fn cancel_authorization(
@@ -542,13 +583,26 @@ impl TelegramTransport for MockTelegramTransport {
         Ok(())
     }
 
+    async fn request_qr_code_authentication(
+        &self,
+        _account_id: &AccountId,
+    ) -> Result<TelegramAuthorizationSnapshot, TelegramTransportError> {
+        let mut state = self.auth_state.lock().expect("mock Telegram auth lock is not poisoned");
+        if *state != TelegramAuthState::WaitPhoneNumber {
+            return Err(TelegramTransportError::AuthorizationState(*state));
+        }
+        *state = TelegramAuthState::WaitOtherDeviceConfirmation;
+        drop(state);
+        Ok(self.authorization_snapshot())
+    }
+
     async fn log_out(
         &self,
         _account_id: &AccountId,
-    ) -> Result<TelegramAuthState, TelegramTransportError> {
+    ) -> Result<TelegramAuthorizationSnapshot, TelegramTransportError> {
         *self.auth_state.lock().expect("mock Telegram auth lock is not poisoned") =
             TelegramAuthState::Closed;
-        Ok(TelegramAuthState::Closed)
+        Ok(TelegramAuthorizationSnapshot::new(TelegramAuthState::Closed))
     }
 
     async fn poll_updates(
@@ -778,15 +832,15 @@ mod tests {
                     &database_key
                 )
                 .await,
-            Ok(TelegramAuthState::WaitPhoneNumber)
+            Ok(TelegramAuthorizationSnapshot::new(TelegramAuthState::WaitPhoneNumber))
         );
         assert_eq!(
             transport.set_authentication_phone_number(&account_id, "+15550001111").await,
-            Ok(TelegramAuthState::WaitCode)
+            Ok(TelegramAuthorizationSnapshot::new(TelegramAuthState::WaitCode))
         );
         assert_eq!(
             transport.check_authentication_code(&account_id, "12345").await,
-            Ok(TelegramAuthState::WaitPassword)
+            Ok(TelegramAuthorizationSnapshot::new(TelegramAuthState::WaitPassword))
         );
         assert_eq!(
             transport
@@ -795,9 +849,43 @@ mod tests {
                     &SecretValue::new("synthetic-password").unwrap()
                 )
                 .await,
-            Ok(TelegramAuthState::Ready)
+            Ok(TelegramAuthorizationSnapshot::new(TelegramAuthState::Ready))
         );
-        assert_eq!(transport.log_out(&account_id).await, Ok(TelegramAuthState::Closed));
+        assert_eq!(
+            transport.log_out(&account_id).await,
+            Ok(TelegramAuthorizationSnapshot::new(TelegramAuthState::Closed))
+        );
+    }
+
+    #[tokio::test]
+    async fn synthetic_qr_flow_refreshes_and_cancels_without_a_scannable_fixture() {
+        let transport = MockTelegramTransport::default();
+        let account_id = account("telegram-a");
+        transport.set_qr_link(Some("tg://login?token=synthetic-one".to_owned()));
+
+        let first = transport.request_qr_code_authentication(&account_id).await.unwrap();
+        assert_eq!(first.state, TelegramAuthState::WaitOtherDeviceConfirmation);
+        assert_eq!(first.qr_link.as_deref(), Some("tg://login?token=synthetic-one"));
+
+        transport.set_auth_state(TelegramAuthState::WaitPhoneNumber);
+        transport.set_qr_link(Some("tg://login?token=synthetic-two".to_owned()));
+        let refreshed = transport.request_qr_code_authentication(&account_id).await.unwrap();
+        assert_ne!(first.qr_link, refreshed.qr_link);
+
+        transport.cancel_authorization(&account_id).await.unwrap();
+        assert_eq!(
+            transport
+                .initialize(
+                    &account_id,
+                    TelegramAccountSettings { api_id: 12345 },
+                    &SecretValue::new("synthetic-api-hash").unwrap(),
+                    &SecretValue::new("synthetic-db-key").unwrap(),
+                )
+                .await
+                .unwrap()
+                .qr_link,
+            None
+        );
     }
 
     #[test]

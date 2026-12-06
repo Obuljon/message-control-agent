@@ -12,7 +12,9 @@ use wall_e_adapter_ai::{
     ProviderKind,
 };
 use wall_e_adapter_max::{MaxAdapter, ReqwestMaxTransport};
-use wall_e_adapter_telegram::{TelegramAccountSettings, TelegramAuthState};
+use wall_e_adapter_telegram::{
+    TelegramAccountSettings, TelegramAuthState, TelegramAuthorizationSnapshot,
+};
 use wall_e_core::{
     AccountId, CredentialError, CredentialKey, CredentialStore, ProviderId, RuntimeStatus,
     ScheduledTask, ScheduledTaskState, SecretValue, TaskAction, TaskId, TaskRepository,
@@ -241,6 +243,7 @@ struct TelegramStatus {
 struct TelegramAuthorizationStatus {
     account_id: String,
     state: TelegramAuthState,
+    qr_link: Option<String>,
     message: String,
 }
 
@@ -538,12 +541,13 @@ fn authorization_message(state: TelegramAuthState) -> &'static str {
 
 fn authorization_status(
     account_id: &AccountId,
-    state: TelegramAuthState,
+    snapshot: TelegramAuthorizationSnapshot,
 ) -> TelegramAuthorizationStatus {
     TelegramAuthorizationStatus {
         account_id: account_id.as_str().to_owned(),
-        state,
-        message: authorization_message(state).to_owned(),
+        state: snapshot.state,
+        qr_link: snapshot.qr_link,
+        message: authorization_message(snapshot.state).to_owned(),
     }
 }
 
@@ -577,13 +581,13 @@ fn validate_auth_password(password: String) -> Result<SecretValue, String> {
 }
 
 #[tauri::command]
-fn get_telegram_authorization_status(
+async fn get_telegram_authorization_status(
     state: tauri::State<'_, Mutex<AppRuntime>>,
     account_id: String,
 ) -> Result<TelegramAuthorizationStatus, String> {
     let account_id = telegram_account_id(account_id)?;
     let handle = telegram_authorization_handle(&state)?;
-    let current = handle.state(&account_id).unwrap_or(TelegramAuthState::Closed);
+    let current = handle.snapshot(&account_id).await.map_err(map_telegram_transport_error)?;
     Ok(authorization_status(&account_id, current))
 }
 
@@ -627,6 +631,23 @@ async fn start_telegram_authorization(
         .initialize(&account_id, settings, &api_hash, &database_key)
         .await
         .map_err(map_telegram_transport_error)?;
+    Ok(authorization_status(&account_id, next))
+}
+
+#[tauri::command]
+async fn request_telegram_qr(
+    state: tauri::State<'_, Mutex<AppRuntime>>,
+    account_id: String,
+) -> Result<TelegramAuthorizationStatus, String> {
+    if !telegram_authorization_enabled() {
+        return Err(
+            "live Telegram authorization is disabled; obtain separate owner approval first"
+                .to_owned(),
+        );
+    }
+    let account_id = telegram_account_id(account_id)?;
+    let handle = telegram_authorization_handle(&state)?;
+    let next = handle.request_qr(&account_id).await.map_err(map_telegram_transport_error)?;
     Ok(authorization_status(&account_id, next))
 }
 
@@ -707,7 +728,10 @@ async fn cancel_telegram_authorization(
     let account_id = telegram_account_id(account_id)?;
     let handle = telegram_authorization_handle(&state)?;
     handle.cancel(&account_id).await.map_err(map_telegram_transport_error)?;
-    Ok(authorization_status(&account_id, TelegramAuthState::Closed))
+    Ok(authorization_status(
+        &account_id,
+        TelegramAuthorizationSnapshot::new(TelegramAuthState::Closed),
+    ))
 }
 
 #[tauri::command]
@@ -724,7 +748,7 @@ async fn logout_telegram_account(
     let account_id = telegram_account_id(account_id)?;
     let handle = telegram_authorization_handle(&state)?;
     let next = handle.log_out(&account_id).await.map_err(map_telegram_transport_error)?;
-    if next == TelegramAuthState::Closed {
+    if next.state == TelegramAuthState::Closed {
         let key = telegram_credential_key(&account_id, "tdlib_key")?;
         OsCredentialStore.delete(&key).map_err(map_telegram_credential_error)?;
     }
@@ -1546,6 +1570,7 @@ pub fn run() {
             get_telegram_status,
             get_telegram_authorization_status,
             start_telegram_authorization,
+            request_telegram_qr,
             submit_telegram_phone,
             submit_telegram_code,
             submit_telegram_password,
@@ -1628,7 +1653,10 @@ mod tests {
     #[test]
     fn authorization_status_never_contains_secret_input() {
         let account = AccountId::new("telegram-primary").unwrap();
-        let status = authorization_status(&account, TelegramAuthState::WaitPassword);
+        let status = authorization_status(
+            &account,
+            TelegramAuthorizationSnapshot::new(TelegramAuthState::WaitPassword),
+        );
         let serialized = serde_json::to_string(&status).unwrap();
         assert!(!serialized.contains("synthetic-password"));
         assert!(!serialized.contains("synthetic-api-hash"));

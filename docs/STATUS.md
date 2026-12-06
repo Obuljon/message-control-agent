@@ -42,6 +42,33 @@ The QR cancellation presentation regression was covered by a frontend
 regression test. Native Windows/macOS verification and live authorization
 remain outstanding.
 
+## Telegram QR authorization completion
+
+The existing Telegram boundary now carries an account-scoped authorization
+snapshot with an optional validated TDLib QR link. Native TDLib requests QR
+authorization with `requestQrCodeAuthentication`; status polling observes
+TDLib's frequently refreshed `authorizationStateWaitOtherDeviceConfirmation`
+link and clears it on expiration, cancellation, logout or another state. The
+frontend generates QR pixels locally only for a backend-supplied link. Missing
+links remain explicitly non-scannable synthetic previews.
+
+Verification for this change:
+
+| Check | Result |
+|---|---|
+| `cargo fmt --all -- --check` | PASS |
+| `cargo check --workspace --locked` | PASS |
+| `cargo clippy --workspace --all-targets --locked -- -D warnings` | PASS |
+| `cargo test -p wall-e-adapter-telegram --features native-tdlib --locked` | PASS — 21 tests; 1 real-TDLib test intentionally ignored |
+| `cargo test --workspace --locked --quiet` | PASS — workspace tests; environment/native tests intentionally ignored |
+| `bun run lint`, `bun run typecheck`, `bun run test`, `bun run build` | PASS — 5 frontend tests |
+| `bun run tauri dev` | STARTUP PASS — port conflict resolved, Vite and Tauri launched, desktop process remained alive without panic; no click-level GUI evidence available |
+
+The prior stale project-local Vite listener on port 1420 was identified and
+stopped by explicit PID after inspection. No live Telegram authentication,
+personal messages or real QR token was used. See ADR
+`docs/adr/0020-telegram-qr-authorization-contract.md`.
+
 ## Product UI/UX redesign
 
 The `feat/product-ui-redesign` branch replaces the single diagnostic dashboard
