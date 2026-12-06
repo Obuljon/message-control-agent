@@ -69,6 +69,9 @@ The transport now provides:
 
 - account-scoped TDLib client creation and session directories;
 - `setTdlibParameters` and database-key initialization;
+- current TDLib JSON-bytes encoding for `database_encryption_key`, with an
+  explicit fail-closed response if TDLib requests the obsolete second-step
+  encryption-key operation;
 - authorization-state parsing, including encryption-key readiness;
 - bounded non-blocking receive polling;
 - `updateNewMessage` text normalization;
@@ -117,9 +120,9 @@ occurred. GUI interaction was not available to automation in this session.
 |---|---|
 | `cargo fmt --all -- --check` | PASS |
 | `cargo check --workspace --locked --all-features` | PASS |
-| `cargo test --workspace --locked --all-features` | PASS — 54 tests |
+| `cargo test --workspace --locked --all-features` | PASS — 55 tests |
 | `cargo clippy --workspace --all-targets --locked --all-features -- -D warnings` | PASS |
-| `cargo test -p wall-e-adapter-telegram --features native-tdlib` | PASS — 17 tests |
+| `cargo test -p wall-e-adapter-telegram --features native-tdlib` | PASS — 18 tests |
 | `bun install --frozen-lockfile` | PASS |
 | `bun run lint` | PASS |
 | `bun run typecheck` | PASS |
@@ -141,6 +144,7 @@ Native preparation then used these atomic commits:
 67093fc docs(telegram): document native TDLib build strategy
 2f0deec feat(telegram): add audited tdjson FFI boundary
 587ace4 feat(desktop): expose Telegram native readiness
+8357a55 fix(telegram): use current tdlib database key contract
 ```
 
 The native branch remains unmerged and unpushed.

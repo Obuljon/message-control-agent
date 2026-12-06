@@ -3,7 +3,7 @@
 - State: `PHASE_4_NATIVE_TELEGRAM_TRANSPORT_ACTIVE`
 - Date: 2026-12-06
 - Branch: `feat/telegram-native-transport`
-- Native implementation tip before final report commit: `587ace4`
+- Native implementation tip before final report commit: `8357a55`
 - Working tree: clean
 - Local `main`: `d7fc597` — reviewed Telegram foundation fast-forward
 - Native Telegram baseline: `d7fc597`
@@ -122,7 +122,7 @@ local development polling is explicitly capability-gated.
 | `cargo check --workspace --locked` | PASS |
 | `cargo test --workspace --locked` | PASS — 46 Rust tests: MAX 5, Telegram foundation 9, core 8, desktop 3, platform 2, runtime 13, storage 6 |
 | `cargo check --workspace --locked --all-features` | PASS — feature-gated native boundary compiles without a TDLib binary |
-| `cargo test --workspace --locked --all-features` | PASS — 54 tests, including 17 Telegram native/foundation tests |
+| `cargo test --workspace --locked --all-features` | PASS — 55 tests, including 18 Telegram native/foundation tests |
 | `cargo clippy --workspace --all-targets --locked --all-features -- -D warnings` | PASS |
 | `cargo clippy --workspace --all-targets --locked -- -D warnings` | PASS |
 | `bun install --frozen-lockfile` | PASS — no changes |
