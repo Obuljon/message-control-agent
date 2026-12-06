@@ -8,12 +8,12 @@
 The official TDLib shared library can now be built from the pinned source on
 Linux x86_64. The desktop needs to distinguish a missing library, a loaded
 library, a verified native client, an unavailable credential vault and the
-unimplemented protected WALL-E database boundary without suggesting that a
-Telegram account is connected.
+protected WALL-E database capability without suggesting that a Telegram
+account is connected.
 
-WALL-E SQLite remains ordinary SQLite with WAL. TDLib session/database files
-must not be created for a real account until the cross-platform storage and
-security review is complete.
+WALL-E file-backed SQLite now has an explicit SQLCipher boundary, but real
+TDLib session/database files must not be created for an account until the
+cross-platform storage and security review is complete.
 
 ## Alternatives
 
@@ -53,7 +53,8 @@ Linux x86_64 can prove the real TDLib ABI without live credentials or personal
 messages. The desktop still does not register a live Telegram adapter, persist
 account sessions or enable authentication. Packaging must later include the
 source-built library with platform signing and loader-path controls. The
-encrypted WALL-E SQLite gate remains a prerequisite for real private data.
+encrypted WALL-E SQLite capability is implemented, but owner review and
+cross-platform evidence remain prerequisites for real private data.
 
 ## Revisit when
 
