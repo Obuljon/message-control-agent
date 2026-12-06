@@ -3,7 +3,7 @@
 - State: `PHASE_4_NATIVE_TELEGRAM_TRANSPORT_ACTIVE`
 - Date: 2026-12-06
 - Branch: `feat/telegram-native-transport`
-- Native verification tip: `8241e13`
+- Native verification tip: `71346b2`
 - Working tree: clean
 - Local `main`: `d7fc597` — reviewed Telegram foundation fast-forward
 - Native Telegram baseline: `d7fc597`

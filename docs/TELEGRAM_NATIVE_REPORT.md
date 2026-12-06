@@ -229,6 +229,8 @@ Native preparation then used these atomic commits:
 8d43fa7 feat(telegram): verify source-built tdjson readiness
 5bf3b66 docs(telegram): record source-built tdlib verification
 8241e13 docs(telegram): record final probe limitation
+853f4a0 feat(desktop): expose authorization readiness state
+71346b2 docs(telegram): document authorization gate
 ```
 
 The native branch remains unmerged and unpushed.
