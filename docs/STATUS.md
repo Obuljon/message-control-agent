@@ -1,12 +1,12 @@
 # Implementation status
 
-- State: `MVP_RUNTIME_INTEGRATION_ACTIVE`
+- State: `TELEGRAM_AUTHORIZATION_MVP_ACTIVE`
 - Date: 2026-12-06
-- Branch: `feat/encrypted-storage`
+- Branch: `feat/telegram-authorization`
 - Native verification baseline: `801723a`
-- Working tree: clean
-- Local `main`: `801723a` — native Telegram foundation fast-forward
-- Protected runtime: integrated, owner review pending
+- Working tree: Telegram authorization MVP complete; branch pending owner review
+- Local `main`: `ebf61d3` — encrypted-storage and Linux runtime verification fast-forward
+- Protected runtime: integrated and Linux-verified
 
 ## Completed
 
@@ -315,18 +315,25 @@ the Rust lifecycle and are reported separately.
 | `cargo fmt --all -- --check` | PASS |
 | `cargo check --workspace --locked --all-features --offline` | PASS |
 | `cargo clippy --workspace --all-targets --locked --all-features --offline -- -D warnings` | PASS |
-| `cargo test --workspace --locked --all-features --offline` | PASS — 67 non-ignored Rust tests; native TDLib and Linux vault tests intentionally ignored |
+| `cargo test --workspace --locked --all-features --offline` | PASS — 70 non-ignored Rust tests; native TDLib and Linux vault tests intentionally ignored |
 | `bun run lint` | PASS |
 | `bun run typecheck` | PASS |
 | `bun run test` | PASS — 2 tests |
 | `bun run build` | PASS |
 | `CARGO_BUILD_JOBS=2 bun run tauri build --debug` | PASS |
-| Real `bun run tauri dev` | BLOCKED — Vite cannot bind `127.0.0.1:1420` (`EPERM`) |
-| Direct Linux desktop executable | BLOCKED — GTK backend initialization fails before Tauri setup |
-| Linux Secret Service vault probe | BLOCKED — no Secret Service provider is exposed in the current D-Bus session |
+| Real owner-session `bun run tauri dev` | PASS — Vite, GTK, Tauri, encrypted storage and TDLib readiness remained alive |
+| Linux Secret Service vault integration test | PASS — executed outside the restricted shell |
+| Source-built TDLib readiness probe | PASS — TDLib 1.8.71, no authentication |
 
-The synthetic interface is ready for owner review. Live Telegram
-authentication, personal-message processing, external AI calls and production
-credential storage remain disabled. The GUI, vault and native platform checks
-must be repeated in a real supported Linux desktop session before claiming the
-Linux MVP as operational.
+## Telegram authorization MVP
+
+The typed authorization path is implemented behind the explicit debug-only
+`WALLE_ENABLE_TELEGRAM_AUTHORIZATION=1` approval gate. It covers account-bound
+phone, code and 2FA password submissions, sanitized state reporting,
+cancel-with-session-preservation, logout cleanup and account-specific TDLib
+session paths. Unsupported current TDLib states are reported and fail closed.
+
+Synthetic transition, validation, redaction and account-isolation tests pass.
+No live account, phone number, code, password, message or AI operation was
+used. The authorization UI is ready for a separately approved, manually
+observed account test; that test has not been performed.

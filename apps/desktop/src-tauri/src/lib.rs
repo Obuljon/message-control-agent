@@ -7,6 +7,7 @@ use tauri::menu::{Menu, MenuItem};
 use tauri::tray::TrayIconBuilder;
 use tauri::{AppHandle, Manager, WindowEvent};
 use wall_e_adapter_max::{MaxAdapter, ReqwestMaxTransport};
+use wall_e_adapter_telegram::{TelegramAccountSettings, TelegramAuthState};
 use wall_e_core::{
     AccountId, CredentialError, CredentialKey, CredentialStore, RuntimeStatus, SecretValue,
 };
@@ -24,7 +25,7 @@ use mvp_state::{
     SyntheticTelegramAccount,
 };
 use storage::{ProtectedStorageRuntime, ProtectedStorageStatus};
-use telegram_lifecycle::TelegramLifecycle;
+use telegram_lifecycle::{TelegramAuthorizationHandle, TelegramLifecycle};
 
 struct AppRuntime {
     service: RuntimeService,
@@ -119,9 +120,17 @@ struct TelegramStatus {
     security_ready: bool,
     state: TelegramConnectionState,
     authorization: TelegramAuthorizationState,
+    authorization_enabled: bool,
     authenticated: bool,
     account: Option<&'static str>,
     capabilities: [&'static str; 4],
+    message: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct TelegramAuthorizationStatus {
+    account_id: String,
+    state: TelegramAuthState,
     message: String,
 }
 
@@ -234,6 +243,9 @@ fn get_telegram_status(state: tauri::State<'_, Mutex<AppRuntime>>) -> TelegramSt
     } else {
         TelegramAuthorizationState::Disabled
     };
+    let security_ready = matches!(&protected_storage, TelegramStorageState::Available)
+        && matches!(&credential_vault, TelegramVaultState::Available)
+        && matches!(&snapshot.native_client, TelegramClientState::Verified);
     TelegramStatus {
         integration: "official_tdlib",
         native_transport: snapshot.native_transport,
@@ -241,9 +253,10 @@ fn get_telegram_status(state: tauri::State<'_, Mutex<AppRuntime>>) -> TelegramSt
         tdlib_version: snapshot.tdlib_version,
         credential_vault,
         protected_storage,
-        security_ready: false,
+        security_ready,
         state: snapshot.state,
         authorization,
+        authorization_enabled: telegram_authorization_enabled(),
         authenticated: false,
         account: None,
         capabilities: [
@@ -267,6 +280,339 @@ fn get_protected_storage_status(
         .as_ref()
         .map(ProtectedStorageRuntime::status)
         .unwrap_or(ProtectedStorageStatus::Stopped)
+}
+
+fn telegram_authorization_enabled() -> bool {
+    cfg!(debug_assertions)
+        && std::env::var("WALLE_ENABLE_TELEGRAM_AUTHORIZATION").as_deref() == Ok("1")
+}
+
+fn telegram_account_id(value: String) -> Result<AccountId, String> {
+    AccountId::new(value).map_err(|_| "Telegram account identifier is invalid".to_owned())
+}
+
+fn telegram_credential_key(account_id: &AccountId, kind: &str) -> Result<CredentialKey, String> {
+    CredentialKey::new(format!("telegram:account:{account_id}:{kind}"))
+        .map_err(|_| "Telegram account identifier is invalid".to_owned())
+}
+
+fn telegram_authorization_handle(
+    state: &tauri::State<'_, Mutex<AppRuntime>>,
+) -> Result<TelegramAuthorizationHandle, String> {
+    state
+        .lock()
+        .map_err(|_| "runtime state is unavailable".to_owned())?
+        .telegram
+        .as_ref()
+        .map(TelegramLifecycle::authorization)
+        .ok_or_else(|| "Telegram runtime is unavailable".to_owned())
+}
+
+fn save_telegram_credential(
+    store: &OsCredentialStore,
+    key: &CredentialKey,
+    value: &SecretValue,
+) -> Result<(), String> {
+    match store.create(key, value) {
+        Ok(()) => Ok(()),
+        Err(CredentialError::AlreadyExists) => {
+            store.replace(key, value).map_err(map_telegram_credential_error)
+        }
+        Err(error) => Err(map_telegram_credential_error(error)),
+    }
+}
+
+fn load_or_create_telegram_database_key(
+    store: &OsCredentialStore,
+    key: &CredentialKey,
+) -> Result<SecretValue, String> {
+    match store.retrieve(key) {
+        Ok(value) => Ok(value),
+        Err(CredentialError::NotFound) => {
+            let mut bytes = [0_u8; 32];
+            getrandom::fill(&mut bytes)
+                .map_err(|_| "Telegram session key could not be generated".to_owned())?;
+            let value = SecretValue::new(hex::encode(bytes))
+                .map_err(|_| "Telegram session key could not be generated".to_owned())?;
+            store.create(key, &value).map_err(map_telegram_credential_error)?;
+            Ok(value)
+        }
+        Err(error) => Err(map_telegram_credential_error(error)),
+    }
+}
+
+fn map_telegram_credential_error(error: CredentialError) -> String {
+    match error {
+        CredentialError::Unavailable => "the operating system credential vault is unavailable",
+        CredentialError::InvalidKey | CredentialError::InvalidSecret => {
+            "the Telegram credential is invalid"
+        }
+        CredentialError::NotFound => "the Telegram credential was not found",
+        CredentialError::AlreadyExists | CredentialError::OperationFailed => {
+            "the Telegram credential could not be stored"
+        }
+    }
+    .to_owned()
+}
+
+fn map_telegram_transport_error(error: wall_e_adapter_telegram::TelegramTransportError) -> String {
+    match error {
+        wall_e_adapter_telegram::TelegramTransportError::AuthRequired
+        | wall_e_adapter_telegram::TelegramTransportError::AuthorizationState(_) => {
+            "Telegram authorization is not ready for this action"
+        }
+        wall_e_adapter_telegram::TelegramTransportError::Timeout
+        | wall_e_adapter_telegram::TelegramTransportError::Network => {
+            "Telegram authorization could not reach Telegram"
+        }
+        wall_e_adapter_telegram::TelegramTransportError::PermissionDenied => {
+            "Telegram denied this authorization action"
+        }
+        wall_e_adapter_telegram::TelegramTransportError::NativeUnavailable
+        | wall_e_adapter_telegram::TelegramTransportError::NativeClosed => {
+            "native Telegram runtime is unavailable"
+        }
+        wall_e_adapter_telegram::TelegramTransportError::Unsupported => {
+            "this Telegram authorization action is not supported"
+        }
+        wall_e_adapter_telegram::TelegramTransportError::FloodWait { .. } => {
+            "Telegram temporarily rate-limited authorization"
+        }
+        wall_e_adapter_telegram::TelegramTransportError::InvalidResponse
+        | wall_e_adapter_telegram::TelegramTransportError::NativeProtocol => {
+            "Telegram returned an invalid authorization response"
+        }
+        wall_e_adapter_telegram::TelegramTransportError::Cancelled => {
+            "Telegram authorization was cancelled"
+        }
+        wall_e_adapter_telegram::TelegramTransportError::UnknownDelivery => {
+            "Telegram authorization outcome is unknown; do not retry automatically"
+        }
+    }
+    .to_owned()
+}
+
+fn authorization_message(state: TelegramAuthState) -> &'static str {
+    match state {
+        TelegramAuthState::WaitTdlibParameters => "TDLib parameters are required.",
+        TelegramAuthState::WaitEncryptionKey => "TDLib is waiting for its encrypted database key.",
+        TelegramAuthState::WaitPhoneNumber => "Enter the phone number for this Telegram account.",
+        TelegramAuthState::WaitCode => "Enter the Telegram authorization code.",
+        TelegramAuthState::WaitPassword => "Enter the Telegram two-step verification password.",
+        TelegramAuthState::WaitEmailAddress => {
+            "Telegram requires an email address; this MVP does not collect it."
+        }
+        TelegramAuthState::WaitEmailCode => {
+            "Telegram requires an email code; this MVP does not collect it."
+        }
+        TelegramAuthState::WaitOtherDeviceConfirmation => {
+            "Confirm this login from another Telegram device."
+        }
+        TelegramAuthState::WaitRegistration => {
+            "This account requires registration, which is disabled in this MVP."
+        }
+        TelegramAuthState::WaitPremiumPurchase => "Telegram requires a premium authorization step.",
+        TelegramAuthState::Ready => "Telegram authorization is ready.",
+        TelegramAuthState::LoggingOut => "Telegram is logging out.",
+        TelegramAuthState::Closing => "Telegram is closing the local session.",
+        TelegramAuthState::Closed => "Telegram authorization session is closed.",
+        TelegramAuthState::Failed => "Telegram authorization failed safely.",
+    }
+}
+
+fn authorization_status(
+    account_id: &AccountId,
+    state: TelegramAuthState,
+) -> TelegramAuthorizationStatus {
+    TelegramAuthorizationStatus {
+        account_id: account_id.as_str().to_owned(),
+        state,
+        message: authorization_message(state).to_owned(),
+    }
+}
+
+fn validate_phone_number(phone_number: &str) -> Result<&str, String> {
+    let phone_number = phone_number.trim();
+    if !(7..=32).contains(&phone_number.chars().count())
+        || !phone_number.starts_with('+')
+        || phone_number.chars().skip(1).any(|character| {
+            !(character.is_ascii_digit() || matches!(character, ' ' | '-' | '(' | ')'))
+        })
+    {
+        return Err("phone number must use international format".to_owned());
+    }
+    Ok(phone_number)
+}
+
+fn validate_auth_code(code: &str) -> Result<&str, String> {
+    let code = code.trim();
+    if !(3..=16).contains(&code.len()) || !code.chars().all(|character| character.is_ascii_digit())
+    {
+        return Err("authorization code is invalid".to_owned());
+    }
+    Ok(code)
+}
+
+fn validate_auth_password(password: String) -> Result<SecretValue, String> {
+    if password.chars().count() > 512 {
+        return Err("authorization password is too long".to_owned());
+    }
+    SecretValue::new(password).map_err(|_| "authorization password is invalid".to_owned())
+}
+
+#[tauri::command]
+fn get_telegram_authorization_status(
+    state: tauri::State<'_, Mutex<AppRuntime>>,
+    account_id: String,
+) -> Result<TelegramAuthorizationStatus, String> {
+    let account_id = telegram_account_id(account_id)?;
+    let handle = telegram_authorization_handle(&state)?;
+    let current = handle.state(&account_id).unwrap_or(TelegramAuthState::Closed);
+    Ok(authorization_status(&account_id, current))
+}
+
+#[tauri::command]
+async fn start_telegram_authorization(
+    state: tauri::State<'_, Mutex<AppRuntime>>,
+    account_id: String,
+    api_id: i32,
+    api_hash: String,
+) -> Result<TelegramAuthorizationStatus, String> {
+    if !telegram_authorization_enabled() {
+        return Err(
+            "live Telegram authorization is disabled; obtain separate owner approval first"
+                .to_owned(),
+        );
+    }
+    let account_id = telegram_account_id(account_id)?;
+    let settings = TelegramAccountSettings { api_id }
+        .validate()
+        .map_err(|_| "Telegram API ID is invalid".to_owned())?;
+    let handle = telegram_authorization_handle(&state)?;
+    if !handle.is_ready() {
+        return Err("native Telegram runtime is not ready".to_owned());
+    }
+    let store = OsCredentialStore;
+    let api_hash_key = telegram_credential_key(&account_id, "api_hash")?;
+    let api_hash = if api_hash.trim().is_empty() {
+        store.retrieve(&api_hash_key).map_err(map_telegram_credential_error)?
+    } else {
+        if api_hash.chars().count() > 256 {
+            return Err("Telegram API hash is invalid".to_owned());
+        }
+        let value =
+            SecretValue::new(api_hash).map_err(|_| "Telegram API hash is invalid".to_owned())?;
+        save_telegram_credential(&store, &api_hash_key, &value)?;
+        value
+    };
+    let database_key = telegram_credential_key(&account_id, "tdlib_key")?;
+    let database_key = load_or_create_telegram_database_key(&store, &database_key)?;
+    let next = handle
+        .initialize(&account_id, settings, &api_hash, &database_key)
+        .await
+        .map_err(map_telegram_transport_error)?;
+    Ok(authorization_status(&account_id, next))
+}
+
+#[tauri::command]
+async fn submit_telegram_phone(
+    state: tauri::State<'_, Mutex<AppRuntime>>,
+    account_id: String,
+    phone_number: String,
+) -> Result<TelegramAuthorizationStatus, String> {
+    if !telegram_authorization_enabled() {
+        return Err(
+            "live Telegram authorization is disabled; obtain separate owner approval first"
+                .to_owned(),
+        );
+    }
+    let account_id = telegram_account_id(account_id)?;
+    let phone_number = validate_phone_number(&phone_number)?;
+    let handle = telegram_authorization_handle(&state)?;
+    let next = handle
+        .set_phone_number(&account_id, phone_number)
+        .await
+        .map_err(map_telegram_transport_error)?;
+    Ok(authorization_status(&account_id, next))
+}
+
+#[tauri::command]
+async fn submit_telegram_code(
+    state: tauri::State<'_, Mutex<AppRuntime>>,
+    account_id: String,
+    code: String,
+) -> Result<TelegramAuthorizationStatus, String> {
+    if !telegram_authorization_enabled() {
+        return Err(
+            "live Telegram authorization is disabled; obtain separate owner approval first"
+                .to_owned(),
+        );
+    }
+    let account_id = telegram_account_id(account_id)?;
+    let code = validate_auth_code(&code)?;
+    let handle = telegram_authorization_handle(&state)?;
+    let next = handle.check_code(&account_id, code).await.map_err(map_telegram_transport_error)?;
+    Ok(authorization_status(&account_id, next))
+}
+
+#[tauri::command]
+async fn submit_telegram_password(
+    state: tauri::State<'_, Mutex<AppRuntime>>,
+    account_id: String,
+    password: String,
+) -> Result<TelegramAuthorizationStatus, String> {
+    if !telegram_authorization_enabled() {
+        return Err(
+            "live Telegram authorization is disabled; obtain separate owner approval first"
+                .to_owned(),
+        );
+    }
+    let account_id = telegram_account_id(account_id)?;
+    let password = validate_auth_password(password)?;
+    let handle = telegram_authorization_handle(&state)?;
+    let next = handle
+        .check_password(&account_id, &password)
+        .await
+        .map_err(map_telegram_transport_error)?;
+    Ok(authorization_status(&account_id, next))
+}
+
+#[tauri::command]
+async fn cancel_telegram_authorization(
+    state: tauri::State<'_, Mutex<AppRuntime>>,
+    account_id: String,
+) -> Result<TelegramAuthorizationStatus, String> {
+    if !telegram_authorization_enabled() {
+        return Err(
+            "live Telegram authorization is disabled; obtain separate owner approval first"
+                .to_owned(),
+        );
+    }
+    let account_id = telegram_account_id(account_id)?;
+    let handle = telegram_authorization_handle(&state)?;
+    handle.cancel(&account_id).await.map_err(map_telegram_transport_error)?;
+    Ok(authorization_status(&account_id, TelegramAuthState::Closed))
+}
+
+#[tauri::command]
+async fn logout_telegram_account(
+    state: tauri::State<'_, Mutex<AppRuntime>>,
+    account_id: String,
+) -> Result<TelegramAuthorizationStatus, String> {
+    if !telegram_authorization_enabled() {
+        return Err(
+            "live Telegram authorization is disabled; obtain separate owner approval first"
+                .to_owned(),
+        );
+    }
+    let account_id = telegram_account_id(account_id)?;
+    let handle = telegram_authorization_handle(&state)?;
+    let next = handle.log_out(&account_id).await.map_err(map_telegram_transport_error)?;
+    if next == TelegramAuthState::Closed {
+        let key = telegram_credential_key(&account_id, "tdlib_key")?;
+        OsCredentialStore.delete(&key).map_err(map_telegram_credential_error)?;
+    }
+    Ok(authorization_status(&account_id, next))
 }
 
 #[tauri::command]
@@ -795,6 +1141,13 @@ pub fn run() {
             test_max_connection,
             delete_max_credential,
             get_telegram_status,
+            get_telegram_authorization_status,
+            start_telegram_authorization,
+            submit_telegram_phone,
+            submit_telegram_code,
+            submit_telegram_password,
+            cancel_telegram_authorization,
+            logout_telegram_account,
             get_protected_storage_status,
             get_synthetic_telegram_accounts,
             start_synthetic_telegram_authorization,
@@ -846,6 +1199,25 @@ mod tests {
         let requested = RuntimeSettings { autostart_enabled: true, ..current.clone() };
 
         assert!(validate_settings_update(&current, &requested).is_err());
+    }
+
+    #[test]
+    fn authorization_input_validation_rejects_ambiguous_values() {
+        assert_eq!(validate_phone_number("+15550001111").unwrap(), "+15550001111");
+        assert!(validate_phone_number("15550001111").is_err());
+        assert!(validate_phone_number("+1<script>").is_err());
+        assert_eq!(validate_auth_code("12345").unwrap(), "12345");
+        assert!(validate_auth_code("12a45").is_err());
+        assert!(validate_auth_password("password\n".to_owned()).is_err());
+    }
+
+    #[test]
+    fn authorization_status_never_contains_secret_input() {
+        let account = AccountId::new("telegram-primary").unwrap();
+        let status = authorization_status(&account, TelegramAuthState::WaitPassword);
+        let serialized = serde_json::to_string(&status).unwrap();
+        assert!(!serialized.contains("synthetic-password"));
+        assert!(!serialized.contains("synthetic-api-hash"));
     }
 
     #[test]

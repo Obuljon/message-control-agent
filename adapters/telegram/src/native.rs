@@ -242,6 +242,12 @@ impl TdSession {
         let mut updates = self.updates.lock().map_err(|_| TelegramTransportError::NativeClosed)?;
         Ok(updates.drain(..).collect())
     }
+
+    fn clear_auth_states(&self) -> Result<(), TelegramTransportError> {
+        let mut updates = self.updates.lock().map_err(|_| TelegramTransportError::NativeClosed)?;
+        updates.retain(|update| auth_state_from_update(update).is_none());
+        Ok(())
+    }
 }
 
 pub struct NativeTdJsonTransport {
@@ -363,6 +369,7 @@ impl NativeTdJsonTransport {
         api_hash: &SecretValue,
         database_key: &SecretValue,
     ) -> Result<TelegramAuthState, TelegramTransportError> {
+        session.clear_auth_states()?;
         let params = json!({
             "@type": "setTdlibParameters",
             "use_test_dc": false,
@@ -391,6 +398,17 @@ impl NativeTdJsonTransport {
             return Err(TelegramTransportError::NativeProtocol);
         }
         Ok(state)
+    }
+
+    async fn authentication_request(
+        &self,
+        account_id: &AccountId,
+        request: Value,
+    ) -> Result<TelegramAuthState, TelegramTransportError> {
+        let session = self.session(account_id)?.ok_or(TelegramTransportError::AuthRequired)?;
+        session.clear_auth_states()?;
+        self.request(&session, request).await?;
+        self.wait_for_auth_state(&session).await
     }
 
     async fn close_session(&self, session: Arc<TdSession>) -> Result<(), TelegramTransportError> {
@@ -471,6 +489,75 @@ impl TelegramTransport for NativeTdJsonTransport {
         self.close_session(session).await?;
         self.sessions.lock().map_err(|_| TelegramTransportError::NativeClosed)?.remove(account_id);
         Ok(())
+    }
+
+    async fn set_authentication_phone_number(
+        &self,
+        account_id: &AccountId,
+        phone_number: &str,
+    ) -> Result<TelegramAuthState, TelegramTransportError> {
+        self.authentication_request(
+            account_id,
+            json!({
+                "@type": "setAuthenticationPhoneNumber",
+                "phone_number": phone_number,
+                "settings": null,
+            }),
+        )
+        .await
+    }
+
+    async fn check_authentication_code(
+        &self,
+        account_id: &AccountId,
+        code: &str,
+    ) -> Result<TelegramAuthState, TelegramTransportError> {
+        self.authentication_request(
+            account_id,
+            json!({ "@type": "checkAuthenticationCode", "code": code }),
+        )
+        .await
+    }
+
+    async fn check_authentication_password(
+        &self,
+        account_id: &AccountId,
+        password: &SecretValue,
+    ) -> Result<TelegramAuthState, TelegramTransportError> {
+        self.authentication_request(
+            account_id,
+            json!({ "@type": "checkAuthenticationPassword", "password": password.expose() }),
+        )
+        .await
+    }
+
+    async fn cancel_authorization(
+        &self,
+        account_id: &AccountId,
+    ) -> Result<(), TelegramTransportError> {
+        self.disconnect(account_id).await
+    }
+
+    async fn log_out(
+        &self,
+        account_id: &AccountId,
+    ) -> Result<TelegramAuthState, TelegramTransportError> {
+        let session = self.session(account_id)?.ok_or(TelegramTransportError::AuthRequired)?;
+        session.clear_auth_states()?;
+        self.request(&session, json!({ "@type": "logOut" })).await?;
+        let state = self.wait_for_auth_state(&session).await?;
+        let state = if state == TelegramAuthState::LoggingOut {
+            self.wait_for_auth_state(&session).await?
+        } else {
+            state
+        };
+        if state == TelegramAuthState::Closed {
+            self.sessions
+                .lock()
+                .map_err(|_| TelegramTransportError::NativeClosed)?
+                .remove(account_id);
+        }
+        Ok(state)
     }
 
     async fn poll_updates(
@@ -576,8 +663,16 @@ fn auth_state_from_update(value: &Value) -> Option<TelegramAuthState> {
         "authorizationStateWaitPhoneNumber" => Some(TelegramAuthState::WaitPhoneNumber),
         "authorizationStateWaitCode" => Some(TelegramAuthState::WaitCode),
         "authorizationStateWaitPassword" => Some(TelegramAuthState::WaitPassword),
+        "authorizationStateWaitEmailAddress" => Some(TelegramAuthState::WaitEmailAddress),
+        "authorizationStateWaitEmailCode" => Some(TelegramAuthState::WaitEmailCode),
+        "authorizationStateWaitOtherDeviceConfirmation" => {
+            Some(TelegramAuthState::WaitOtherDeviceConfirmation)
+        }
+        "authorizationStateWaitRegistration" => Some(TelegramAuthState::WaitRegistration),
+        "authorizationStateWaitPremiumPurchase" => Some(TelegramAuthState::WaitPremiumPurchase),
         "authorizationStateReady" => Some(TelegramAuthState::Ready),
         "authorizationStateLoggingOut" => Some(TelegramAuthState::LoggingOut),
+        "authorizationStateClosing" => Some(TelegramAuthState::Closing),
         "authorizationStateClosed" => Some(TelegramAuthState::Closed),
         _ => Some(TelegramAuthState::Failed),
     }

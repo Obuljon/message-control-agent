@@ -16,9 +16,33 @@ export type TelegramStatus = {
   security_ready: boolean;
   state: "disabled" | "waiting_for_storage" | "ready_for_authorization" | "blocked" | "stopped";
   authorization: "required" | "disabled";
+  authorization_enabled: boolean;
   authenticated: boolean;
   account: string | null;
   capabilities: ["user_authorization", "chat_discovery", "incoming_updates", "authorized_text"];
+  message: string;
+};
+
+export type TelegramAuthState =
+  | "wait_tdlib_parameters"
+  | "wait_encryption_key"
+  | "wait_phone_number"
+  | "wait_code"
+  | "wait_password"
+  | "wait_email_address"
+  | "wait_email_code"
+  | "wait_other_device_confirmation"
+  | "wait_registration"
+  | "wait_premium_purchase"
+  | "ready"
+  | "logging_out"
+  | "closing"
+  | "closed"
+  | "failed";
+
+export type TelegramAuthorizationStatus = {
+  account_id: string;
+  state: TelegramAuthState;
   message: string;
 };
 
@@ -97,6 +121,34 @@ export function deleteMaxCredential(accountId: string): Promise<MaxAccountStatus
 
 export function getTelegramStatus(): Promise<TelegramStatus> {
   return invoke<TelegramStatus>("get_telegram_status");
+}
+
+export function getTelegramAuthorizationStatus(accountId: string): Promise<TelegramAuthorizationStatus> {
+  return invoke<TelegramAuthorizationStatus>("get_telegram_authorization_status", { accountId });
+}
+
+export function startTelegramAuthorization(accountId: string, apiId: number, apiHash: string): Promise<TelegramAuthorizationStatus> {
+  return invoke<TelegramAuthorizationStatus>("start_telegram_authorization", { accountId, apiId, apiHash });
+}
+
+export function submitTelegramPhone(accountId: string, phoneNumber: string): Promise<TelegramAuthorizationStatus> {
+  return invoke<TelegramAuthorizationStatus>("submit_telegram_phone", { accountId, phoneNumber });
+}
+
+export function submitTelegramCode(accountId: string, code: string): Promise<TelegramAuthorizationStatus> {
+  return invoke<TelegramAuthorizationStatus>("submit_telegram_code", { accountId, code });
+}
+
+export function submitTelegramPassword(accountId: string, password: string): Promise<TelegramAuthorizationStatus> {
+  return invoke<TelegramAuthorizationStatus>("submit_telegram_password", { accountId, password });
+}
+
+export function cancelTelegramAuthorization(accountId: string): Promise<TelegramAuthorizationStatus> {
+  return invoke<TelegramAuthorizationStatus>("cancel_telegram_authorization", { accountId });
+}
+
+export function logoutTelegramAccount(accountId: string): Promise<TelegramAuthorizationStatus> {
+  return invoke<TelegramAuthorizationStatus>("logout_telegram_account", { accountId });
 }
 
 export function getSyntheticTelegramAccounts(): Promise<SyntheticTelegramAccount[]> {

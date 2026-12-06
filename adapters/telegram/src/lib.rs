@@ -43,10 +43,32 @@ pub enum TelegramAuthState {
     WaitPhoneNumber,
     WaitCode,
     WaitPassword,
+    WaitEmailAddress,
+    WaitEmailCode,
+    WaitOtherDeviceConfirmation,
+    WaitRegistration,
+    WaitPremiumPurchase,
     Ready,
     LoggingOut,
+    Closing,
     Closed,
     Failed,
+}
+
+impl TelegramAuthState {
+    pub fn requires_user_input(self) -> bool {
+        matches!(
+            self,
+            Self::WaitPhoneNumber
+                | Self::WaitCode
+                | Self::WaitPassword
+                | Self::WaitEmailAddress
+                | Self::WaitEmailCode
+                | Self::WaitOtherDeviceConfirmation
+                | Self::WaitRegistration
+                | Self::WaitPremiumPurchase
+        )
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -129,6 +151,44 @@ pub trait TelegramTransport: Send + Sync {
     ) -> Result<TelegramAuthState, TelegramTransportError>;
 
     async fn disconnect(&self, account_id: &AccountId) -> Result<(), TelegramTransportError>;
+
+    async fn set_authentication_phone_number(
+        &self,
+        _account_id: &AccountId,
+        _phone_number: &str,
+    ) -> Result<TelegramAuthState, TelegramTransportError> {
+        Err(TelegramTransportError::Unsupported)
+    }
+
+    async fn check_authentication_code(
+        &self,
+        _account_id: &AccountId,
+        _code: &str,
+    ) -> Result<TelegramAuthState, TelegramTransportError> {
+        Err(TelegramTransportError::Unsupported)
+    }
+
+    async fn check_authentication_password(
+        &self,
+        _account_id: &AccountId,
+        _password: &SecretValue,
+    ) -> Result<TelegramAuthState, TelegramTransportError> {
+        Err(TelegramTransportError::Unsupported)
+    }
+
+    async fn cancel_authorization(
+        &self,
+        _account_id: &AccountId,
+    ) -> Result<(), TelegramTransportError> {
+        Err(TelegramTransportError::Unsupported)
+    }
+
+    async fn log_out(
+        &self,
+        _account_id: &AccountId,
+    ) -> Result<TelegramAuthState, TelegramTransportError> {
+        Err(TelegramTransportError::Unsupported)
+    }
 
     async fn poll_updates(
         &self,
@@ -226,8 +286,14 @@ where
             | TelegramAuthState::WaitEncryptionKey
             | TelegramAuthState::WaitPhoneNumber
             | TelegramAuthState::WaitCode
-            | TelegramAuthState::WaitPassword => Ok(ConnectionState::AuthRequired),
+            | TelegramAuthState::WaitPassword
+            | TelegramAuthState::WaitEmailAddress
+            | TelegramAuthState::WaitEmailCode
+            | TelegramAuthState::WaitOtherDeviceConfirmation
+            | TelegramAuthState::WaitRegistration
+            | TelegramAuthState::WaitPremiumPurchase => Ok(ConnectionState::AuthRequired),
             TelegramAuthState::LoggingOut
+            | TelegramAuthState::Closing
             | TelegramAuthState::Closed
             | TelegramAuthState::Failed => Err(AdapterError::Failure),
         }
@@ -332,7 +398,12 @@ fn map_transport_error(error: TelegramTransportError) -> AdapterError {
             | TelegramAuthState::WaitEncryptionKey
             | TelegramAuthState::WaitPhoneNumber
             | TelegramAuthState::WaitCode
-            | TelegramAuthState::WaitPassword,
+            | TelegramAuthState::WaitPassword
+            | TelegramAuthState::WaitEmailAddress
+            | TelegramAuthState::WaitEmailCode
+            | TelegramAuthState::WaitOtherDeviceConfirmation
+            | TelegramAuthState::WaitRegistration
+            | TelegramAuthState::WaitPremiumPurchase,
         ) => AdapterError::AuthRequired,
         TelegramTransportError::FloodWait { retry_after_seconds } => {
             AdapterError::RateLimited { retry_after_seconds: Some(retry_after_seconds) }
@@ -421,6 +492,63 @@ impl TelegramTransport for MockTelegramTransport {
 
     async fn disconnect(&self, _account_id: &AccountId) -> Result<(), TelegramTransportError> {
         Ok(())
+    }
+
+    async fn set_authentication_phone_number(
+        &self,
+        _account_id: &AccountId,
+        _phone_number: &str,
+    ) -> Result<TelegramAuthState, TelegramTransportError> {
+        let mut state = self.auth_state.lock().expect("mock Telegram auth lock is not poisoned");
+        if *state != TelegramAuthState::WaitPhoneNumber {
+            return Err(TelegramTransportError::AuthorizationState(*state));
+        }
+        *state = TelegramAuthState::WaitCode;
+        Ok(*state)
+    }
+
+    async fn check_authentication_code(
+        &self,
+        _account_id: &AccountId,
+        _code: &str,
+    ) -> Result<TelegramAuthState, TelegramTransportError> {
+        let mut state = self.auth_state.lock().expect("mock Telegram auth lock is not poisoned");
+        if *state != TelegramAuthState::WaitCode {
+            return Err(TelegramTransportError::AuthorizationState(*state));
+        }
+        *state = TelegramAuthState::WaitPassword;
+        Ok(*state)
+    }
+
+    async fn check_authentication_password(
+        &self,
+        _account_id: &AccountId,
+        _password: &SecretValue,
+    ) -> Result<TelegramAuthState, TelegramTransportError> {
+        let mut state = self.auth_state.lock().expect("mock Telegram auth lock is not poisoned");
+        if *state != TelegramAuthState::WaitPassword {
+            return Err(TelegramTransportError::AuthorizationState(*state));
+        }
+        *state = TelegramAuthState::Ready;
+        Ok(*state)
+    }
+
+    async fn cancel_authorization(
+        &self,
+        _account_id: &AccountId,
+    ) -> Result<(), TelegramTransportError> {
+        *self.auth_state.lock().expect("mock Telegram auth lock is not poisoned") =
+            TelegramAuthState::Closed;
+        Ok(())
+    }
+
+    async fn log_out(
+        &self,
+        _account_id: &AccountId,
+    ) -> Result<TelegramAuthState, TelegramTransportError> {
+        *self.auth_state.lock().expect("mock Telegram auth lock is not poisoned") =
+            TelegramAuthState::Closed;
+        Ok(TelegramAuthState::Closed)
     }
 
     async fn poll_updates(
@@ -632,6 +760,44 @@ mod tests {
             adapter.send_text(&send_request(account_id)).await,
             Err(AdapterError::UnknownDelivery)
         );
+    }
+
+    #[tokio::test]
+    async fn synthetic_authorization_transitions_require_the_expected_state() {
+        let transport = MockTelegramTransport::default();
+        let account_id = account("telegram-a");
+        let api_hash = SecretValue::new("synthetic-api-hash").unwrap();
+        let database_key = SecretValue::new("synthetic-db-key").unwrap();
+
+        assert_eq!(
+            transport
+                .initialize(
+                    &account_id,
+                    TelegramAccountSettings { api_id: 12345 },
+                    &api_hash,
+                    &database_key
+                )
+                .await,
+            Ok(TelegramAuthState::WaitPhoneNumber)
+        );
+        assert_eq!(
+            transport.set_authentication_phone_number(&account_id, "+15550001111").await,
+            Ok(TelegramAuthState::WaitCode)
+        );
+        assert_eq!(
+            transport.check_authentication_code(&account_id, "12345").await,
+            Ok(TelegramAuthState::WaitPassword)
+        );
+        assert_eq!(
+            transport
+                .check_authentication_password(
+                    &account_id,
+                    &SecretValue::new("synthetic-password").unwrap()
+                )
+                .await,
+            Ok(TelegramAuthState::Ready)
+        );
+        assert_eq!(transport.log_out(&account_id).await, Ok(TelegramAuthState::Closed));
     }
 
     #[test]

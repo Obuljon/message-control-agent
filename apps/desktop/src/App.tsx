@@ -2,7 +2,9 @@ import { useEffect, useState } from "react";
 import { StatusCard } from "./components/StatusCard";
 import {
   deleteMaxCredential,
+  cancelTelegramAuthorization,
   disconnectSyntheticTelegram,
+  getTelegramAuthorizationStatus,
   getAiProviderSettings,
   getRuntimeSettings,
   getRuntimeStatus,
@@ -12,16 +14,23 @@ import {
   getTelegramStatus,
   saveMaxCredential,
   sendSyntheticMessage,
+  logoutTelegramAccount,
   setAiProviderSettings,
   setAutostart,
   setRuntimeSettings,
+  startTelegramAuthorization,
   startSyntheticTelegramAuthorization,
+  submitTelegramCode,
+  submitTelegramPassword,
+  submitTelegramPhone,
   submitSyntheticTelegramCode,
   submitSyntheticTelegramPhone,
   testMaxConnection,
   updateRuntimeStatus,
   type AiProviderSettings,
   type MaxAccountStatus,
+  type TelegramAuthState,
+  type TelegramAuthorizationStatus,
   type SyntheticAuthorizationState,
   type SyntheticChat,
   type SyntheticMessage,
@@ -236,8 +245,107 @@ function TelegramPanel({ status }: { status: TelegramStatus | null }) {
         <button disabled className="text-sm text-slate-600">Remove credentials</button>
         <p role="status" className="text-sm text-amber-200">{status?.message ?? "Telegram status is available only inside the desktop shell."}</p>
       </div>
+      <TelegramAuthorizationForm status={status} />
     </section>
   );
+}
+
+function TelegramAuthorizationForm({ status }: { status: TelegramStatus | null }) {
+  const [accountId, setAccountId] = useState("telegram-primary");
+  const [apiId, setApiId] = useState("");
+  const [apiHash, setApiHash] = useState("");
+  const [phoneNumber, setPhoneNumber] = useState("");
+  const [code, setCode] = useState("");
+  const [password, setPassword] = useState("");
+  const [authorization, setAuthorization] = useState<TelegramAuthorizationStatus | null>(null);
+  const [message, setMessage] = useState("");
+  const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    if (!status?.authorization_enabled || !accountId.trim()) return;
+    void getTelegramAuthorizationStatus(accountId.trim()).then(setAuthorization).catch(() => undefined);
+  }, [status?.authorization_enabled, accountId]);
+
+  const run = (operation: () => Promise<TelegramAuthorizationStatus>) => {
+    setBusy(true);
+    setMessage("");
+    void operation()
+      .then((next) => {
+        setAuthorization(next);
+        setApiHash("");
+        setCode("");
+        setPassword("");
+        setMessage(next.message);
+      })
+      .catch((error: unknown) => setMessage(typeof error === "string" ? error : "Telegram authorization could not be updated."))
+      .finally(() => {
+        setBusy(false);
+        setApiHash("");
+        setCode("");
+        setPassword("");
+      });
+  };
+
+  const state = authorization?.state ?? "closed";
+  const account = accountId.trim();
+  const parsedApiId = Number(apiId);
+  const validApiId = Number.isInteger(parsedApiId) && parsedApiId > 0;
+
+  return (
+    <div className="mt-5 rounded-xl border border-slate-800 bg-slate-950/60 p-4">
+      <div className="flex flex-wrap items-start justify-between gap-3">
+        <div>
+          <p className="font-semibold text-white">Authorization test interface</p>
+          <p className="mt-1 text-xs leading-5 text-slate-400">This path is default-deny. It accepts only the current user’s own Telegram authorization data and never displays or persists secret values in the UI.</p>
+        </div>
+        <span className={`rounded-full border px-2 py-1 text-xs ${status?.authorization_enabled ? "border-amber-400/50 text-amber-200" : "border-slate-700 text-slate-500"}`}>
+          {status?.authorization_enabled ? "owner-approved gate enabled" : "approval gate disabled"}
+        </span>
+      </div>
+      {!status?.authorization_enabled ? (
+        <p role="status" className="mt-3 text-sm text-amber-200">Live authorization remains disabled. Enable the separately approved debug test gate with <code>WALLE_ENABLE_TELEGRAM_AUTHORIZATION=1</code>; no account data is accepted while it is disabled.</p>
+      ) : (
+        <>
+          <div className="mt-4 grid gap-3 md:grid-cols-3">
+            <input aria-label="Telegram account identifier" value={accountId} onChange={(event) => setAccountId(event.target.value)} placeholder="Account identifier" className="rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-sm text-white outline-none focus:border-cyan-300" />
+            <input aria-label="Telegram API ID" inputMode="numeric" value={apiId} onChange={(event) => setApiId(event.target.value)} placeholder="API ID" className="rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-sm text-white outline-none focus:border-cyan-300" />
+            <input aria-label="Telegram API hash" type="password" autoComplete="off" value={apiHash} onChange={(event) => setApiHash(event.target.value)} placeholder="API hash (blank uses vault)" className="rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-sm text-white outline-none focus:border-cyan-300" />
+          </div>
+          <div className="mt-3 flex flex-wrap items-center gap-3">
+            <button disabled={busy || !account || !validApiId} onClick={() => run(() => startTelegramAuthorization(account, parsedApiId, apiHash))} className="rounded-lg bg-cyan-400 px-4 py-2 text-sm font-semibold text-slate-950 disabled:opacity-50">{busy ? "Working…" : "Start or resume"}</button>
+            <span className="text-xs text-slate-500">State: {authorizationStateLabel(state)}</span>
+          </div>
+          {state === "wait_phone_number" && (
+            <div className="mt-3 flex flex-wrap gap-3">
+              <input aria-label="Telegram phone number" value={phoneNumber} onChange={(event) => setPhoneNumber(event.target.value)} placeholder="Phone number in international format" className="min-w-64 flex-1 rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-sm text-white outline-none focus:border-cyan-300" />
+              <button disabled={busy || !phoneNumber} onClick={() => run(() => submitTelegramPhone(account, phoneNumber))} className="rounded-lg bg-cyan-400 px-4 py-2 text-sm font-semibold text-slate-950 disabled:opacity-50">Submit phone</button>
+            </div>
+          )}
+          {state === "wait_code" && (
+            <div className="mt-3 flex flex-wrap gap-3">
+              <input aria-label="Telegram authorization code" inputMode="numeric" value={code} onChange={(event) => setCode(event.target.value)} placeholder="Authorization code" className="min-w-64 flex-1 rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-sm text-white outline-none focus:border-cyan-300" />
+              <button disabled={busy || !code} onClick={() => run(() => submitTelegramCode(account, code))} className="rounded-lg bg-cyan-400 px-4 py-2 text-sm font-semibold text-slate-950 disabled:opacity-50">Submit code</button>
+            </div>
+          )}
+          {state === "wait_password" && (
+            <div className="mt-3 flex flex-wrap gap-3">
+              <input aria-label="Telegram two-step verification password" type="password" autoComplete="off" value={password} onChange={(event) => setPassword(event.target.value)} placeholder="Two-step verification password" className="min-w-64 flex-1 rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-sm text-white outline-none focus:border-cyan-300" />
+              <button disabled={busy || !password} onClick={() => run(() => submitTelegramPassword(account, password))} className="rounded-lg bg-cyan-400 px-4 py-2 text-sm font-semibold text-slate-950 disabled:opacity-50">Submit password</button>
+            </div>
+          )}
+          <div className="mt-3 flex flex-wrap items-center gap-4">
+            {state !== "closed" && state !== "ready" && <button disabled={busy} onClick={() => run(() => cancelTelegramAuthorization(account))} className="text-sm text-amber-200 disabled:opacity-50">Cancel and preserve session</button>}
+            {state === "ready" && <button disabled={busy} onClick={() => run(() => logoutTelegramAccount(account))} className="text-sm text-rose-300 disabled:opacity-50">Log out and remove local TDLib session</button>}
+            <p role="status" className="text-sm text-amber-200">{message || authorization?.message}</p>
+          </div>
+        </>
+      )}
+    </div>
+  );
+}
+
+function authorizationStateLabel(state: TelegramAuthState) {
+  return state.replaceAll("_", " ");
 }
 
 function SyntheticTelegramPanel() {
