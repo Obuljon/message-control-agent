@@ -3,7 +3,7 @@
 - State: `PHASE_4_MERGED_TELEGRAM_PREPARATION_ACTIVE`
 - Date: 2026-12-06
 - Branch: `feat/phase-4-telegram-integration`
-- HEAD: `95823bb`
+- HEAD: `31f7d37`
 - Working tree: clean
 - Local `main`: `8dd676f` — Phase 4 finalized by fast-forward
 - Telegram baseline: `8dd676f`

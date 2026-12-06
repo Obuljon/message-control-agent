@@ -178,4 +178,4 @@ merged or pushed:
 95823bb fix(desktop): show Telegram account controls
 ```
 
-The final working tree is clean at `95823bb`.
+The final working tree is clean at `31f7d37`.
