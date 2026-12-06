@@ -1,15 +1,21 @@
 use std::fs;
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::TrayIconBuilder;
 use tauri::{AppHandle, Manager, WindowEvent};
+use tokio_util::sync::CancellationToken;
+use wall_e_adapter_ai::{
+    AiProviderConfig, AiProviderEngine, AiProviderError, AiProviderSettings, AiResponse,
+    ProviderKind,
+};
 use wall_e_adapter_max::{MaxAdapter, ReqwestMaxTransport};
 use wall_e_adapter_telegram::{TelegramAccountSettings, TelegramAuthState};
 use wall_e_core::{
-    AccountId, CredentialError, CredentialKey, CredentialStore, RuntimeStatus, SecretValue,
+    AccountId, CredentialError, CredentialKey, CredentialStore, ProviderId, RuntimeStatus,
+    SecretValue,
 };
 use wall_e_platform::OsCredentialStore;
 use wall_e_runtime::{
@@ -21,7 +27,7 @@ mod storage;
 mod telegram_lifecycle;
 
 use mvp_state::{
-    AiProviderSettings, MvpState, SyntheticAuthorizationStatus, SyntheticChat, SyntheticMessage,
+    MvpState, SyntheticAuthorizationStatus, SyntheticChat, SyntheticMessage,
     SyntheticTelegramAccount,
 };
 use storage::{ProtectedStorageRuntime, ProtectedStorageStatus};
@@ -33,8 +39,107 @@ struct AppRuntime {
     storage: Option<ProtectedStorageRuntime>,
     telegram: Option<TelegramLifecycle>,
     mvp: MvpState,
+    ai: AiRuntime,
     settings_path: PathBuf,
     quitting: bool,
+}
+
+struct AiRuntime {
+    engine: AiProviderEngine<OsCredentialStore>,
+    settings: AiProviderSettings,
+    active_request: Arc<Mutex<Option<CancellationToken>>>,
+    provider_id: ProviderId,
+}
+
+impl AiRuntime {
+    fn new() -> Self {
+        Self {
+            engine: AiProviderEngine::new(Arc::new(OsCredentialStore)),
+            settings: AiProviderSettings::default(),
+            active_request: Arc::new(Mutex::new(None)),
+            provider_id: ProviderId::new("ai-primary")
+                .expect("static AI provider identifier is valid"),
+        }
+    }
+
+    fn config(&self, settings: &AiProviderSettings) -> Result<AiProviderConfig, String> {
+        Ok(AiProviderConfig {
+            provider_id: self.provider_id.clone(),
+            provider: settings.provider,
+            endpoint: settings.endpoint.clone(),
+            model: settings.model.clone(),
+            enabled: settings.enabled,
+            timeout: std::time::Duration::from_secs(60),
+        })
+    }
+
+    fn settings(&self) -> Result<AiProviderSettings, String> {
+        let mut settings = self.settings.clone();
+        settings.api_key_configured = self
+            .engine
+            .api_key_configured(&self.provider_id, settings.provider)
+            .map_err(map_ai_error)?;
+        Ok(settings)
+    }
+
+    fn save_settings(
+        &mut self,
+        mut settings: AiProviderSettings,
+        api_key: String,
+    ) -> Result<AiProviderSettings, String> {
+        let config = self.config(&settings)?;
+        config.validate().map_err(map_ai_error)?;
+        if !api_key.is_empty() {
+            let secret =
+                SecretValue::new(api_key).map_err(|_| "AI API key is invalid".to_owned())?;
+            self.engine
+                .save_api_key(&self.provider_id, settings.provider, &secret)
+                .map_err(map_ai_error)?;
+        }
+        settings.api_key_configured = self
+            .engine
+            .api_key_configured(&self.provider_id, settings.provider)
+            .map_err(map_ai_error)?;
+        self.settings = settings;
+        Ok(self.settings.clone())
+    }
+
+    fn remove_key(&mut self) -> Result<AiProviderSettings, String> {
+        self.engine
+            .remove_api_key(&self.provider_id, self.settings.provider)
+            .map_err(map_ai_error)?;
+        self.settings.api_key_configured = false;
+        Ok(self.settings.clone())
+    }
+
+    fn begin_request(&self) -> Result<CancellationToken, String> {
+        let mut active =
+            self.active_request.lock().map_err(|_| "AI request state is unavailable".to_owned())?;
+        if active.is_some() {
+            return Err("another AI request is already running".to_owned());
+        }
+        let token = CancellationToken::new();
+        *active = Some(token.clone());
+        Ok(token)
+    }
+
+    fn finish_request(&self) {
+        if let Ok(mut active) = self.active_request.lock() {
+            *active = None;
+        }
+    }
+
+    fn cancel_request(&self) -> bool {
+        self.active_request
+            .lock()
+            .ok()
+            .and_then(|active| active.as_ref().cloned())
+            .map(|token| {
+                token.cancel();
+                true
+            })
+            .unwrap_or(false)
+    }
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -710,16 +815,122 @@ fn send_synthetic_message(
 }
 
 #[tauri::command]
-fn get_ai_provider_settings(state: tauri::State<'_, Mutex<AppRuntime>>) -> AiProviderSettings {
-    state.lock().expect("runtime state mutex is not poisoned").mvp.ai()
+fn get_ai_provider_settings(
+    state: tauri::State<'_, Mutex<AppRuntime>>,
+) -> Result<AiProviderSettings, String> {
+    state.lock().map_err(|_| "runtime state is unavailable".to_owned())?.ai.settings()
 }
 
 #[tauri::command]
-fn set_ai_provider_settings(
+fn save_ai_provider_settings(
     state: tauri::State<'_, Mutex<AppRuntime>>,
     settings: AiProviderSettings,
+    api_key: String,
 ) -> Result<AiProviderSettings, String> {
-    state.lock().map_err(|_| "runtime state is unavailable".to_owned())?.mvp.set_ai(settings)
+    state
+        .lock()
+        .map_err(|_| "runtime state is unavailable".to_owned())?
+        .ai
+        .save_settings(settings, api_key)
+}
+
+#[tauri::command]
+fn remove_ai_provider_key(
+    state: tauri::State<'_, Mutex<AppRuntime>>,
+) -> Result<AiProviderSettings, String> {
+    state.lock().map_err(|_| "runtime state is unavailable".to_owned())?.ai.remove_key()
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct AiConnectionStatus {
+    provider: ProviderKind,
+    model: String,
+    connected: bool,
+    message: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct AiRequestStatus {
+    cancelled: bool,
+    message: String,
+}
+
+#[tauri::command]
+async fn test_ai_provider_connection(
+    state: tauri::State<'_, Mutex<AppRuntime>>,
+) -> Result<AiConnectionStatus, String> {
+    let (engine, config, active) = {
+        let runtime = state.lock().map_err(|_| "runtime state is unavailable".to_owned())?;
+        let config = runtime.ai.config(&runtime.ai.settings)?;
+        (runtime.ai.engine.clone(), config, runtime.ai.begin_request()?)
+    };
+    let result = engine.test_connection(&config, &active).await;
+    let runtime = state.lock().map_err(|_| "runtime state is unavailable".to_owned())?;
+    runtime.ai.finish_request();
+    result
+        .map(|()| AiConnectionStatus {
+            provider: config.provider,
+            model: config.model,
+            connected: true,
+            message: "AI provider connection is ready.".to_owned(),
+        })
+        .map_err(map_ai_error)
+}
+
+#[tauri::command]
+async fn complete_ai_prompt(
+    state: tauri::State<'_, Mutex<AppRuntime>>,
+    prompt: String,
+) -> Result<AiResponse, String> {
+    let (engine, config, active) = {
+        let runtime = state.lock().map_err(|_| "runtime state is unavailable".to_owned())?;
+        let config = runtime.ai.config(&runtime.ai.settings)?;
+        (runtime.ai.engine.clone(), config, runtime.ai.begin_request()?)
+    };
+    let result = engine.complete(&config, &prompt, &active).await;
+    let runtime = state.lock().map_err(|_| "runtime state is unavailable".to_owned())?;
+    runtime.ai.finish_request();
+    result.map_err(map_ai_error)
+}
+
+#[tauri::command]
+fn cancel_ai_request(
+    state: tauri::State<'_, Mutex<AppRuntime>>,
+) -> Result<AiRequestStatus, String> {
+    let runtime = state.lock().map_err(|_| "runtime state is unavailable".to_owned())?;
+    let cancelled = runtime.ai.cancel_request();
+    Ok(AiRequestStatus {
+        cancelled,
+        message: if cancelled {
+            "AI request cancellation was requested.".to_owned()
+        } else {
+            "No AI request is running.".to_owned()
+        },
+    })
+}
+
+fn map_ai_error(error: AiProviderError) -> String {
+    match error {
+        AiProviderError::InvalidConfig(reason) => {
+            format!("AI provider configuration is invalid: {reason}")
+        }
+        AiProviderError::Disabled => {
+            "AI provider use is disabled; enable it explicitly first".to_owned()
+        }
+        AiProviderError::CredentialRequired => "an AI provider API key is required".to_owned(),
+        AiProviderError::CredentialUnavailable => {
+            "the operating system credential vault is unavailable".to_owned()
+        }
+        AiProviderError::Cancelled => "AI request was cancelled".to_owned(),
+        AiProviderError::Timeout => "AI provider request timed out".to_owned(),
+        AiProviderError::Network => "AI provider network request failed".to_owned(),
+        AiProviderError::Unauthorized => "AI provider authorization failed".to_owned(),
+        AiProviderError::RateLimited { .. } => {
+            "AI provider temporarily rate-limited the request".to_owned()
+        }
+        AiProviderError::Unavailable => "AI provider is unavailable".to_owned(),
+        AiProviderError::InvalidResponse => "AI provider returned an invalid response".to_owned(),
+    }
 }
 
 fn map_credential_error(error: CredentialError) -> String {
@@ -763,6 +974,7 @@ impl AppRuntime {
             storage: Some(storage),
             telegram: Some(telegram),
             mvp: MvpState::default(),
+            ai: AiRuntime::new(),
             settings_path,
             quitting: false,
         };
@@ -1164,7 +1376,11 @@ pub fn run() {
             get_synthetic_messages,
             send_synthetic_message,
             get_ai_provider_settings,
-            set_ai_provider_settings
+            save_ai_provider_settings,
+            remove_ai_provider_key,
+            test_ai_provider_connection,
+            complete_ai_prompt,
+            cancel_ai_request
         ])
         .build(tauri::generate_context!())
         .expect("error while building WALL-E")

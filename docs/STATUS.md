@@ -1,12 +1,43 @@
 # Implementation status
 
-- State: `TELEGRAM_AUTHORIZATION_MVP_ACTIVE`
+- State: `AI_PROVIDER_MVP_ACTIVE`
 - Date: 2026-12-06
-- Branch: `feat/telegram-authorization`
+- Branch: `feat/ai-provider-engine`
 - Native verification baseline: `801723a`
-- Working tree: Telegram authorization MVP complete; branch pending owner review
-- Local `main`: `ebf61d3` — encrypted-storage and Linux runtime verification fast-forward
+- Working tree: AI provider MVP implemented; branch pending owner review
+- Local `main`: will be fast-forwarded to reviewed Telegram foundation `2c4d157`
 - Protected runtime: integrated and Linux-verified
+
+## AI provider MVP
+
+The messenger-independent AI engine is implemented on
+`feat/ai-provider-engine`. `adapters/ai` provides a common provider contract
+with deterministic Mock, OpenAI-compatible and Ollama implementations. The
+desktop stores provider keys only through the OS credential vault, requires an
+explicit enable flag before connection tests or playground requests, bounds
+HTTP requests with timeouts and cancellation, and returns sanitized typed
+errors. The standalone playground accepts only user-entered or synthetic text;
+Telegram and other messenger data are not part of the AI request path.
+
+The current implementation uses the documented OpenAI-compatible Chat
+Completions shape and Ollama `/api/chat` plus `/api/tags` endpoints. No external
+provider call has been made during automated verification.
+
+AI provider verification on this branch:
+
+| Check | Result |
+|---|---|
+| `cargo fmt --all -- --check` | PASS |
+| `cargo check --workspace --locked --all-features --offline` | PASS |
+| `cargo clippy --workspace --all-targets --locked --all-features --offline -- -D warnings` | PASS |
+| `cargo test --workspace --locked --all-features --offline` | PASS — 75 non-ignored tests; 2 environment/native tests intentionally ignored |
+| `bun run lint`, `bun run typecheck`, `bun run test`, `bun run build` | PASS — 2 frontend tests |
+| `CARGO_BUILD_JOBS=2 bun run tauri build --debug` | PASS |
+| Real Linux `WALLE_ENABLE_TELEGRAM_AUTHORIZATION=1 bun run tauri dev` | PASS — process remained alive, TDLib 1.8.71 initialized, clean Ctrl-C shutdown |
+
+No external AI provider request was made. The real desktop smoke test verified
+process startup and native TDLib readiness; provider interaction remains an
+explicit user action in the desktop UI.
 
 ## Telegram MVP acceptance review
 

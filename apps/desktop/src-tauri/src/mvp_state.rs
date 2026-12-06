@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -38,23 +38,6 @@ pub(crate) struct SyntheticMessage {
     pub(crate) synthetic: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum AiProviderKind {
-    Mock,
-    Local,
-    OpenAiCompatible,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub(crate) struct AiProviderSettings {
-    pub(crate) provider: AiProviderKind,
-    pub(crate) endpoint: String,
-    pub(crate) model: String,
-    pub(crate) enabled: bool,
-    pub(crate) api_key_configured: bool,
-}
-
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub(crate) struct SyntheticAuthorizationStatus {
     pub(crate) account_id: String,
@@ -67,20 +50,7 @@ pub(crate) struct MvpState {
     accounts: BTreeMap<String, SyntheticTelegramAccount>,
     chats: BTreeMap<String, SyntheticChat>,
     messages: BTreeMap<String, Vec<SyntheticMessage>>,
-    ai: AiProviderSettings,
     next_message_id: u64,
-}
-
-impl Default for AiProviderSettings {
-    fn default() -> Self {
-        Self {
-            provider: AiProviderKind::Mock,
-            endpoint: String::new(),
-            model: "synthetic-demo".to_owned(),
-            enabled: false,
-            api_key_configured: false,
-        }
-    }
 }
 
 impl Default for MvpState {
@@ -89,7 +59,6 @@ impl Default for MvpState {
             accounts: BTreeMap::new(),
             chats: BTreeMap::new(),
             messages: BTreeMap::new(),
-            ai: AiProviderSettings::default(),
             next_message_id: 1,
         };
         state.accounts.insert(
@@ -238,33 +207,6 @@ impl MvpState {
         Ok(message)
     }
 
-    pub(crate) fn ai(&self) -> AiProviderSettings {
-        self.ai.clone()
-    }
-
-    pub(crate) fn set_ai(
-        &mut self,
-        mut settings: AiProviderSettings,
-    ) -> Result<AiProviderSettings, String> {
-        if settings.enabled {
-            return Err("AI processing is disabled until policy and consent review".to_owned());
-        }
-        if settings.endpoint.chars().count() > 2_048
-            || settings.endpoint.chars().any(char::is_control)
-        {
-            return Err("provider endpoint is invalid".to_owned());
-        }
-        if settings.model.is_empty()
-            || settings.model.chars().count() > 128
-            || settings.model.chars().any(char::is_control)
-        {
-            return Err("provider model is invalid".to_owned());
-        }
-        settings.api_key_configured = false;
-        self.ai = settings.clone();
-        Ok(settings)
-    }
-
     fn account(&self, account_id: &str) -> Result<&SyntheticTelegramAccount, String> {
         self.accounts.get(account_id).ok_or_else(|| "synthetic account was not found".to_owned())
     }
@@ -367,13 +309,5 @@ mod tests {
             state.messages("synthetic-demo", "synthetic-demo-chat-1"),
             Err("the synthetic account is not authorized".to_owned())
         );
-    }
-
-    #[test]
-    fn ai_settings_cannot_enable_processing() {
-        let mut state = MvpState::default();
-        let mut settings = state.ai();
-        settings.enabled = true;
-        assert!(state.set_ai(settings).is_err());
     }
 }

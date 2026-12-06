@@ -2,7 +2,9 @@ import { useEffect, useState } from "react";
 import { StatusCard } from "./components/StatusCard";
 import {
   deleteMaxCredential,
+  cancelAiRequest,
   cancelTelegramAuthorization,
+  completeAiPrompt,
   disconnectSyntheticTelegram,
   getTelegramAuthorizationStatus,
   getAiProviderSettings,
@@ -15,7 +17,8 @@ import {
   saveMaxCredential,
   sendSyntheticMessage,
   logoutTelegramAccount,
-  setAiProviderSettings,
+  removeAiProviderKey,
+  saveAiProviderSettings,
   setAutostart,
   setRuntimeSettings,
   startTelegramAuthorization,
@@ -26,8 +29,10 @@ import {
   submitSyntheticTelegramCode,
   submitSyntheticTelegramPhone,
   testMaxConnection,
+  testAiProviderConnection,
   updateRuntimeStatus,
   type AiProviderSettings,
+  type AiResponse,
   type MaxAccountStatus,
   type TelegramAuthState,
   type TelegramAuthorizationStatus,
@@ -522,46 +527,97 @@ function SyntheticTelegramPanel() {
 
 function AiProviderPanel() {
   const [settings, setSettings] = useState<AiProviderSettings>({ provider: "mock", endpoint: "", model: "synthetic-demo", enabled: false, api_key_configured: false });
+  const [apiKey, setApiKey] = useState("");
+  const [prompt, setPrompt] = useState("Summarize this synthetic note in one sentence.");
+  const [response, setResponse] = useState<AiResponse | null>(null);
   const [message, setMessage] = useState("Loading provider settings…");
   const [busy, setBusy] = useState(false);
 
   useEffect(() => {
     void getAiProviderSettings().then((next) => {
       setSettings(next);
-      setMessage("Provider settings are local and disabled by default.");
+      setMessage("Provider settings are local and disabled until explicitly authorized.");
     }).catch(() => setMessage("AI settings are available only inside the desktop shell."));
   }, []);
 
   const save = () => {
     setBusy(true);
-    void setAiProviderSettings({ ...settings, enabled: false, api_key_configured: false })
+    void saveAiProviderSettings({ ...settings, api_key_configured: false }, apiKey)
       .then((next) => {
         setSettings(next);
-        setMessage("Saved locally. AI processing remains disabled and no Telegram data is sent.");
+        setApiKey("");
+        setMessage("Saved locally. No Telegram or other messenger data is sent to the provider.");
       })
       .catch((error: unknown) => setMessage(typeof error === "string" ? error : "Provider settings could not be saved."))
       .finally(() => setBusy(false));
   };
+
+  const testConnection = () => {
+    setBusy(true);
+    setMessage("Testing the explicitly configured provider…");
+    void testAiProviderConnection()
+      .then((next) => setMessage(next.message))
+      .catch((error: unknown) => setMessage(typeof error === "string" ? error : "Provider connection could not be tested."))
+      .finally(() => setBusy(false));
+  };
+
+  const generate = () => {
+    setBusy(true);
+    setResponse(null);
+    setMessage("Generating from standalone playground text…");
+    void completeAiPrompt(prompt)
+      .then((next) => {
+        setResponse(next);
+        setMessage("Completed. This request was independent of Telegram and messenger data.");
+      })
+      .catch((error: unknown) => setMessage(typeof error === "string" ? error : "AI request could not be completed."))
+      .finally(() => setBusy(false));
+  };
+
+  const cancel = () => {
+    void cancelAiRequest().then((next) => setMessage(next.message)).catch(() => setMessage("AI request cancellation could not be requested."));
+  };
+
+  const externalProvider = settings.provider !== "mock";
+  const endpointPlaceholder = settings.provider === "ollama" ? "Optional: http://127.0.0.1:11434" : "https://provider.example/v1";
 
   return (
     <section className="mt-6 rounded-2xl border border-slate-800 bg-slate-900/70 p-6">
       <div className="flex flex-wrap items-start justify-between gap-4">
         <div>
           <p className="text-xs font-semibold uppercase tracking-[0.24em] text-cyan-300">AI provider settings</p>
-          <h2 className="mt-2 text-xl font-semibold text-white">Prepare a local provider</h2>
-          <p className="mt-2 max-w-3xl text-sm leading-6 text-slate-400">Configure a provider target for future approved work. This MVP stores no key, makes no external calls, and never sends Telegram data for processing.</p>
+          <h2 className="mt-2 text-xl font-semibold text-white">Standalone AI playground</h2>
+          <p className="mt-2 max-w-3xl text-sm leading-6 text-slate-400">Use synthetic or user-entered text only. Provider use is disabled until you explicitly enable and save it; Telegram and other messenger data never enter this playground.</p>
         </div>
-        <span className="rounded-full border border-amber-400/40 px-3 py-1 text-xs text-amber-200">processing disabled</span>
+        <span className={`rounded-full border px-3 py-1 text-xs ${settings.enabled ? "border-emerald-400/40 text-emerald-200" : "border-amber-400/40 text-amber-200"}`}>{settings.enabled ? "explicitly enabled" : "disabled by default"}</span>
       </div>
-      <div className="mt-5 grid gap-3 md:grid-cols-[1fr_1.2fr_1fr_auto]">
+      <div className="mt-5 grid gap-3 md:grid-cols-[1fr_1.2fr_1fr]">
         <select aria-label="AI provider" value={settings.provider} onChange={(event) => setSettings({ ...settings, provider: event.target.value as AiProviderSettings["provider"] })} className="rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white outline-none focus:border-cyan-300">
           <option value="mock">Mock provider</option>
-          <option value="local">Local model</option>
+          <option value="ollama">Local Ollama</option>
           <option value="open_ai_compatible">OpenAI-compatible endpoint</option>
         </select>
-        <input aria-label="AI provider endpoint" value={settings.endpoint} onChange={(event) => setSettings({ ...settings, endpoint: event.target.value })} placeholder="Optional local endpoint" className="rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white outline-none focus:border-cyan-300" />
+        <input aria-label="AI provider endpoint" value={settings.endpoint} onChange={(event) => setSettings({ ...settings, endpoint: event.target.value })} placeholder={settings.provider === "mock" ? "Not used by mock provider" : endpointPlaceholder} className="rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white outline-none focus:border-cyan-300" />
         <input aria-label="AI provider model" value={settings.model} onChange={(event) => setSettings({ ...settings, model: event.target.value })} placeholder="Model name" className="rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white outline-none focus:border-cyan-300" />
+      </div>
+      <div className="mt-3 grid gap-3 md:grid-cols-[1fr_auto_auto_auto]">
+        <input aria-label="AI provider API key" type="password" autoComplete="off" value={apiKey} onChange={(event) => setApiKey(event.target.value)} placeholder={externalProvider ? (settings.api_key_configured ? "API key stored in OS vault (blank keeps it)" : "API key (stored only in OS vault)") : "No key required for mock provider"} disabled={!externalProvider} className="rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white outline-none focus:border-cyan-300 disabled:opacity-50" />
+        <label className="flex items-center gap-2 rounded-lg border border-slate-700 px-3 py-2 text-sm text-slate-200"><input type="checkbox" checked={settings.enabled} onChange={(event) => setSettings({ ...settings, enabled: event.target.checked })} /> Allow provider use</label>
         <button disabled={busy} onClick={save} className="rounded-lg bg-cyan-400 px-4 py-2 text-sm font-semibold text-slate-950 disabled:opacity-50">{busy ? "Saving…" : "Save"}</button>
+        <button disabled={busy || !settings.enabled} onClick={testConnection} className="rounded-lg border border-cyan-300/60 px-4 py-2 text-sm font-semibold text-cyan-100 disabled:opacity-50">Test connection</button>
+      </div>
+      <div className="mt-3 flex flex-wrap items-center gap-4 text-xs text-slate-500">
+        <span>Credential: {settings.api_key_configured ? "stored in OS vault" : "not configured"}</span>
+        {externalProvider && <button disabled={busy || !settings.api_key_configured} onClick={() => { setBusy(true); void removeAiProviderKey().then(setSettings).then(() => setMessage("Provider API key removed from the OS vault.")).catch(() => setMessage("Provider API key could not be removed.")).finally(() => setBusy(false)); }} className="text-rose-300 disabled:opacity-50">Remove stored key</button>}
+      </div>
+      <div className="mt-5 rounded-xl border border-slate-800 bg-slate-950/60 p-4">
+        <p className="font-semibold text-white">Playground input</p>
+        <textarea aria-label="AI playground prompt" value={prompt} onChange={(event) => setPrompt(event.target.value)} rows={4} className="mt-3 w-full rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-sm text-white outline-none focus:border-cyan-300" />
+        <div className="mt-3 flex flex-wrap gap-3">
+          <button disabled={busy || !settings.enabled || !prompt.trim()} onClick={generate} className="rounded-lg bg-cyan-400 px-4 py-2 text-sm font-semibold text-slate-950 disabled:opacity-50">{busy ? "Working…" : "Generate response"}</button>
+          <button disabled={!busy} onClick={cancel} className="rounded-lg border border-amber-400/60 px-4 py-2 text-sm font-semibold text-amber-200 disabled:opacity-50">Cancel request</button>
+        </div>
+        {response && <div className="mt-4 rounded-lg border border-slate-800 bg-slate-900 p-3 text-sm text-slate-200"><p className="text-xs text-slate-500">{response.provider} · {response.model}</p><p className="mt-2 whitespace-pre-wrap">{response.text}</p></div>}
       </div>
       <p role="status" className="mt-3 text-sm text-amber-200">{message}</p>
     </section>

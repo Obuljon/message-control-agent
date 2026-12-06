@@ -78,11 +78,29 @@ export type SyntheticAuthorizationStatus = {
 };
 
 export type AiProviderSettings = {
-  provider: "mock" | "local" | "open_ai_compatible";
+  provider: "mock" | "ollama" | "open_ai_compatible";
   endpoint: string;
   model: string;
-  enabled: false;
-  api_key_configured: false;
+  enabled: boolean;
+  api_key_configured: boolean;
+};
+
+export type AiConnectionStatus = {
+  provider: AiProviderSettings["provider"];
+  model: string;
+  connected: boolean;
+  message: string;
+};
+
+export type AiResponse = {
+  provider: AiProviderSettings["provider"];
+  model: string;
+  text: string;
+};
+
+export type AiRequestStatus = {
+  cancelled: boolean;
+  message: string;
 };
 
 export function getRuntimeStatus(): Promise<RuntimeStatus> {
@@ -187,6 +205,22 @@ export function getAiProviderSettings(): Promise<AiProviderSettings> {
   return invoke<AiProviderSettings>("get_ai_provider_settings");
 }
 
-export function setAiProviderSettings(settings: AiProviderSettings): Promise<AiProviderSettings> {
-  return invoke<AiProviderSettings>("set_ai_provider_settings", { settings });
+export function saveAiProviderSettings(settings: AiProviderSettings, apiKey: string): Promise<AiProviderSettings> {
+  return invoke<AiProviderSettings>("save_ai_provider_settings", { settings, apiKey });
+}
+
+export function removeAiProviderKey(): Promise<AiProviderSettings> {
+  return invoke<AiProviderSettings>("remove_ai_provider_key");
+}
+
+export function testAiProviderConnection(): Promise<AiConnectionStatus> {
+  return invoke<AiConnectionStatus>("test_ai_provider_connection");
+}
+
+export function completeAiPrompt(prompt: string): Promise<AiResponse> {
+  return invoke<AiResponse>("complete_ai_prompt", { prompt });
+}
+
+export function cancelAiRequest(): Promise<AiRequestStatus> {
+  return invoke<AiRequestStatus>("cancel_ai_request");
 }
