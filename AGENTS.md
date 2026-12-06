@@ -30,8 +30,9 @@ skeleton, CI matrix, ADRs and status documentation. Phase 1, Phase 2 and Phase
 3 are finalized on local `main`. Phase 4 and the reviewed Telegram foundation
 are fast-forwarded into local `main` at `d7fc597`; native Telegram transport
 preparation is active on `feat/telegram-native-transport`. The native slice is
-feature-gated, uses the official TDLib JSON boundary, remains unregistered in
-the desktop shell and has no live authentication. Do not enable live
+feature-gated, uses the official TDLib JSON boundary, and exposes only a
+readiness probe in the desktop shell; the live transport remains unregistered
+and has no live authentication. Do not enable live
 personal-account sessions, production inbound webhooks, database encryption,
 real personal messages, external AI or automatic sending beyond the documented
 authorized adapter boundary.
@@ -62,9 +63,10 @@ and platform limitations.
 
 Phase -1 through Phase 3 and the reviewed Telegram foundation are complete
 locally. Local `main` is at `d7fc597`; native transport preparation is active on
-its feature branch. Native Windows/macOS CI evidence is still a
-release-process blocker. Unavailable credential stores fail closed; they are
-never replaced with plaintext files or SQLite values.
+its feature branch. Linux x86_64 has a source-built TDLib verification, while
+native Windows/macOS CI evidence and signed packaging remain release-process
+blockers. Unavailable credential stores fail closed; they are never replaced
+with plaintext files or SQLite values.
 
 The runtime-startup incident was fixed and reviewed before Phase 4 was merged
 locally. Any future desktop initialization, lifecycle, IPC or background

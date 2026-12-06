@@ -1,6 +1,6 @@
 # WALL-E native Telegram transport report
 
-- Status: native FFI boundary implemented; source-built TDLib integration gated
+- Status: Linux x86_64 source-built TDLib and native FFI verified; cross-platform packaging gated
 - Branch: `feat/telegram-native-transport`
 - Baseline: local `main` at `d7fc597`
 - Date: 2026-12-06
@@ -15,14 +15,15 @@ Rust/frontend gates passed with no critical or high-severity findings. The
 foundation was fast-forwarded into local `main` at `d7fc597`; nothing was
 pushed remotely.
 
-## TDLib version and build strategy
+## TDLib version, provenance and build strategy
 
 The selected official source is `tdlib/td` commit
 `d18edaa2992e9caf2968d44b5fb8bec52ebd1e66`. The official current CMake project
 reports TDLib `1.8.71`, and the official GitHub repository has no packaged
 releases. TDLib documents C++17, CMake, OpenSSL, zlib and gperf-related build
 requirements and provides the `td_json_client_*` C interface. TDLib is under
-the Boost Software License 1.0. See the [official TDLib documentation](https://core.telegram.org/tdlib/docs/),
+the Boost Software License 1.0. The source archive digest is
+`9b634d610f904b7431741e59c8267b33bda6501ca7058ae2cc931c9b53976b0b`. See the [official TDLib documentation](https://core.telegram.org/tdlib/docs/),
 [official source](https://github.com/tdlib/td), and [pinned commit](https://github.com/tdlib/td/commit/d18edaa2992e9caf2968d44b5fb8bec52ebd1e66).
 
 The selected strategy is source-built shared `tdjson` per native target:
@@ -30,7 +31,24 @@ Linux x86_64/ARM64, Windows x64, macOS Intel and macOS Apple Silicon. No
 third-party precompiled binary or installation script is used. The source
 digest, compiler inputs and packaged library must be verified on native CI
 runners before distribution. CMake is absent from this Linux environment, so a
-real TDLib source build was not claimed.
+real Linux x86_64 build was completed in this verification.
+
+The Linux x86_64 build used CMake 3.22.1, gperf 3.1, GCC 11.4, OpenSSL 3.0.2,
+zlib 1.2.11 and parallelism 2. The `tdjson` target completed in 2056.08
+seconds with peak resident memory of 3,193,036 KiB. The generated library was
+`.native/tdlib-build/libtdjson.so` (SHA-256
+`c791bdd397a7e1c4872b1d94fe3034931a9a279e4edcf5191392577bb1225aeb`). The
+source checkout and build directory are ignored generated artifacts and are
+not committed.
+
+The exact build commands were:
+
+```text
+git clone --depth 1 --branch master https://github.com/tdlib/td .native/tdlib-src
+git -C .native/tdlib-src checkout d18edaa2992e9caf2968d44b5fb8bec52ebd1e66
+cmake -S .native/tdlib-src -B .native/tdlib-build -DCMAKE_BUILD_TYPE=Release -DTD_INSTALL_STATIC_LIBRARIES=OFF -DTD_ENABLE_LTO=OFF -DTD_ENABLE_PCH=OFF
+cmake --build .native/tdlib-build --target tdjson --parallel 2
+```
 
 Static linking was deferred because it increases binary size and couples the
 Tauri package to the full C++ dependency graph. Shared libraries make the
@@ -83,12 +101,34 @@ The transport now provides:
 No live authentication, phone number, login code, 2FA, real account or real
 message was used. The native transport is not registered in Tauri.
 
+## Real native FFI verification
+
+The ignored integration test loaded the source-built library through the
+existing Rust boundary:
+
+```text
+WALLE_TDLIB_LIBRARY="$PWD/.native/tdlib-build/libtdjson.so" \
+WALLE_TDLIB_SESSION_ROOT="$PWD/.native/tdlib-session-probe" \
+cargo test -p wall-e-adapter-telegram --features native-tdlib --test native_tdlib -- --ignored --nocapture
+```
+
+The test passed with one test. TDLib created a real client, returned version
+`1.8.71` from `getOption(version)`, reported commit
+`d18edaa2992e9caf2968d44b5fb8bec52ebd1e66`, emitted the initial
+`authorizationStateWaitTdlibParameters`, then accepted `close` and destroyed
+the client. No TDLib parameters, database key, account credential or message
+were supplied. This verifies dynamic loading, symbol resolution, client
+creation, request correlation, response copying/parsing and cleanup at the
+actual ABI boundary.
+
 ## Session protection and encrypted storage
 
 API hashes and TDLib database keys continue to use the existing native OS
-credential vault boundary. Session directories are account-scoped and receive
-restrictive directory permissions where supported. TDLib's own encrypted local
-database remains separate from WALL-E SQLite.
+credential vault boundary. The desktop readiness command performs only a
+read-only vault probe and uses a temporary cache directory for its
+non-authenticating client probe. Session directories are account-scoped and
+receive restrictive directory permissions where supported. TDLib's own
+encrypted local database remains separate from WALL-E SQLite.
 
 WALL-E's ordinary SQLite is not encrypted. Real personal messages and sensitive
 account metadata remain blocked by ADR-0010. Key generation, wrapping,
@@ -114,36 +154,47 @@ and [Telegram API documentation](https://core.telegram.org/api).
 The typed desktop status now exposes:
 
 - `official_tdlib` integration type;
-- `feature_gated_unregistered` native transport state;
+- `library_unavailable`/`library_available` native transport state;
+- `not_checked`/`verified`/`verification_failed` native client state;
+- the verified TDLib version when available;
+- read-only credential-vault availability and protected-storage state;
 - `security_ready: false`;
 - disabled authentication/disconnect/removal controls.
 
 The normal `bun run tauri dev` command was blocked before application launch by
-Vite reporting port 1420 occupied. No owner process was visible in the current
-process table or `/proc/net/tcp` after the failure, so no unrelated process was
-terminated. A real Linux launch using a temporary CLI-only port 1421 started
-Vite and `target/debug/wall-e-desktop`, remained alive for the bounded run and
-exited only when the timeout stopped the dev process. No Tokio startup panic
-occurred. GUI interaction was not available to automation in this session.
+Vite reporting `listen EPERM: operation not permitted 127.0.0.1:1420`. No
+owner process was visible in the current process table or `/proc/net/tcp` after
+the failure, so no unrelated process was terminated. This is an environment
+permission/port-binding blocker, not evidence that WALL-E occupied the port.
+One initial temporary-port attempt used a relative Cargo target path and
+exhausted the filesystem in a nested target directory; that generated
+directory was removed and the subsequent run used an absolute target path.
+A real Linux launch using temporary port 1421 then started Vite and
+`.native/cargo-target/debug/wall-e-desktop`, remained alive for the bounded
+run and exited only when the timeout stopped the dev process. No Tokio startup
+panic occurred. GUI interaction was not available to automation in this
+session, so window, tray and button behavior are not claimed as automated
+passes.
 
 ## Verification
 
 | Check | Result |
 |---|---|
 | `cargo fmt --all -- --check` | PASS |
-| `cargo check --workspace --locked --all-features` | PASS |
-| `cargo test --workspace --locked --all-features` | PASS — 55 tests |
-| `cargo clippy --workspace --all-targets --locked --all-features -- -D warnings` | PASS |
-| `cargo test -p wall-e-adapter-telegram --features native-tdlib` | PASS — 18 tests |
+| `cargo check --workspace --locked --all-features --offline` | PASS |
+| `cargo test --workspace --locked --all-features --offline` | PASS — 55 non-ignored tests |
+| `cargo clippy --workspace --all-targets --locked --all-features --offline -- -D warnings` | PASS |
+| `cargo test -p wall-e-adapter-telegram --features native-tdlib` | PASS — 18 unit tests |
 | `bun install --frozen-lockfile` | PASS |
 | `bun run lint` | PASS |
 | `bun run typecheck` | PASS |
 | `bun run test` | PASS — 2 tests |
 | `bun run build` | PASS |
-| `bun run tauri build --debug` | PASS — Linux debug executable |
-| Normal Linux `bun run tauri dev` | BLOCKED — port 1420 occupied before launch |
+| `bun run tauri build --debug` | PASS — Linux debug executable with absolute target path |
+| Normal Linux `bun run tauri dev` | BLOCKED — Vite received `EPERM` binding 127.0.0.1:1420 before launch |
 | Temporary-port Linux startup | PASS — process launch, no Tokio panic; GUI interaction unavailable |
-| Native TDLib source build | NOT RUN — CMake unavailable |
+| Native TDLib source build | PASS — pinned official source, Linux x86_64 |
+| Real native FFI integration test | PASS — 1 ignored test executed against built `libtdjson.so` |
 | Windows/macOS/ARM64 native builds | NOT RUN — native runners unavailable |
 | Advisory scanners | NOT AVAILABLE — not installed |
 

@@ -28,6 +28,7 @@ TDLIB_SOURCE_REPOSITORY=https://github.com/tdlib/td
 TDLIB_SOURCE_COMMIT=d18edaa2992e9caf2968d44b5fb8bec52ebd1e66
 TDLIB_VERSION=1.8.71
 TDLIB_LICENSE=Boost-1.0
+TDLIB_SOURCE_ARCHIVE_SHA256=9b634d610f904b7431741e59c8267b33bda6501ca7058ae2cc931c9b53976b0b
 ```
 
 The commit pin must be accompanied by a verified source-archive digest before
@@ -41,7 +42,7 @@ source-built shared `tdjson` library with the desktop application:
 
 | Target | Compiler/build boundary | Status |
 |---|---|---|
-| Linux x86_64 | GCC/Clang, CMake, OpenSSL, zlib, gperf | Local compiler present; CMake missing |
+| Linux x86_64 | GCC/Clang, CMake, OpenSSL, zlib, gperf | Source-built and FFI-verified locally |
 | Linux ARM64 | Native ARM64 runner; same source/toolchain policy | Not run |
 | Windows x64 | MSVC, CMake, OpenSSL/zlib development packages | Not run |
 | macOS Intel | Apple Clang, CMake, OpenSSL/zlib | Not run |
@@ -144,13 +145,14 @@ escapes it. Tauri remains a composition layer and never owns a TDLib handle.
 - Linux native build and startup are verified on a real runner; Windows,
   macOS Intel and macOS ARM64 are verified on their native runners or reported
   NOT RUN.
+- The Linux verification uses the real source-built `tdjson` library for client
+  creation, `getOption(version)`, response parsing, close and destruction; it
+  does not authenticate or initialize an account.
 - Full Rust/frontend gates and unavailable security scanners are recorded
   accurately in `docs/STATUS.md`.
 
 ## Current blockers
 
-- CMake is not installed in the current Linux environment.
-- No verified TDLib source archive digest has yet been recorded locally.
-- No native Windows/macOS/ARM64 runners are available in this session.
+- Windows/macOS/ARM64 native runners and signed packaging remain unavailable.
 - Cross-platform encrypted WALL-E SQLite storage remains unimplemented.
 - Live authentication requires separate owner approval after the above gates.
