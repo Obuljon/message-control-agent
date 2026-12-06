@@ -1,11 +1,11 @@
 # Implementation status
 
-- State: `AI_PROVIDER_MVP_ACTIVE`
+- State: `TASK_SCHEDULER_MVP_ACTIVE`
 - Date: 2026-12-06
-- Branch: `feat/ai-provider-engine`
+- Branch: `feat/task-scheduler`
 - Native verification baseline: `801723a`
-- Working tree: AI provider MVP implemented; branch pending owner review
-- Local `main`: will be fast-forwarded to reviewed Telegram foundation `2c4d157`
+- Working tree: Task Scheduler MVP implemented; branch pending owner review
+- Local `main`: `2c4d157` — reviewed Telegram foundation fast-forward
 - Protected runtime: integrated and Linux-verified
 
 ## AI provider MVP
@@ -38,6 +38,39 @@ AI provider verification on this branch:
 No external AI provider request was made. The real desktop smoke test verified
 process startup and native TDLib readiness; provider interaction remains an
 explicit user action in the desktop UI.
+
+## Task Scheduler MVP
+
+The scheduler persists standalone task definitions and execution history in
+the protected SQLite database. It supports one-time, interval, daily and
+weekly schedules, enable/disable/cancel/delete/edit operations, run-now, safe
+restart recovery, duplicate claim prevention and missed-occurrence skipping.
+Actions are limited to desktop notifications, explicitly configured standalone
+AI prompts and the existing authorized synthetic messenger state. Telegram and
+other private messenger data are not passed to AI. The scheduler runs inside
+the existing background runtime and rechecks the lifecycle pause/emergency-stop
+gate before every action.
+
+The architecture and UTC/timezone behavior are documented in
+`docs/adr/0019-task-scheduler.md`. No separate daemon, hosted queue, live
+messenger action or external AI call was added.
+
+Task Scheduler verification on this branch:
+
+| Check | Result |
+|---|---|
+| `cargo fmt --all -- --check` | PASS |
+| `cargo check --workspace --locked --all-features --offline` | PASS |
+| `cargo clippy --workspace --all-targets --locked --all-features --offline -- -D warnings` | PASS |
+| `cargo test --workspace --locked --all-features --offline` | PASS — 81 non-ignored tests; 2 native/environment tests intentionally ignored |
+| `bun run lint`, `bun run typecheck`, `bun run test`, `bun run build` | PASS — 2 frontend tests |
+| `CARGO_BUILD_JOBS=2 bun run tauri build --debug` | PASS — `target/debug/wall-e-desktop` |
+| Real Linux `WALLE_ENABLE_TELEGRAM_AUTHORIZATION=1 bun run tauri dev` | PASS for process startup — Vite and Tauri launched, TDLib 1.8.71 initialized, process remained alive without panic; stopped with SIGINT |
+
+The first full test attempt was blocked by the repository-local `target/`
+directory consuming 16 GiB. Only Cargo build artifacts were removed with
+`cargo clean`; the full test command then completed successfully. Native
+Windows/macOS tests and live integrations remain unclaimed.
 
 ## Telegram MVP acceptance review
 

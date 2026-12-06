@@ -9,6 +9,7 @@ pub mod ids;
 pub mod models;
 pub mod policy;
 pub mod ports;
+pub mod scheduler;
 pub mod value_objects;
 
 pub use credentials::{CredentialError, CredentialKey, CredentialStore, SecretValue};
@@ -17,6 +18,7 @@ pub use events::{EventDisposition, InboundEvent, InboundMessageRecord, SyncCurso
 pub use ids::*;
 pub use models::*;
 pub use policy::*;
+pub use scheduler::*;
 pub use value_objects::{DisplayName, MessageBody, TimeZoneId, UtcTimestamp};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]

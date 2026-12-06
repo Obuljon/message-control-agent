@@ -1,12 +1,16 @@
+use async_trait::async_trait;
 use sqlx::{FromRow, Sqlite, SqlitePool, Transaction};
 
 use wall_e_core::events::{EventDisposition, InboundEvent, SyncCursor};
-use wall_e_core::ids::{AccountId, ChatId};
+use wall_e_core::ids::{AccountId, ChatId, TaskId, TaskRunId};
 use wall_e_core::models::{Account, AuditEvent, Chat, OutboxItem, UnifiedMessage};
 use wall_e_core::policy::{ChatPolicy, TargetScope};
 use wall_e_core::ports::{
     AccountRepository, AuditRepository, ChatRepository, EventRepository, MessageRepository,
     OutboxRepository, PolicyRepository,
+};
+use wall_e_core::scheduler::{
+    ScheduledTask, ScheduledTaskState, TaskClaim, TaskRepository, TaskRunRecord, TaskRunState,
 };
 use wall_e_core::value_objects::{DisplayName, MessageBody, UtcTimestamp};
 use wall_e_core::{PortError, PortResult};
@@ -323,6 +327,298 @@ impl AuditRepository for SqliteRepositories {
             .bind(&event.decision).bind(event.reason.as_deref()).bind(event.created_at.as_str())
             .execute(&self.pool).await.map_err(|error| if is_constraint(&error) { PortError::Conflict } else { Self::map_db_error(error) })?;
         Ok(())
+    }
+}
+
+#[async_trait]
+impl TaskRepository for SqliteRepositories {
+    async fn create_task(&self, task: &ScheduledTask) -> PortResult<()> {
+        task.validate()?;
+        sqlx::query(
+            "INSERT INTO scheduled_tasks
+             (id, name, schedule_json, action_json, state, timezone, next_due_at, revision, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(task.id.as_str())
+        .bind(&task.name)
+        .bind(serde_json::to_string(&task.schedule).map_err(|_| PortError::Internal)?)
+        .bind(serde_json::to_string(&task.action).map_err(|_| PortError::Internal)?)
+        .bind(format_enum(task.state))
+        .bind(task.timezone.as_str())
+        .bind(task.next_due_at.as_ref().map(|value| value.as_str().to_owned()))
+        .bind(i64::try_from(task.revision).map_err(|_| PortError::Internal)?)
+        .bind(task.created_at.as_str())
+        .bind(task.updated_at.as_str())
+        .execute(&self.pool)
+        .await
+        .map_err(|error| if is_constraint(&error) { PortError::Conflict } else { Self::map_db_error(error) })?;
+        Ok(())
+    }
+
+    async fn update_task(&self, task: &ScheduledTask, expected_revision: u64) -> PortResult<()> {
+        task.validate()?;
+        let next_revision = expected_revision.checked_add(1).ok_or(PortError::Internal)?;
+        let result = sqlx::query(
+            "UPDATE scheduled_tasks SET name = ?, schedule_json = ?, action_json = ?, state = ?,
+             timezone = ?, next_due_at = ?, revision = ?, updated_at = ?
+             WHERE id = ? AND revision = ?",
+        )
+        .bind(&task.name)
+        .bind(serde_json::to_string(&task.schedule).map_err(|_| PortError::Internal)?)
+        .bind(serde_json::to_string(&task.action).map_err(|_| PortError::Internal)?)
+        .bind(format_enum(task.state))
+        .bind(task.timezone.as_str())
+        .bind(task.next_due_at.as_ref().map(|value| value.as_str().to_owned()))
+        .bind(i64::try_from(next_revision).map_err(|_| PortError::Internal)?)
+        .bind(task.updated_at.as_str())
+        .bind(task.id.as_str())
+        .bind(i64::try_from(expected_revision).map_err(|_| PortError::Internal)?)
+        .execute(&self.pool)
+        .await
+        .map_err(Self::map_db_error)?;
+        if result.rows_affected() == 0 {
+            return Err(PortError::Conflict);
+        }
+        Ok(())
+    }
+
+    async fn delete_task(&self, task_id: &TaskId) -> PortResult<()> {
+        let result = sqlx::query("DELETE FROM scheduled_tasks WHERE id = ?")
+            .bind(task_id.as_str())
+            .execute(&self.pool)
+            .await
+            .map_err(Self::map_db_error)?;
+        if result.rows_affected() == 0 {
+            return Err(PortError::NotFound);
+        }
+        Ok(())
+    }
+
+    async fn set_task_state(
+        &self,
+        task_id: &TaskId,
+        state: ScheduledTaskState,
+        updated_at: &UtcTimestamp,
+    ) -> PortResult<()> {
+        let result = sqlx::query("UPDATE scheduled_tasks SET state = ?, updated_at = ?, revision = revision + 1 WHERE id = ?")
+            .bind(format_enum(state)).bind(updated_at.as_str()).bind(task_id.as_str())
+            .execute(&self.pool).await.map_err(Self::map_db_error)?;
+        if result.rows_affected() == 0 {
+            return Err(PortError::NotFound);
+        }
+        Ok(())
+    }
+
+    async fn list_tasks(&self) -> PortResult<Vec<ScheduledTask>> {
+        let rows = sqlx::query_as::<_, ScheduledTaskRow>(
+            "SELECT id, name, schedule_json, action_json, state, timezone, next_due_at, revision, created_at, updated_at
+             FROM scheduled_tasks ORDER BY next_due_at IS NULL, next_due_at, id",
+        ).fetch_all(&self.pool).await.map_err(Self::map_db_error)?;
+        rows.into_iter().map(TryInto::try_into).collect()
+    }
+
+    async fn list_task_runs(&self, task_id: &TaskId) -> PortResult<Vec<TaskRunRecord>> {
+        let rows = sqlx::query_as::<_, TaskRunRow>(
+            "SELECT id, task_id, scheduled_at, started_at, completed_at, state, error
+             FROM scheduled_task_runs WHERE task_id = ? ORDER BY scheduled_at DESC, id DESC",
+        )
+        .bind(task_id.as_str())
+        .fetch_all(&self.pool)
+        .await
+        .map_err(Self::map_db_error)?;
+        rows.into_iter().map(TryInto::try_into).collect()
+    }
+
+    async fn claim_due_task(
+        &self,
+        now: &UtcTimestamp,
+        run_id: &TaskRunId,
+        next_due_at: Option<&UtcTimestamp>,
+        next_state: ScheduledTaskState,
+    ) -> PortResult<Option<TaskClaim>> {
+        let mut transaction = self.pool.begin().await.map_err(Self::map_db_error)?;
+        let row = sqlx::query_as::<_, ScheduledTaskRow>(
+            "SELECT id, name, schedule_json, action_json, state, timezone, next_due_at, revision, created_at, updated_at
+             FROM scheduled_tasks
+             WHERE state = 'enabled' AND next_due_at IS NOT NULL AND next_due_at <= ?
+             ORDER BY next_due_at, id LIMIT 1",
+        ).bind(now.as_str()).fetch_optional(&mut *transaction).await.map_err(Self::map_db_error)?;
+        let Some(row) = row else {
+            transaction.commit().await.map_err(Self::map_db_error)?;
+            return Ok(None);
+        };
+        let task: ScheduledTask = row.try_into()?;
+        let scheduled_at = task.next_due_at.clone().ok_or(PortError::Internal)?;
+        let inserted = sqlx::query(
+            "INSERT INTO scheduled_task_runs (id, task_id, scheduled_at, started_at, state)
+             VALUES (?, ?, ?, ?, 'running') ON CONFLICT(task_id, scheduled_at) DO NOTHING",
+        )
+        .bind(run_id.as_str())
+        .bind(task.id.as_str())
+        .bind(scheduled_at.as_str())
+        .bind(now.as_str())
+        .execute(&mut *transaction)
+        .await
+        .map_err(Self::map_db_error)?;
+        if inserted.rows_affected() == 0 {
+            transaction.rollback().await.map_err(Self::map_db_error)?;
+            return Ok(None);
+        }
+        let updated = sqlx::query(
+            "UPDATE scheduled_tasks SET next_due_at = ?, state = ?, revision = revision + 1, updated_at = ?
+             WHERE id = ? AND revision = ?",
+        ).bind(next_due_at.map(|value| value.as_str().to_owned())).bind(format_enum(next_state)).bind(now.as_str())
+        .bind(task.id.as_str()).bind(i64::try_from(task.revision).map_err(|_| PortError::Internal)?)
+        .execute(&mut *transaction).await.map_err(Self::map_db_error)?;
+        if updated.rows_affected() != 1 {
+            transaction.rollback().await.map_err(Self::map_db_error)?;
+            return Err(PortError::Conflict);
+        }
+        transaction.commit().await.map_err(Self::map_db_error)?;
+        Ok(Some(TaskClaim { task, run_id: run_id.clone(), scheduled_at }))
+    }
+
+    async fn claim_task_now(
+        &self,
+        task_id: &TaskId,
+        now: &UtcTimestamp,
+        run_id: &TaskRunId,
+        next_due_at: Option<&UtcTimestamp>,
+        next_state: ScheduledTaskState,
+    ) -> PortResult<Option<TaskClaim>> {
+        let mut transaction = self.pool.begin().await.map_err(Self::map_db_error)?;
+        let row = sqlx::query_as::<_, ScheduledTaskRow>(
+            "SELECT id, name, schedule_json, action_json, state, timezone, next_due_at, revision, created_at, updated_at
+             FROM scheduled_tasks WHERE id = ? AND state = 'enabled' LIMIT 1",
+        ).bind(task_id.as_str()).fetch_optional(&mut *transaction).await.map_err(Self::map_db_error)?;
+        let Some(row) = row else {
+            transaction.commit().await.map_err(Self::map_db_error)?;
+            return Ok(None);
+        };
+        let task: ScheduledTask = row.try_into()?;
+        let inserted = sqlx::query(
+            "INSERT INTO scheduled_task_runs (id, task_id, scheduled_at, started_at, state)
+             VALUES (?, ?, ?, ?, 'running') ON CONFLICT(task_id, scheduled_at) DO NOTHING",
+        )
+        .bind(run_id.as_str())
+        .bind(task.id.as_str())
+        .bind(now.as_str())
+        .bind(now.as_str())
+        .execute(&mut *transaction)
+        .await
+        .map_err(Self::map_db_error)?;
+        if inserted.rows_affected() == 0 {
+            transaction.rollback().await.map_err(Self::map_db_error)?;
+            return Ok(None);
+        }
+        let updated = sqlx::query(
+            "UPDATE scheduled_tasks SET next_due_at = ?, state = ?, revision = revision + 1, updated_at = ?
+             WHERE id = ? AND revision = ?",
+        )
+        .bind(next_due_at.map(|value| value.as_str().to_owned()))
+        .bind(format_enum(next_state))
+        .bind(now.as_str())
+        .bind(task.id.as_str())
+        .bind(i64::try_from(task.revision).map_err(|_| PortError::Internal)?)
+        .execute(&mut *transaction)
+        .await
+        .map_err(Self::map_db_error)?;
+        if updated.rows_affected() != 1 {
+            transaction.rollback().await.map_err(Self::map_db_error)?;
+            return Err(PortError::Conflict);
+        }
+        transaction.commit().await.map_err(Self::map_db_error)?;
+        Ok(Some(TaskClaim { task, run_id: run_id.clone(), scheduled_at: now.clone() }))
+    }
+
+    async fn complete_task_run(
+        &self,
+        run_id: &TaskRunId,
+        state: TaskRunState,
+        completed_at: &UtcTimestamp,
+        error: Option<&str>,
+    ) -> PortResult<()> {
+        let result = sqlx::query("UPDATE scheduled_task_runs SET state = ?, completed_at = ?, error = ? WHERE id = ? AND state = 'running'")
+            .bind(format_enum(state)).bind(completed_at.as_str()).bind(error).bind(run_id.as_str())
+            .execute(&self.pool).await.map_err(Self::map_db_error)?;
+        if result.rows_affected() == 0 {
+            return Err(PortError::Conflict);
+        }
+        Ok(())
+    }
+
+    async fn recover_running_task_runs(&self, recovered_at: &UtcTimestamp) -> PortResult<u64> {
+        let result = sqlx::query("UPDATE scheduled_task_runs SET state = 'interrupted', completed_at = ?, error = 'application_restart' WHERE state = 'running'")
+            .bind(recovered_at.as_str()).execute(&self.pool).await.map_err(Self::map_db_error)?;
+        Ok(result.rows_affected())
+    }
+}
+
+#[derive(Debug, FromRow)]
+struct ScheduledTaskRow {
+    id: String,
+    name: String,
+    schedule_json: String,
+    action_json: String,
+    state: String,
+    timezone: String,
+    next_due_at: Option<String>,
+    revision: i64,
+    created_at: String,
+    updated_at: String,
+}
+
+impl TryFrom<ScheduledTaskRow> for ScheduledTask {
+    type Error = PortError;
+    fn try_from(row: ScheduledTaskRow) -> Result<Self, Self::Error> {
+        Ok(Self {
+            id: row.id.parse()?,
+            name: row.name,
+            schedule: serde_json::from_str(&row.schedule_json).map_err(|_| PortError::Internal)?,
+            action: serde_json::from_str(&row.action_json).map_err(|_| PortError::Internal)?,
+            state: parse_enum(&row.state)?,
+            timezone: wall_e_core::TimeZoneId::new(row.timezone).map_err(PortError::Domain)?,
+            next_due_at: row
+                .next_due_at
+                .as_deref()
+                .map(UtcTimestamp::parse)
+                .transpose()
+                .map_err(PortError::Domain)?,
+            revision: u64::try_from(row.revision).map_err(|_| PortError::Internal)?,
+            created_at: UtcTimestamp::parse(&row.created_at).map_err(PortError::Domain)?,
+            updated_at: UtcTimestamp::parse(&row.updated_at).map_err(PortError::Domain)?,
+        })
+    }
+}
+
+#[derive(Debug, FromRow)]
+struct TaskRunRow {
+    id: String,
+    task_id: String,
+    scheduled_at: String,
+    started_at: String,
+    completed_at: Option<String>,
+    state: String,
+    error: Option<String>,
+}
+
+impl TryFrom<TaskRunRow> for TaskRunRecord {
+    type Error = PortError;
+    fn try_from(row: TaskRunRow) -> Result<Self, Self::Error> {
+        Ok(Self {
+            id: row.id.parse()?,
+            task_id: row.task_id.parse()?,
+            scheduled_at: UtcTimestamp::parse(&row.scheduled_at).map_err(PortError::Domain)?,
+            started_at: UtcTimestamp::parse(&row.started_at).map_err(PortError::Domain)?,
+            completed_at: row
+                .completed_at
+                .as_deref()
+                .map(UtcTimestamp::parse)
+                .transpose()
+                .map_err(PortError::Domain)?,
+            state: parse_enum(&row.state)?,
+            error: row.error,
+        })
     }
 }
 

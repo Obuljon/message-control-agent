@@ -5,6 +5,7 @@ mod background;
 mod connection;
 mod lifecycle;
 mod outbound;
+mod scheduler;
 mod supervisor;
 
 pub mod mock;
@@ -15,8 +16,14 @@ pub use adapter::{
 };
 pub use background::{BackgroundHealth, BackgroundRuntime, BackgroundStartError};
 pub use connection::{AdapterRegistry, ConnectionManager, ConnectionState};
-pub use lifecycle::{LifecycleController, LifecycleError, RuntimeSettings, RuntimeState};
+pub use lifecycle::{
+    AutomationGate, LifecycleController, LifecycleError, RuntimeSettings, RuntimeState,
+};
 pub use outbound::{SendError, process_incoming, send_authorized};
+pub use scheduler::{
+    RepositorySlot, SchedulerClock, SystemClock, TaskActionExecutor, TaskExecutionError,
+    TaskScheduler,
+};
 pub use supervisor::RuntimeSupervisor;
 
 #[derive(Debug, Default)]
@@ -27,6 +34,9 @@ pub struct RuntimeService {
 impl RuntimeService {
     pub fn status(&self) -> wall_e_core::RuntimeStatus {
         self.controller.status()
+    }
+    pub fn execution_gate(&self) -> std::sync::Arc<AutomationGate> {
+        self.controller.execution_gate()
     }
     pub fn settings(&self) -> RuntimeSettings {
         self.controller.settings()

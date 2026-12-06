@@ -103,6 +103,51 @@ export type AiRequestStatus = {
   message: string;
 };
 
+export type TaskSchedule =
+  | { type: "one_time"; at: string }
+  | { type: "interval"; seconds: number }
+  | { type: "daily"; hour: number; minute: number }
+  | { type: "weekly"; weekday: number; hour: number; minute: number };
+
+export type TaskAction =
+  | { type: "notification"; title: string; body: string }
+  | { type: "ai_prompt"; prompt: string }
+  | { type: "synthetic_messenger"; account_id: string; chat_id: string; body: string };
+
+export type ScheduledTaskState = "enabled" | "disabled" | "cancelled";
+
+export type ScheduledTask = {
+  id: string;
+  name: string;
+  schedule: TaskSchedule;
+  action: TaskAction;
+  state: ScheduledTaskState;
+  timezone: string;
+  next_due_at: string | null;
+  revision: number;
+  created_at: string;
+  updated_at: string;
+};
+
+export type TaskRun = {
+  id: string;
+  task_id: string;
+  scheduled_at: string;
+  started_at: string;
+  completed_at: string | null;
+  state: "running" | "succeeded" | "failed" | "cancelled" | "interrupted";
+  error: string | null;
+};
+
+export type TaskDraft = {
+  name: string;
+  schedule: TaskSchedule;
+  action: TaskAction;
+  timezone: string;
+  next_due_at: string | null;
+  enabled: boolean;
+};
+
 export function getRuntimeStatus(): Promise<RuntimeStatus> {
   return invoke<RuntimeStatus>("get_runtime_status");
 }
@@ -223,4 +268,32 @@ export function completeAiPrompt(prompt: string): Promise<AiResponse> {
 
 export function cancelAiRequest(): Promise<AiRequestStatus> {
   return invoke<AiRequestStatus>("cancel_ai_request");
+}
+
+export function getTasks(): Promise<ScheduledTask[]> {
+  return invoke<ScheduledTask[]>("get_tasks");
+}
+
+export function createTask(draft: TaskDraft): Promise<ScheduledTask> {
+  return invoke<ScheduledTask>("create_task", { draft });
+}
+
+export function updateTask(task: ScheduledTask): Promise<ScheduledTask> {
+  return invoke<ScheduledTask>("update_task", { task });
+}
+
+export function setTaskState(taskId: string, taskState: ScheduledTaskState): Promise<ScheduledTask> {
+  return invoke<ScheduledTask>("set_task_state", { taskId, taskState });
+}
+
+export function deleteTask(taskId: string): Promise<void> {
+  return invoke<void>("delete_task", { taskId });
+}
+
+export function getTaskHistory(taskId: string): Promise<TaskRun[]> {
+  return invoke<TaskRun[]>("get_task_history", { taskId });
+}
+
+export function runTaskNow(taskId: string): Promise<boolean> {
+  return invoke<boolean>("run_task_now", { taskId });
 }

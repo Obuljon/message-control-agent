@@ -9,6 +9,7 @@ default = ["encrypted-sqlite"]
 encrypted-sqlite = ["libsqlite3-sys/bundled-sqlcipher-vendored-openssl"]
 
 [dependencies]
+async-trait.workspace = true
 getrandom.workspace = true
 hex.workspace = true
 libsqlite3-sys.workspace = true

@@ -6,7 +6,8 @@ use tauri::async_runtime::TokioHandle;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use wall_e_platform::OsCredentialStore;
-use wall_e_storage::{SqliteStore, StorageError};
+use wall_e_runtime::RepositorySlot;
+use wall_e_storage::{SqliteRepositories, SqliteStore, StorageError};
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case", tag = "state", content = "reason")]
@@ -21,6 +22,7 @@ pub(crate) type ProtectedStorageStatusHandle = Arc<Mutex<ProtectedStorageStatus>
 
 pub(crate) struct ProtectedStorageRuntime {
     status: ProtectedStorageStatusHandle,
+    repositories: RepositorySlot<SqliteRepositories>,
     cancellation: CancellationToken,
     join: Option<JoinHandle<()>>,
 }
@@ -28,8 +30,10 @@ pub(crate) struct ProtectedStorageRuntime {
 impl ProtectedStorageRuntime {
     pub(crate) fn start(handle: &TokioHandle, path: PathBuf, database_id: &'static str) -> Self {
         let status = Arc::new(Mutex::new(ProtectedStorageStatus::Starting));
+        let repositories = Arc::new(Mutex::new(None));
         let cancellation = CancellationToken::new();
         let task_status = status.clone();
+        let task_repositories = repositories.clone();
         let task_cancellation = cancellation.clone();
         let join = handle.spawn(async move {
             if OsCredentialStore::probe().is_err() {
@@ -58,17 +62,23 @@ impl ProtectedStorageRuntime {
                     return;
                 }
             };
+            if let Ok(mut current) = task_repositories.lock() {
+                *current = Some(store.repositories());
+            }
             set_status(&task_status, ProtectedStorageStatus::Ready);
 
             tokio::select! {
                 _ = task_cancellation.cancelled() => {
+                    if let Ok(mut current) = task_repositories.lock() {
+                        *current = None;
+                    }
                     store.close().await;
                 }
             }
             set_status(&task_status, ProtectedStorageStatus::Stopped);
         });
 
-        Self { status, cancellation, join: Some(join) }
+        Self { status, repositories, cancellation, join: Some(join) }
     }
 
     pub(crate) fn status(&self) -> ProtectedStorageStatus {
@@ -82,10 +92,17 @@ impl ProtectedStorageRuntime {
         self.status.clone()
     }
 
+    pub(crate) fn repositories(&self) -> RepositorySlot<SqliteRepositories> {
+        self.repositories.clone()
+    }
+
     pub(crate) async fn shutdown(&mut self) {
         self.cancellation.cancel();
         if let Some(join) = self.join.take() {
             let _ = join.await;
+        }
+        if let Ok(mut repositories) = self.repositories.lock() {
+            *repositories = None;
         }
         set_status(&self.status, ProtectedStorageStatus::Stopped);
     }

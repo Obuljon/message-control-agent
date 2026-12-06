@@ -15,14 +15,17 @@ use wall_e_adapter_max::{MaxAdapter, ReqwestMaxTransport};
 use wall_e_adapter_telegram::{TelegramAccountSettings, TelegramAuthState};
 use wall_e_core::{
     AccountId, CredentialError, CredentialKey, CredentialStore, ProviderId, RuntimeStatus,
-    SecretValue,
+    ScheduledTask, ScheduledTaskState, SecretValue, TaskAction, TaskId, TaskRepository,
+    TaskRunRecord, TaskSchedule, TimeZoneId, UtcTimestamp,
 };
 use wall_e_platform::OsCredentialStore;
 use wall_e_runtime::{
     BackgroundRuntime, BackgroundStartError, MessengerAdapter, RuntimeService, RuntimeSettings,
+    TaskScheduler,
 };
 
 mod mvp_state;
+mod scheduler;
 mod storage;
 mod telegram_lifecycle;
 
@@ -30,6 +33,7 @@ use mvp_state::{
     MvpState, SyntheticAuthorizationStatus, SyntheticChat, SyntheticMessage,
     SyntheticTelegramAccount,
 };
+use scheduler::DesktopTaskExecutor;
 use storage::{ProtectedStorageRuntime, ProtectedStorageStatus};
 use telegram_lifecycle::{TelegramAuthorizationHandle, TelegramLifecycle};
 
@@ -38,8 +42,9 @@ struct AppRuntime {
     background: Option<BackgroundRuntime>,
     storage: Option<ProtectedStorageRuntime>,
     telegram: Option<TelegramLifecycle>,
-    mvp: MvpState,
-    ai: AiRuntime,
+    mvp: Arc<Mutex<MvpState>>,
+    ai: Arc<Mutex<AiRuntime>>,
+    scheduler: Option<TaskScheduler<wall_e_storage::SqliteRepositories, DesktopTaskExecutor>>,
     settings_path: PathBuf,
     quitting: bool,
 }
@@ -730,7 +735,8 @@ async fn logout_telegram_account(
 fn get_synthetic_telegram_accounts(
     state: tauri::State<'_, Mutex<AppRuntime>>,
 ) -> Vec<SyntheticTelegramAccount> {
-    state.lock().expect("runtime state mutex is not poisoned").mvp.accounts()
+    let mvp = state.lock().expect("runtime state mutex is not poisoned").mvp.clone();
+    mvp.lock().map(|state| state.accounts()).unwrap_or_default()
 }
 
 #[tauri::command]
@@ -738,10 +744,9 @@ fn start_synthetic_telegram_authorization(
     state: tauri::State<'_, Mutex<AppRuntime>>,
     account_id: String,
 ) -> Result<SyntheticAuthorizationStatus, String> {
-    state
-        .lock()
-        .map_err(|_| "runtime state is unavailable".to_owned())?
-        .mvp
+    let mvp = state.lock().map_err(|_| "runtime state is unavailable".to_owned())?.mvp.clone();
+    mvp.lock()
+        .map_err(|_| "synthetic state is unavailable".to_owned())?
         .start_authorization(&account_id)
 }
 
@@ -751,10 +756,9 @@ fn submit_synthetic_telegram_phone(
     account_id: String,
     phone: String,
 ) -> Result<SyntheticAuthorizationStatus, String> {
-    state
-        .lock()
-        .map_err(|_| "runtime state is unavailable".to_owned())?
-        .mvp
+    let mvp = state.lock().map_err(|_| "runtime state is unavailable".to_owned())?.mvp.clone();
+    mvp.lock()
+        .map_err(|_| "synthetic state is unavailable".to_owned())?
         .submit_phone(&account_id, &phone)
 }
 
@@ -764,10 +768,9 @@ fn submit_synthetic_telegram_code(
     account_id: String,
     code: String,
 ) -> Result<SyntheticAuthorizationStatus, String> {
-    state
-        .lock()
-        .map_err(|_| "runtime state is unavailable".to_owned())?
-        .mvp
+    let mvp = state.lock().map_err(|_| "runtime state is unavailable".to_owned())?.mvp.clone();
+    mvp.lock()
+        .map_err(|_| "synthetic state is unavailable".to_owned())?
         .submit_code(&account_id, &code)
 }
 
@@ -776,7 +779,8 @@ fn disconnect_synthetic_telegram(
     state: tauri::State<'_, Mutex<AppRuntime>>,
     account_id: String,
 ) -> Result<SyntheticAuthorizationStatus, String> {
-    state.lock().map_err(|_| "runtime state is unavailable".to_owned())?.mvp.disconnect(&account_id)
+    let mvp = state.lock().map_err(|_| "runtime state is unavailable".to_owned())?.mvp.clone();
+    mvp.lock().map_err(|_| "synthetic state is unavailable".to_owned())?.disconnect(&account_id)
 }
 
 #[tauri::command]
@@ -784,7 +788,8 @@ fn get_synthetic_chats(
     state: tauri::State<'_, Mutex<AppRuntime>>,
     account_id: String,
 ) -> Result<Vec<SyntheticChat>, String> {
-    state.lock().map_err(|_| "runtime state is unavailable".to_owned())?.mvp.chats(&account_id)
+    let mvp = state.lock().map_err(|_| "runtime state is unavailable".to_owned())?.mvp.clone();
+    mvp.lock().map_err(|_| "synthetic state is unavailable".to_owned())?.chats(&account_id)
 }
 
 #[tauri::command]
@@ -793,10 +798,9 @@ fn get_synthetic_messages(
     account_id: String,
     chat_id: String,
 ) -> Result<Vec<SyntheticMessage>, String> {
-    state
-        .lock()
-        .map_err(|_| "runtime state is unavailable".to_owned())?
-        .mvp
+    let mvp = state.lock().map_err(|_| "runtime state is unavailable".to_owned())?.mvp.clone();
+    mvp.lock()
+        .map_err(|_| "synthetic state is unavailable".to_owned())?
         .messages(&account_id, &chat_id)
 }
 
@@ -807,7 +811,8 @@ fn send_synthetic_message(
     chat_id: String,
     body: String,
 ) -> Result<SyntheticMessage, String> {
-    state.lock().map_err(|_| "runtime state is unavailable".to_owned())?.mvp.send_message(
+    let mvp = state.lock().map_err(|_| "runtime state is unavailable".to_owned())?.mvp.clone();
+    mvp.lock().map_err(|_| "synthetic state is unavailable".to_owned())?.send_message(
         &account_id,
         &chat_id,
         &body,
@@ -818,7 +823,8 @@ fn send_synthetic_message(
 fn get_ai_provider_settings(
     state: tauri::State<'_, Mutex<AppRuntime>>,
 ) -> Result<AiProviderSettings, String> {
-    state.lock().map_err(|_| "runtime state is unavailable".to_owned())?.ai.settings()
+    let ai = state.lock().map_err(|_| "runtime state is unavailable".to_owned())?.ai.clone();
+    ai.lock().map_err(|_| "AI state is unavailable".to_owned())?.settings()
 }
 
 #[tauri::command]
@@ -827,18 +833,16 @@ fn save_ai_provider_settings(
     settings: AiProviderSettings,
     api_key: String,
 ) -> Result<AiProviderSettings, String> {
-    state
-        .lock()
-        .map_err(|_| "runtime state is unavailable".to_owned())?
-        .ai
-        .save_settings(settings, api_key)
+    let ai = state.lock().map_err(|_| "runtime state is unavailable".to_owned())?.ai.clone();
+    ai.lock().map_err(|_| "AI state is unavailable".to_owned())?.save_settings(settings, api_key)
 }
 
 #[tauri::command]
 fn remove_ai_provider_key(
     state: tauri::State<'_, Mutex<AppRuntime>>,
 ) -> Result<AiProviderSettings, String> {
-    state.lock().map_err(|_| "runtime state is unavailable".to_owned())?.ai.remove_key()
+    let ai = state.lock().map_err(|_| "runtime state is unavailable".to_owned())?.ai.clone();
+    ai.lock().map_err(|_| "AI state is unavailable".to_owned())?.remove_key()
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -859,14 +863,15 @@ struct AiRequestStatus {
 async fn test_ai_provider_connection(
     state: tauri::State<'_, Mutex<AppRuntime>>,
 ) -> Result<AiConnectionStatus, String> {
-    let (engine, config, active) = {
-        let runtime = state.lock().map_err(|_| "runtime state is unavailable".to_owned())?;
-        let config = runtime.ai.config(&runtime.ai.settings)?;
-        (runtime.ai.engine.clone(), config, runtime.ai.begin_request()?)
+    let (_ai, engine, config, active) = {
+        let ai = state.lock().map_err(|_| "runtime state is unavailable".to_owned())?.ai.clone();
+        let runtime = ai.lock().map_err(|_| "AI state is unavailable".to_owned())?;
+        let config = runtime.config(&runtime.settings)?;
+        (ai.clone(), runtime.engine.clone(), config, runtime.begin_request()?)
     };
     let result = engine.test_connection(&config, &active).await;
-    let runtime = state.lock().map_err(|_| "runtime state is unavailable".to_owned())?;
-    runtime.ai.finish_request();
+    let ai = state.lock().map_err(|_| "runtime state is unavailable".to_owned())?.ai.clone();
+    ai.lock().map_err(|_| "AI state is unavailable".to_owned())?.finish_request();
     result
         .map(|()| AiConnectionStatus {
             provider: config.provider,
@@ -882,14 +887,14 @@ async fn complete_ai_prompt(
     state: tauri::State<'_, Mutex<AppRuntime>>,
     prompt: String,
 ) -> Result<AiResponse, String> {
-    let (engine, config, active) = {
-        let runtime = state.lock().map_err(|_| "runtime state is unavailable".to_owned())?;
-        let config = runtime.ai.config(&runtime.ai.settings)?;
-        (runtime.ai.engine.clone(), config, runtime.ai.begin_request()?)
+    let (ai, engine, config, active) = {
+        let ai = state.lock().map_err(|_| "runtime state is unavailable".to_owned())?.ai.clone();
+        let runtime = ai.lock().map_err(|_| "AI state is unavailable".to_owned())?;
+        let config = runtime.config(&runtime.settings)?;
+        (ai.clone(), runtime.engine.clone(), config, runtime.begin_request()?)
     };
     let result = engine.complete(&config, &prompt, &active).await;
-    let runtime = state.lock().map_err(|_| "runtime state is unavailable".to_owned())?;
-    runtime.ai.finish_request();
+    ai.lock().map_err(|_| "AI state is unavailable".to_owned())?.finish_request();
     result.map_err(map_ai_error)
 }
 
@@ -897,8 +902,8 @@ async fn complete_ai_prompt(
 fn cancel_ai_request(
     state: tauri::State<'_, Mutex<AppRuntime>>,
 ) -> Result<AiRequestStatus, String> {
-    let runtime = state.lock().map_err(|_| "runtime state is unavailable".to_owned())?;
-    let cancelled = runtime.ai.cancel_request();
+    let ai = state.lock().map_err(|_| "runtime state is unavailable".to_owned())?.ai.clone();
+    let cancelled = ai.lock().map_err(|_| "AI state is unavailable".to_owned())?.cancel_request();
     Ok(AiRequestStatus {
         cancelled,
         message: if cancelled {
@@ -907,6 +912,164 @@ fn cancel_ai_request(
             "No AI request is running.".to_owned()
         },
     })
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct TaskDraft {
+    name: String,
+    schedule: TaskSchedule,
+    action: TaskAction,
+    timezone: String,
+    next_due_at: Option<UtcTimestamp>,
+    enabled: bool,
+}
+
+fn task_repository(
+    state: &tauri::State<'_, Mutex<AppRuntime>>,
+) -> Result<wall_e_storage::SqliteRepositories, String> {
+    let runtime = state.lock().map_err(|_| "runtime state is unavailable".to_owned())?;
+    runtime
+        .scheduler
+        .as_ref()
+        .and_then(TaskScheduler::repository)
+        .ok_or_else(|| "protected task storage is not ready".to_owned())
+}
+
+fn task_scheduler(
+    state: &tauri::State<'_, Mutex<AppRuntime>>,
+) -> Result<TaskScheduler<wall_e_storage::SqliteRepositories, DesktopTaskExecutor>, String> {
+    state
+        .lock()
+        .map_err(|_| "runtime state is unavailable".to_owned())?
+        .scheduler
+        .clone()
+        .ok_or_else(|| "task scheduler is unavailable".to_owned())
+}
+
+fn scheduler_timestamp() -> Result<UtcTimestamp, String> {
+    let formatted = time::OffsetDateTime::now_utc()
+        .format(&time::format_description::well_known::Rfc3339)
+        .map_err(|_| "scheduler clock is unavailable".to_owned())?;
+    UtcTimestamp::parse(&formatted).map_err(|_| "scheduler clock is invalid".to_owned())
+}
+
+fn new_task_id() -> Result<TaskId, String> {
+    let mut bytes = [0_u8; 16];
+    getrandom::fill(&mut bytes).map_err(|_| "task identifier could not be generated".to_owned())?;
+    TaskId::new(format!("task-{}", hex::encode(bytes)))
+        .map_err(|_| "task identifier is invalid".to_owned())
+}
+
+#[tauri::command]
+async fn get_tasks(
+    state: tauri::State<'_, Mutex<AppRuntime>>,
+) -> Result<Vec<ScheduledTask>, String> {
+    task_repository(&state)?.list_tasks().await.map_err(map_task_port_error)
+}
+
+#[tauri::command]
+async fn create_task(
+    state: tauri::State<'_, Mutex<AppRuntime>>,
+    draft: TaskDraft,
+) -> Result<ScheduledTask, String> {
+    let now = scheduler_timestamp()?;
+    let timezone = TimeZoneId::new(draft.timezone)
+        .map_err(|_| "timezone must use Area/Location form".to_owned())?;
+    let next_due_at = draft.next_due_at.or_else(|| match &draft.schedule {
+        TaskSchedule::OneTime { at } => Some(at.clone()),
+        _ => None,
+    });
+    if draft.enabled && next_due_at.is_none() {
+        return Err("an enabled task requires its first execution time".to_owned());
+    }
+    let task = ScheduledTask {
+        id: new_task_id()?,
+        name: draft.name,
+        schedule: draft.schedule,
+        action: draft.action,
+        state: if draft.enabled {
+            ScheduledTaskState::Enabled
+        } else {
+            ScheduledTaskState::Disabled
+        },
+        timezone,
+        next_due_at,
+        revision: 0,
+        created_at: now.clone(),
+        updated_at: now,
+    };
+    task.validate().map_err(|error| error.to_string())?;
+    task_repository(&state)?.create_task(&task).await.map_err(map_task_port_error)?;
+    Ok(task)
+}
+
+#[tauri::command]
+async fn update_task(
+    state: tauri::State<'_, Mutex<AppRuntime>>,
+    mut task: ScheduledTask,
+) -> Result<ScheduledTask, String> {
+    let now = scheduler_timestamp()?;
+    task.updated_at = now;
+    task.validate().map_err(|error| error.to_string())?;
+    let expected_revision = task.revision;
+    task_repository(&state)?
+        .update_task(&task, expected_revision)
+        .await
+        .map_err(map_task_port_error)?;
+    task.revision = expected_revision.saturating_add(1);
+    Ok(task)
+}
+
+#[tauri::command]
+async fn set_task_state(
+    state: tauri::State<'_, Mutex<AppRuntime>>,
+    task_id: TaskId,
+    task_state: ScheduledTaskState,
+) -> Result<ScheduledTask, String> {
+    let now = scheduler_timestamp()?;
+    let repository = task_repository(&state)?;
+    repository.set_task_state(&task_id, task_state, &now).await.map_err(map_task_port_error)?;
+    repository
+        .list_tasks()
+        .await
+        .map_err(map_task_port_error)?
+        .into_iter()
+        .find(|task| task.id == task_id)
+        .ok_or_else(|| "task was not found after state update".to_owned())
+}
+
+#[tauri::command]
+async fn delete_task(
+    state: tauri::State<'_, Mutex<AppRuntime>>,
+    task_id: TaskId,
+) -> Result<(), String> {
+    task_repository(&state)?.delete_task(&task_id).await.map_err(map_task_port_error)
+}
+
+#[tauri::command]
+async fn get_task_history(
+    state: tauri::State<'_, Mutex<AppRuntime>>,
+    task_id: TaskId,
+) -> Result<Vec<TaskRunRecord>, String> {
+    task_repository(&state)?.list_task_runs(&task_id).await.map_err(map_task_port_error)
+}
+
+#[tauri::command]
+async fn run_task_now(
+    state: tauri::State<'_, Mutex<AppRuntime>>,
+    task_id: TaskId,
+) -> Result<bool, String> {
+    task_scheduler(&state)?.run_now(&task_id).await.map_err(map_task_port_error)
+}
+
+fn map_task_port_error(error: wall_e_core::PortError) -> String {
+    match error {
+        wall_e_core::PortError::NotFound => "task was not found".to_owned(),
+        wall_e_core::PortError::Conflict => "task changed or execution is not permitted".to_owned(),
+        wall_e_core::PortError::Transient => "protected task storage is not ready".to_owned(),
+        wall_e_core::PortError::Domain(error) => error.to_string(),
+        wall_e_core::PortError::Internal => "task storage operation failed".to_owned(),
+    }
 }
 
 fn map_ai_error(error: AiProviderError) -> String {
@@ -949,6 +1112,7 @@ fn map_credential_error(error: CredentialError) -> String {
 
 impl AppRuntime {
     fn new(
+        app: Option<AppHandle>,
         settings_path: PathBuf,
         storage_path: PathBuf,
         state: PersistedRuntimeState,
@@ -968,13 +1132,25 @@ impl AppRuntime {
             library_path,
             session_root,
         );
+        let mvp = Arc::new(Mutex::new(MvpState::default()));
+        let ai = Arc::new(Mutex::new(AiRuntime::new()));
+        let scheduler = app.map(|app| {
+            let executor = Arc::new(DesktopTaskExecutor::new(app, ai.clone(), mvp.clone()));
+            TaskScheduler::start(
+                runtime_handle,
+                storage.repositories(),
+                executor,
+                service.execution_gate(),
+            )
+        });
         let mut runtime = Self {
             service,
             background: None,
             storage: Some(storage),
             telegram: Some(telegram),
-            mvp: MvpState::default(),
-            ai: AiRuntime::new(),
+            mvp,
+            ai,
+            scheduler,
             settings_path,
             quitting: false,
         };
@@ -1056,7 +1232,7 @@ fn notify_state(app: &AppHandle, body: &'static str) {
 }
 
 fn graceful_exit(app: &AppHandle) {
-    let (background, telegram, storage) = {
+    let (background, telegram, storage, scheduler) = {
         let state = app.state::<Mutex<AppRuntime>>();
         let Ok(mut runtime) = state.lock() else { return };
         if runtime.quitting {
@@ -1064,9 +1240,17 @@ fn graceful_exit(app: &AppHandle) {
         }
         runtime.quitting = true;
         runtime.service.begin_shutdown();
-        (runtime.background.take(), runtime.telegram.take(), runtime.storage.take())
+        (
+            runtime.background.take(),
+            runtime.telegram.take(),
+            runtime.storage.take(),
+            runtime.scheduler.take(),
+        )
     };
     tauri::async_runtime::block_on(async move {
+        if let Some(scheduler) = scheduler {
+            scheduler.shutdown().await;
+        }
         if let Some(mut telegram) = telegram {
             telegram.shutdown().await;
         }
@@ -1314,6 +1498,7 @@ pub fn run() {
             let state = load_state(app.handle());
             let runtime_handle = tauri::async_runtime::handle();
             let app_runtime = AppRuntime::new(
+                Some(app.handle().clone()),
                 settings_path,
                 storage_path,
                 state,
@@ -1380,7 +1565,14 @@ pub fn run() {
             remove_ai_provider_key,
             test_ai_provider_connection,
             complete_ai_prompt,
-            cancel_ai_request
+            cancel_ai_request,
+            get_tasks,
+            create_task,
+            update_task,
+            set_task_state,
+            delete_task,
+            get_task_history,
+            run_task_now
         ])
         .build(tauri::generate_context!())
         .expect("error while building WALL-E")
@@ -1455,6 +1647,7 @@ mod tests {
         let executor = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
         let handle = executor.handle().clone();
         let mut runtime = AppRuntime::new(
+            None,
             PathBuf::from("/tmp/walle-runtime-startup-test.json"),
             PathBuf::from("/tmp/walle-runtime-startup-test.db"),
             PersistedRuntimeState::default(),

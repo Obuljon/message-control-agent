@@ -2,6 +2,10 @@ import { useEffect, useState } from "react";
 import { StatusCard } from "./components/StatusCard";
 import {
   deleteMaxCredential,
+  createTask,
+  deleteTask,
+  getTaskHistory,
+  getTasks,
   cancelAiRequest,
   cancelTelegramAuthorization,
   completeAiPrompt,
@@ -18,8 +22,10 @@ import {
   sendSyntheticMessage,
   logoutTelegramAccount,
   removeAiProviderKey,
+  runTaskNow,
   saveAiProviderSettings,
   setAutostart,
+  setTaskState,
   setRuntimeSettings,
   startTelegramAuthorization,
   startSyntheticTelegramAuthorization,
@@ -30,9 +36,15 @@ import {
   submitSyntheticTelegramPhone,
   testMaxConnection,
   testAiProviderConnection,
+  updateTask,
   updateRuntimeStatus,
   type AiProviderSettings,
   type AiResponse,
+  type ScheduledTask,
+  type TaskAction,
+  type TaskDraft,
+  type TaskRun,
+  type TaskSchedule,
   type MaxAccountStatus,
   type TelegramAuthState,
   type TelegramAuthorizationStatus,
@@ -128,6 +140,8 @@ function App() {
         <TelegramPanel status={telegramStatus} />
 
         <SyntheticTelegramPanel />
+
+        <TasksPanel />
 
         <AiProviderPanel />
 
@@ -523,6 +537,149 @@ function SyntheticTelegramPanel() {
       <p role="status" className="mt-4 text-sm text-amber-200">{message}</p>
     </section>
   );
+}
+
+function TasksPanel() {
+  const [tasks, setTasks] = useState<ScheduledTask[]>([]);
+  const [editing, setEditing] = useState<ScheduledTask | null>(null);
+  const [name, setName] = useState("Synthetic reminder");
+  const [scheduleType, setScheduleType] = useState<TaskSchedule["type"]>("one_time");
+  const [firstDue, setFirstDue] = useState(defaultTaskDateTime());
+  const [intervalSeconds, setIntervalSeconds] = useState("3600");
+  const [weekday, setWeekday] = useState("1");
+  const [localTime, setLocalTime] = useState("09:00");
+  const [actionType, setActionType] = useState<TaskAction["type"]>("notification");
+  const [title, setTitle] = useState("WALL-E task");
+  const [body, setBody] = useState("A scheduled synthetic reminder.");
+  const [prompt, setPrompt] = useState("Summarize this scheduled synthetic note.");
+  const [accountId, setAccountId] = useState("synthetic-demo");
+  const [chatId, setChatId] = useState("synthetic-demo-chat-1");
+  const [timezone, setTimezone] = useState(() => Intl.DateTimeFormat().resolvedOptions().timeZone || "Asia/Tashkent");
+  const [enabled, setEnabled] = useState(true);
+  const [message, setMessage] = useState("Loading tasks…");
+  const [history, setHistory] = useState<Record<string, TaskRun[]>>({});
+  const [busy, setBusy] = useState(false);
+
+  const refresh = () => {
+    void getTasks().then((next) => {
+      setTasks(next);
+      setMessage("Tasks are stored in protected local SQLite storage.");
+    }).catch(() => setMessage("Task storage is not ready yet; keep the desktop runtime running."));
+  };
+
+  useEffect(refresh, []);
+
+  const clearForm = () => {
+    setEditing(null);
+    setName("Synthetic reminder");
+    setScheduleType("one_time");
+    setFirstDue(defaultTaskDateTime());
+    setIntervalSeconds("3600");
+    setWeekday("1");
+    setLocalTime("09:00");
+    setActionType("notification");
+    setTitle("WALL-E task");
+    setBody("A scheduled synthetic reminder.");
+    setPrompt("Summarize this scheduled synthetic note.");
+    setEnabled(true);
+  };
+
+  const loadTask = (task: ScheduledTask) => {
+    setEditing(task);
+    setName(task.name);
+    setTimezone(task.timezone);
+    setEnabled(task.state === "enabled");
+    setScheduleType(task.schedule.type);
+    if (task.schedule.type === "one_time") setFirstDue(task.schedule.at.slice(0, 16));
+    if (task.schedule.type === "interval") setIntervalSeconds(String(task.schedule.seconds));
+    if (task.schedule.type === "weekly") setWeekday(String(task.schedule.weekday));
+    if (task.schedule.type === "daily" || task.schedule.type === "weekly") setLocalTime(`${String(task.schedule.hour).padStart(2, "0")}:${String(task.schedule.minute).padStart(2, "0")}`);
+    setFirstDue(task.next_due_at?.slice(0, 16) || defaultTaskDateTime());
+    setActionType(task.action.type);
+    if (task.action.type === "notification") { setTitle(task.action.title); setBody(task.action.body); }
+    if (task.action.type === "ai_prompt") setPrompt(task.action.prompt);
+    if (task.action.type === "synthetic_messenger") { setAccountId(task.action.account_id); setChatId(task.action.chat_id); setBody(task.action.body); }
+  };
+
+  const makeSchedule = (): TaskSchedule => {
+    if (scheduleType === "one_time") return { type: "one_time", at: new Date(firstDue).toISOString() };
+    if (scheduleType === "interval") return { type: "interval", seconds: Math.max(1, Number(intervalSeconds) || 1) };
+    const [hour, minute] = localTime.split(":").map(Number);
+    if (scheduleType === "daily") return { type: "daily", hour, minute };
+    return { type: "weekly", weekday: Number(weekday), hour, minute };
+  };
+
+  const makeAction = (): TaskAction => {
+    if (actionType === "notification") return { type: "notification", title, body };
+    if (actionType === "ai_prompt") return { type: "ai_prompt", prompt };
+    return { type: "synthetic_messenger", account_id: accountId, chat_id: chatId, body };
+  };
+
+  const save = () => {
+    const schedule = makeSchedule();
+    const draft: TaskDraft = { name, schedule, action: makeAction(), timezone, next_due_at: new Date(firstDue).toISOString(), enabled };
+    setBusy(true);
+    const request = editing ? updateTask({ ...editing, ...draft, state: enabled ? "enabled" : "disabled", next_due_at: draft.next_due_at }) : createTask(draft);
+    void request.then(() => { setMessage(editing ? "Task updated." : "Task created."); clearForm(); refresh(); }).catch((error: unknown) => setMessage(typeof error === "string" ? error : "Task could not be saved.")).finally(() => setBusy(false));
+  };
+
+  const toggle = (task: ScheduledTask) => {
+    void setTaskState(task.id, task.state === "enabled" ? "disabled" : "enabled").then(() => refresh()).catch(() => setMessage("Task state could not be changed."));
+  };
+
+  const run = (task: ScheduledTask) => {
+    setMessage(`Running ${task.name} now…`);
+    void runTaskNow(task.id).then((ran) => setMessage(ran ? "Task run completed; see execution history." : "Task was not available for execution.")).then(refresh).catch((error: unknown) => setMessage(typeof error === "string" ? error : "Task could not run."));
+  };
+
+  const showHistory = (task: ScheduledTask) => {
+    void getTaskHistory(task.id).then((runs) => setHistory({ ...history, [task.id]: runs })).catch(() => setMessage("Task history could not be loaded."));
+  };
+
+  return (
+    <section className="mt-6 rounded-2xl border border-slate-800 bg-slate-900/70 p-6">
+      <div className="flex flex-wrap items-start justify-between gap-4">
+        <div>
+          <p className="text-xs font-semibold uppercase tracking-[0.24em] text-cyan-300">Task scheduler</p>
+          <h2 className="mt-2 text-xl font-semibold text-white">Local automation tasks</h2>
+          <p className="mt-2 max-w-3xl text-sm leading-6 text-slate-400">Tasks persist in the protected database and run inside the existing background runtime. Missed recurring occurrences are skipped safely; unfinished runs are marked interrupted after restart.</p>
+        </div>
+        <button onClick={clearForm} className="rounded-lg border border-cyan-300/60 px-4 py-2 text-sm font-semibold text-cyan-100">New task</button>
+      </div>
+
+      <div className="mt-5 grid gap-3 md:grid-cols-2">
+        <input aria-label="Task name" value={name} onChange={(event) => setName(event.target.value)} placeholder="Task name" className={taskInputClass} />
+        <input aria-label="Task timezone" value={timezone} onChange={(event) => setTimezone(event.target.value)} placeholder="Asia/Tashkent" className={taskInputClass} />
+        <select aria-label="Schedule type" value={scheduleType} onChange={(event) => setScheduleType(event.target.value as TaskSchedule["type"])} className={taskInputClass}>
+          <option value="one_time">One-time</option><option value="interval">Recurring interval</option><option value="daily">Daily</option><option value="weekly">Weekly</option>
+        </select>
+        {scheduleType === "interval" ? <input aria-label="Interval seconds" type="number" min="1" value={intervalSeconds} onChange={(event) => setIntervalSeconds(event.target.value)} className={taskInputClass} /> : <input aria-label="First execution" type="datetime-local" value={firstDue} onChange={(event) => setFirstDue(event.target.value)} className={taskInputClass} />}
+        {(scheduleType === "daily" || scheduleType === "weekly") && <input aria-label="Local execution time" type="time" value={localTime} onChange={(event) => setLocalTime(event.target.value)} className={taskInputClass} />}
+        {scheduleType === "weekly" && <select aria-label="Weekday" value={weekday} onChange={(event) => setWeekday(event.target.value)} className={taskInputClass}><option value="1">Monday</option><option value="2">Tuesday</option><option value="3">Wednesday</option><option value="4">Thursday</option><option value="5">Friday</option><option value="6">Saturday</option><option value="7">Sunday</option></select>}
+        <select aria-label="Task action" value={actionType} onChange={(event) => setActionType(event.target.value as TaskAction["type"])} className={taskInputClass}><option value="notification">Desktop notification</option><option value="ai_prompt">Standalone AI prompt</option><option value="synthetic_messenger">Synthetic messenger action</option></select>
+        {actionType === "ai_prompt" ? <textarea aria-label="Task AI prompt" value={prompt} onChange={(event) => setPrompt(event.target.value)} rows={2} className={taskInputClass} /> : <textarea aria-label="Task body" value={body} onChange={(event) => setBody(event.target.value)} rows={2} className={taskInputClass} />}
+        {actionType === "notification" && <input aria-label="Notification title" value={title} onChange={(event) => setTitle(event.target.value)} placeholder="Notification title" className={taskInputClass} />}
+        {actionType === "synthetic_messenger" && <><input aria-label="Synthetic account" value={accountId} onChange={(event) => setAccountId(event.target.value)} placeholder="Synthetic account" className={taskInputClass} /><input aria-label="Synthetic chat" value={chatId} onChange={(event) => setChatId(event.target.value)} placeholder="Synthetic chat" className={taskInputClass} /></>}
+      </div>
+      <div className="mt-3 flex flex-wrap items-center gap-3"><label className="flex items-center gap-2 text-sm text-slate-200"><input type="checkbox" checked={enabled} onChange={(event) => setEnabled(event.target.checked)} /> Enabled</label><button disabled={busy || !name.trim()} onClick={save} className="rounded-lg bg-cyan-400 px-4 py-2 text-sm font-semibold text-slate-950 disabled:opacity-50">{busy ? "Saving…" : editing ? "Save changes" : "Create task"}</button>{editing && <button onClick={clearForm} className="rounded-lg border border-slate-700 px-4 py-2 text-sm text-slate-300">Cancel edit</button>}</div>
+
+      <div className="mt-5 space-y-3">
+        {tasks.length === 0 && <p className="rounded-lg border border-slate-800 bg-slate-950/60 p-4 text-sm text-slate-500">No tasks yet.</p>}
+        {tasks.map((task) => <div key={task.id} className="rounded-xl border border-slate-800 bg-slate-950/60 p-4"><div className="flex flex-wrap items-start justify-between gap-3"><div><p className="font-semibold text-white">{task.name}</p><p className="mt-1 text-xs text-slate-500">{task.state} · next {task.next_due_at ? formatTaskTime(task.next_due_at) : "not scheduled"} · {task.action.type.replaceAll("_", " ")}</p></div><div className="flex flex-wrap gap-2">{task.state !== "cancelled" && <button onClick={() => toggle(task)} className="text-xs text-cyan-200">{task.state === "enabled" ? "Disable" : "Enable"}</button>}<button onClick={() => run(task)} disabled={task.state !== "enabled"} className="text-xs text-emerald-200 disabled:opacity-40">Run now</button><button onClick={() => showHistory(task)} className="text-xs text-slate-300">History</button><button onClick={() => loadTask(task)} disabled={task.state === "cancelled"} className="text-xs text-amber-200 disabled:opacity-40">Edit</button>{task.state !== "cancelled" && <button onClick={() => void setTaskState(task.id, "cancelled").then(refresh)} className="text-xs text-amber-300">Cancel</button>}<button onClick={() => { if (window.confirm("Delete this task?")) void deleteTask(task.id).then(refresh); }} className="text-xs text-rose-300">Delete</button></div></div>{history[task.id] && <div className="mt-3 space-y-1 border-t border-slate-800 pt-3 text-xs text-slate-400">{history[task.id].length === 0 ? <p>No executions yet.</p> : history[task.id].map((run) => <p key={run.id}>{formatTaskTime(run.scheduled_at)} · {run.state}{run.error ? ` · ${run.error}` : ""}</p>)}</div>}</div>)}
+      </div>
+      <p role="status" className="mt-3 text-sm text-amber-200">{message}</p>
+    </section>
+  );
+}
+
+const taskInputClass = "rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white outline-none focus:border-cyan-300";
+
+function defaultTaskDateTime() {
+  return new Date(Date.now() + 60_000).toISOString().slice(0, 16);
+}
+
+function formatTaskTime(value: string) {
+  return new Date(value).toLocaleString();
 }
 
 function AiProviderPanel() {

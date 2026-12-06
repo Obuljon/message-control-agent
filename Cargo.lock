@@ -5354,6 +5354,7 @@ dependencies = [
 name = "wall-e-core"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
@@ -5365,6 +5366,7 @@ dependencies = [
 name = "wall-e-desktop"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
  "getrandom 0.3.4",
  "hex",
  "serde",
@@ -5375,6 +5377,7 @@ dependencies = [
  "tauri-plugin-notification",
  "tauri-plugin-single-instance",
  "tauri-plugin-window-state",
+ "time",
  "tokio",
  "tokio-util",
  "wall-e-adapter-ai",
@@ -5402,6 +5405,7 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror 2.0.21",
+ "time",
  "tokio",
  "tokio-util",
  "wall-e-core",
@@ -5412,6 +5416,7 @@ dependencies = [
 name = "wall-e-storage"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
  "getrandom 0.3.4",
  "hex",
  "libsqlite3-sys",

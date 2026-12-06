@@ -1,3 +1,8 @@
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
+
 use serde::{Deserialize, Serialize};
 use wall_e_core::RuntimeStatus;
 
@@ -31,6 +36,30 @@ pub struct RuntimeSettings {
     pub notifications_enabled: bool,
 }
 
+#[derive(Debug, Default)]
+pub struct AutomationGate {
+    paused: AtomicBool,
+    emergency_stop: AtomicBool,
+    shutting_down: AtomicBool,
+}
+
+impl AutomationGate {
+    pub fn permits_execution(&self) -> bool {
+        !self.paused.load(Ordering::Acquire)
+            && !self.emergency_stop.load(Ordering::Acquire)
+            && !self.shutting_down.load(Ordering::Acquire)
+    }
+
+    fn set_state(&self, state: RuntimeState) {
+        self.paused.store(state != RuntimeState::Running, Ordering::Release);
+        self.emergency_stop.store(state == RuntimeState::EmergencyStopped, Ordering::Release);
+        self.shutting_down.store(
+            state == RuntimeState::ShuttingDown || state == RuntimeState::Stopped,
+            Ordering::Release,
+        );
+    }
+}
+
 impl Default for RuntimeSettings {
     fn default() -> Self {
         Self { autostart_enabled: false, close_to_tray: true, notifications_enabled: true }
@@ -42,6 +71,7 @@ pub struct LifecycleController {
     state: RuntimeState,
     settings: RuntimeSettings,
     background_active: bool,
+    gate: Arc<AutomationGate>,
 }
 
 impl Default for LifecycleController {
@@ -50,6 +80,7 @@ impl Default for LifecycleController {
             state: RuntimeState::Running,
             settings: RuntimeSettings::default(),
             background_active: false,
+            gate: Arc::new(AutomationGate::default()),
         }
     }
 }
@@ -68,12 +99,17 @@ impl LifecycleController {
         self.background_active = active;
     }
 
+    pub fn execution_gate(&self) -> Arc<AutomationGate> {
+        self.gate.clone()
+    }
+
     pub fn pause(&mut self) -> Result<(), LifecycleError> {
         if self.state == RuntimeState::EmergencyStopped || self.state == RuntimeState::ShuttingDown
         {
             return Err(LifecycleError::Unavailable);
         }
         self.state = RuntimeState::Paused;
+        self.gate.set_state(self.state);
         Ok(())
     }
 
@@ -83,11 +119,13 @@ impl LifecycleController {
             return Err(LifecycleError::Unavailable);
         }
         self.state = RuntimeState::Running;
+        self.gate.set_state(self.state);
         Ok(())
     }
 
     pub fn emergency_stop(&mut self) {
         self.state = RuntimeState::EmergencyStopped;
+        self.gate.set_state(self.state);
     }
 
     pub fn reset_emergency_stop(&mut self) -> Result<(), LifecycleError> {
@@ -95,16 +133,19 @@ impl LifecycleController {
             return Err(LifecycleError::Unavailable);
         }
         self.state = RuntimeState::Paused;
+        self.gate.set_state(self.state);
         Ok(())
     }
 
     pub fn begin_shutdown(&mut self) {
         self.state = RuntimeState::ShuttingDown;
+        self.gate.set_state(self.state);
     }
 
     pub fn finish_shutdown(&mut self) {
         self.state = RuntimeState::Stopped;
         self.background_active = false;
+        self.gate.set_state(self.state);
     }
 
     pub fn status(&self) -> RuntimeStatus {
@@ -140,10 +181,16 @@ mod tests {
     #[test]
     fn emergency_stop_latches_until_explicit_reset() {
         let mut controller = LifecycleController::default();
+        let gate = controller.execution_gate();
+        assert!(gate.permits_execution());
         controller.emergency_stop();
+        assert!(!gate.permits_execution());
         assert!(controller.resume().is_err());
         controller.reset_emergency_stop().unwrap();
         assert_eq!(controller.state(), RuntimeState::Paused);
+        assert!(!gate.permits_execution());
+        controller.resume().unwrap();
+        assert!(gate.permits_execution());
     }
 
     #[test]

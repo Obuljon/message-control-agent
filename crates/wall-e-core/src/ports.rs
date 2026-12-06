@@ -3,6 +3,7 @@ use crate::events::{EventDisposition, InboundEvent, SyncCursor};
 use crate::ids::{AccountId, ChatId};
 use crate::models::{Account, AuditEvent, Chat, OutboxItem, UnifiedMessage};
 use crate::policy::{ChatPolicy, TargetScope};
+pub use crate::scheduler::TaskRepository;
 use crate::value_objects::UtcTimestamp;
 
 #[allow(async_fn_in_trait)]
