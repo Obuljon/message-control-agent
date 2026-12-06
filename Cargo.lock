@@ -5296,6 +5296,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "wall-e-adapter-telegram"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "time",
+ "tokio",
+ "wall-e-core",
+ "wall-e-platform",
+ "wall-e-runtime",
+]
+
+[[package]]
 name = "wall-e-core"
 version = "0.1.0"
 dependencies = [

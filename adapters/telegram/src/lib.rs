@@ -1,0 +1,610 @@
+//! Telegram adapter contracts with an injected, mock-first transport.
+//!
+//! The production transport is intentionally not included in this crate yet.
+//! A future implementation will wrap the official TDLib JSON C interface
+//! behind [`TelegramTransport`]. Keeping that boundary here prevents TDLib,
+//! credentials and account-specific protocol details from leaking into the
+//! runtime or desktop layers.
+
+use std::sync::{Arc, Mutex};
+
+use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use thiserror::Error;
+use time::{OffsetDateTime, format_description::well_known::Rfc3339};
+use wall_e_core::events::{InboundEvent, SyncCursor};
+use wall_e_core::ids::{AccountId, Cursor, RemoteId, StreamId};
+use wall_e_core::models::{ChatKind, Platform, RemoteTarget};
+use wall_e_core::value_objects::{DisplayName, MessageBody, UtcTimestamp};
+use wall_e_core::{CredentialKey, CredentialStore, SecretValue};
+use wall_e_runtime::{
+    AdapterCapabilities, AdapterError, AuthorizedSend, ConnectionState, IncomingUpdate,
+    MessengerAdapter, SendReceipt,
+};
+
+const MAX_TELEGRAM_TEXT_CHARS: usize = 4_096;
+const TELEGRAM_UPDATE_STREAM: &str = "telegram:updates";
+
+/// TDLib authorization states relevant to the adapter boundary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TelegramAuthState {
+    WaitTdlibParameters,
+    WaitPhoneNumber,
+    WaitCode,
+    WaitPassword,
+    Ready,
+    LoggingOut,
+    Closed,
+    Failed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TelegramAccountSettings {
+    pub api_id: i32,
+}
+
+impl TelegramAccountSettings {
+    pub fn validate(self) -> Result<Self, TelegramTransportError> {
+        if self.api_id <= 0 {
+            return Err(TelegramTransportError::InvalidResponse);
+        }
+        Ok(self)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TelegramChat {
+    pub remote_chat_id: RemoteId,
+    pub title: DisplayName,
+    pub kind: ChatKind,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TelegramMessage {
+    pub message_id: RemoteId,
+    pub chat_id: RemoteId,
+    pub sender_id: RemoteId,
+    pub text: MessageBody,
+    pub timestamp_ms: i64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TelegramUpdatePage {
+    pub messages: Vec<TelegramMessage>,
+    pub cursor: Option<String>,
+}
+
+#[derive(Debug, Error, Clone, PartialEq, Eq)]
+pub enum TelegramTransportError {
+    #[error("Telegram authorization is required")]
+    AuthRequired,
+    #[error("Telegram authorization state is {0:?}")]
+    AuthorizationState(TelegramAuthState),
+    #[error("Telegram request was rate limited")]
+    FloodWait { retry_after_seconds: u64 },
+    #[error("Telegram permission was denied")]
+    PermissionDenied,
+    #[error("Telegram request timed out")]
+    Timeout,
+    #[error("Telegram network request failed")]
+    Network,
+    #[error("Telegram response was invalid")]
+    InvalidResponse,
+    #[error("Telegram delivery outcome is unknown")]
+    UnknownDelivery,
+    #[error("Telegram operation was cancelled")]
+    Cancelled,
+    #[error("Telegram operation is unsupported by this transport")]
+    Unsupported,
+}
+
+/// Transport boundary for official TDLib or a deterministic synthetic test
+/// implementation. Secret values are borrowed and never returned by the
+/// contract.
+#[async_trait]
+pub trait TelegramTransport: Send + Sync {
+    async fn initialize(
+        &self,
+        account_id: &AccountId,
+        settings: TelegramAccountSettings,
+        api_hash: &SecretValue,
+        database_key: &SecretValue,
+    ) -> Result<TelegramAuthState, TelegramTransportError>;
+
+    async fn disconnect(&self, account_id: &AccountId) -> Result<(), TelegramTransportError>;
+
+    async fn poll_updates(
+        &self,
+        account_id: &AccountId,
+        cursor: Option<&Cursor>,
+    ) -> Result<TelegramUpdatePage, TelegramTransportError>;
+
+    async fn list_chats(
+        &self,
+        account_id: &AccountId,
+    ) -> Result<Vec<TelegramChat>, TelegramTransportError>;
+
+    async fn send_text(
+        &self,
+        account_id: &AccountId,
+        target: &RemoteTarget,
+        text: &str,
+    ) -> Result<(), TelegramTransportError>;
+}
+
+/// Generic Telegram adapter. The adapter owns credential lookup and
+/// normalization; transport implementations own protocol details.
+pub struct TelegramAdapter<S, T> {
+    credentials: Arc<S>,
+    transport: Arc<T>,
+    settings: TelegramAccountSettings,
+}
+
+impl<S, T> TelegramAdapter<S, T> {
+    pub fn new(credentials: Arc<S>, transport: Arc<T>, settings: TelegramAccountSettings) -> Self {
+        Self { credentials, transport, settings }
+    }
+
+    pub fn capabilities() -> AdapterCapabilities {
+        AdapterCapabilities { receive_updates: true, send_text: true, list_chats: true }
+    }
+}
+
+impl<S, T> TelegramAdapter<S, T>
+where
+    S: CredentialStore,
+    T: TelegramTransport,
+{
+    fn credential_key(account_id: &AccountId, kind: &str) -> Result<CredentialKey, AdapterError> {
+        CredentialKey::new(format!("telegram:account:{account_id}:{kind}"))
+            .map_err(|_| AdapterError::AuthRequired)
+    }
+
+    fn credentials(
+        &self,
+        account_id: &AccountId,
+    ) -> Result<(SecretValue, SecretValue), AdapterError> {
+        let api_hash_key = Self::credential_key(account_id, "api_hash")?;
+        let database_key = Self::credential_key(account_id, "tdlib_key")?;
+        let api_hash = self.credentials.retrieve(&api_hash_key).map_err(map_credential_error)?;
+        let database_key =
+            self.credentials.retrieve(&database_key).map_err(map_credential_error)?;
+        Ok((api_hash, database_key))
+    }
+
+    pub async fn list_chats(
+        &self,
+        account_id: &AccountId,
+    ) -> Result<Vec<TelegramChat>, AdapterError> {
+        self.credentials(account_id)?;
+        self.transport.list_chats(account_id).await.map_err(map_transport_error)
+    }
+}
+
+#[async_trait]
+impl<S, T> MessengerAdapter for TelegramAdapter<S, T>
+where
+    S: CredentialStore + 'static,
+    T: TelegramTransport + 'static,
+{
+    fn platform(&self) -> Platform {
+        Platform::Telegram
+    }
+
+    fn capabilities(&self) -> AdapterCapabilities {
+        Self::capabilities()
+    }
+
+    async fn connect(&self, account_id: &AccountId) -> Result<ConnectionState, AdapterError> {
+        let settings = self.settings.validate().map_err(map_transport_error)?;
+        let (api_hash, database_key) = self.credentials(account_id)?;
+        let state = self
+            .transport
+            .initialize(account_id, settings, &api_hash, &database_key)
+            .await
+            .map_err(map_transport_error)?;
+        match state {
+            TelegramAuthState::Ready => Ok(ConnectionState::Connected),
+            TelegramAuthState::WaitTdlibParameters
+            | TelegramAuthState::WaitPhoneNumber
+            | TelegramAuthState::WaitCode
+            | TelegramAuthState::WaitPassword => Ok(ConnectionState::AuthRequired),
+            TelegramAuthState::LoggingOut
+            | TelegramAuthState::Closed
+            | TelegramAuthState::Failed => Err(AdapterError::Failure),
+        }
+    }
+
+    async fn disconnect(&self, account_id: &AccountId) -> Result<(), AdapterError> {
+        self.credentials(account_id)?;
+        self.transport.disconnect(account_id).await.map_err(map_transport_error)
+    }
+
+    async fn poll_updates(
+        &self,
+        account_id: &AccountId,
+        cursor: Option<&Cursor>,
+    ) -> Result<Vec<IncomingUpdate>, AdapterError> {
+        self.credentials(account_id)?;
+        let page =
+            self.transport.poll_updates(account_id, cursor).await.map_err(map_transport_error)?;
+        normalize_updates(account_id, page)
+    }
+
+    async fn send_text(&self, request: &AuthorizedSend) -> Result<SendReceipt, AdapterError> {
+        let body = request.body.as_str();
+        if body.chars().count() > MAX_TELEGRAM_TEXT_CHARS {
+            return Err(AdapterError::InvalidResponse);
+        }
+        self.credentials(&request.account_id)?;
+        self.transport
+            .send_text(&request.account_id, &request.remote_target, body)
+            .await
+            .map_err(map_send_error)
+            .map(|()| SendReceipt::Accepted)
+    }
+}
+
+fn normalize_updates(
+    account_id: &AccountId,
+    page: TelegramUpdatePage,
+) -> Result<Vec<IncomingUpdate>, AdapterError> {
+    let received_at = UtcTimestamp::parse(
+        &OffsetDateTime::now_utc().format(&Rfc3339).map_err(|_| AdapterError::InvalidResponse)?,
+    )
+    .map_err(|_| AdapterError::InvalidResponse)?;
+    let next_cursor = page
+        .cursor
+        .map(|value| {
+            Ok(SyncCursor {
+                account_id: account_id.clone(),
+                stream: StreamId::new(TELEGRAM_UPDATE_STREAM)
+                    .map_err(|_| AdapterError::InvalidResponse)?,
+                cursor: Cursor::new(value).map_err(|_| AdapterError::InvalidResponse)?,
+                updated_at: received_at.clone(),
+            })
+        })
+        .transpose()?;
+
+    page.messages
+        .into_iter()
+        .map(|message| {
+            if message.timestamp_ms < 0 {
+                return Err(AdapterError::InvalidResponse);
+            }
+            let remote_event_id = RemoteId::new(format!(
+                "telegram:message:{}:{}",
+                message.chat_id, message.message_id
+            ))
+            .map_err(|_| AdapterError::InvalidResponse)?;
+            let normalized_payload = json!({
+                "kind": "message",
+                "message_id": message.message_id.as_str(),
+                "chat_id": message.chat_id.as_str(),
+                "sender_id": message.sender_id.as_str(),
+                "text": message.text.as_str(),
+                "timestamp_ms": message.timestamp_ms,
+            });
+            Ok(IncomingUpdate {
+                event: InboundEvent {
+                    account_id: account_id.clone(),
+                    remote_event_id,
+                    normalized_payload,
+                    received_at: received_at.clone(),
+                },
+                message: None,
+                cursor: next_cursor.clone(),
+            })
+        })
+        .collect()
+}
+
+fn map_credential_error(error: wall_e_core::CredentialError) -> AdapterError {
+    match error {
+        wall_e_core::CredentialError::NotFound => AdapterError::AuthRequired,
+        wall_e_core::CredentialError::Unavailable => AdapterError::Failure,
+        _ => AdapterError::AuthRequired,
+    }
+}
+
+fn map_transport_error(error: TelegramTransportError) -> AdapterError {
+    match error {
+        TelegramTransportError::AuthRequired
+        | TelegramTransportError::AuthorizationState(
+            TelegramAuthState::WaitTdlibParameters
+            | TelegramAuthState::WaitPhoneNumber
+            | TelegramAuthState::WaitCode
+            | TelegramAuthState::WaitPassword,
+        ) => AdapterError::AuthRequired,
+        TelegramTransportError::FloodWait { retry_after_seconds } => {
+            AdapterError::RateLimited { retry_after_seconds: Some(retry_after_seconds) }
+        }
+        TelegramTransportError::PermissionDenied => AdapterError::PermissionDenied,
+        TelegramTransportError::Timeout | TelegramTransportError::Network => AdapterError::Network,
+        TelegramTransportError::InvalidResponse => AdapterError::InvalidResponse,
+        TelegramTransportError::UnknownDelivery => AdapterError::UnknownDelivery,
+        TelegramTransportError::Cancelled => AdapterError::Cancelled,
+        TelegramTransportError::AuthorizationState(_) | TelegramTransportError::Unsupported => {
+            AdapterError::Failure
+        }
+    }
+}
+
+fn map_send_error(error: TelegramTransportError) -> AdapterError {
+    match error {
+        TelegramTransportError::Timeout
+        | TelegramTransportError::Network
+        | TelegramTransportError::UnknownDelivery => AdapterError::UnknownDelivery,
+        other => map_transport_error(other),
+    }
+}
+
+/// A deterministic transport for contract tests and local development. It
+/// never opens a network connection and ignores secret contents.
+pub struct MockTelegramTransport {
+    auth_state: Mutex<TelegramAuthState>,
+    update_page: Mutex<TelegramUpdatePage>,
+    chats: Mutex<Vec<TelegramChat>>,
+    send_error: Mutex<Option<TelegramTransportError>>,
+    sent: Mutex<Vec<(AccountId, RemoteTarget, String)>>,
+}
+
+impl Default for MockTelegramTransport {
+    fn default() -> Self {
+        Self {
+            auth_state: Mutex::new(TelegramAuthState::WaitPhoneNumber),
+            update_page: Mutex::new(TelegramUpdatePage::default()),
+            chats: Mutex::new(Vec::new()),
+            send_error: Mutex::new(None),
+            sent: Mutex::new(Vec::new()),
+        }
+    }
+}
+
+impl MockTelegramTransport {
+    pub fn new(auth_state: TelegramAuthState) -> Self {
+        Self { auth_state: Mutex::new(auth_state), ..Self::default() }
+    }
+
+    pub fn set_auth_state(&self, state: TelegramAuthState) {
+        *self.auth_state.lock().expect("mock Telegram auth lock is not poisoned") = state;
+    }
+
+    pub fn set_update_page(&self, page: TelegramUpdatePage) {
+        *self.update_page.lock().expect("mock Telegram update lock is not poisoned") = page;
+    }
+
+    pub fn set_chats(&self, chats: Vec<TelegramChat>) {
+        *self.chats.lock().expect("mock Telegram chat lock is not poisoned") = chats;
+    }
+
+    pub fn set_send_error(&self, error: Option<TelegramTransportError>) {
+        *self.send_error.lock().expect("mock Telegram send lock is not poisoned") = error;
+    }
+
+    pub fn sent(&self) -> Vec<(AccountId, RemoteTarget, String)> {
+        self.sent.lock().expect("mock Telegram sent lock is not poisoned").clone()
+    }
+}
+
+#[async_trait]
+impl TelegramTransport for MockTelegramTransport {
+    async fn initialize(
+        &self,
+        _account_id: &AccountId,
+        _settings: TelegramAccountSettings,
+        _api_hash: &SecretValue,
+        _database_key: &SecretValue,
+    ) -> Result<TelegramAuthState, TelegramTransportError> {
+        Ok(*self.auth_state.lock().expect("mock Telegram auth lock is not poisoned"))
+    }
+
+    async fn disconnect(&self, _account_id: &AccountId) -> Result<(), TelegramTransportError> {
+        Ok(())
+    }
+
+    async fn poll_updates(
+        &self,
+        _account_id: &AccountId,
+        _cursor: Option<&Cursor>,
+    ) -> Result<TelegramUpdatePage, TelegramTransportError> {
+        Ok(self.update_page.lock().expect("mock Telegram update lock is not poisoned").clone())
+    }
+
+    async fn list_chats(
+        &self,
+        _account_id: &AccountId,
+    ) -> Result<Vec<TelegramChat>, TelegramTransportError> {
+        Ok(self.chats.lock().expect("mock Telegram chat lock is not poisoned").clone())
+    }
+
+    async fn send_text(
+        &self,
+        account_id: &AccountId,
+        target: &RemoteTarget,
+        text: &str,
+    ) -> Result<(), TelegramTransportError> {
+        if let Some(error) =
+            self.send_error.lock().expect("mock Telegram send lock is not poisoned").clone()
+        {
+            return Err(error);
+        }
+        self.sent.lock().expect("mock Telegram sent lock is not poisoned").push((
+            account_id.clone(),
+            target.clone(),
+            text.to_owned(),
+        ));
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wall_e_core::ids::{ChatId, IdentityId, OutboxId};
+    use wall_e_core::models::OutboxItem;
+    use wall_e_core::policy::{AutomationOperation, PermissionRequest, TargetScope};
+    use wall_e_core::value_objects::UtcTimestamp;
+    use wall_e_platform::MockCredentialStore;
+
+    fn account(value: &str) -> AccountId {
+        AccountId::new(value).unwrap()
+    }
+
+    fn adapter(
+        store: Arc<MockCredentialStore>,
+        transport: Arc<MockTelegramTransport>,
+    ) -> TelegramAdapter<MockCredentialStore, MockTelegramTransport> {
+        TelegramAdapter::new(store, transport, TelegramAccountSettings { api_id: 12345 })
+    }
+
+    fn store_credentials(store: &MockCredentialStore, account_id: &AccountId) {
+        for (kind, value) in [("api_hash", "synthetic-api-hash"), ("tdlib_key", "synthetic-db-key")]
+        {
+            let key = CredentialKey::new(format!("telegram:account:{account_id}:{kind}")).unwrap();
+            store.create(&key, &SecretValue::new(value).unwrap()).unwrap();
+        }
+    }
+
+    fn send_request(account_id: AccountId) -> AuthorizedSend {
+        AuthorizedSend {
+            account_id: account_id.clone(),
+            chat_id: ChatId::new("chat-1").unwrap(),
+            recipient_id: IdentityId::new("identity-1").unwrap(),
+            remote_target: RemoteTarget::Chat(RemoteId::new("telegram-chat-42").unwrap()),
+            body: MessageBody::new("synthetic message").unwrap(),
+            outbox: OutboxItem {
+                id: OutboxId::new("outbox-1").unwrap(),
+                account_id: account_id.clone(),
+                chat_id: ChatId::new("chat-1").unwrap(),
+                idempotency_key: "synthetic-key".to_owned(),
+                payload: json!({}),
+                state: "pending".to_owned(),
+                attempts: 0,
+                available_at: UtcTimestamp::parse("2026-12-06T00:00:00Z").unwrap(),
+                created_at: UtcTimestamp::parse("2026-12-06T00:00:00Z").unwrap(),
+            },
+            permission: PermissionRequest {
+                target: TargetScope {
+                    account_id,
+                    chat_id: ChatId::new("chat-1").unwrap(),
+                    recipient_id: IdentityId::new("identity-1").unwrap(),
+                },
+                operation: AutomationOperation::AutomatedSend,
+                expected_generation: 0,
+                platform_capability: true,
+            },
+        }
+    }
+
+    #[tokio::test]
+    async fn missing_or_partial_credentials_fail_closed() {
+        let store = Arc::new(MockCredentialStore::new());
+        let transport = Arc::new(MockTelegramTransport::new(TelegramAuthState::Ready));
+        let adapter = adapter(store.clone(), transport);
+        assert_eq!(adapter.connect(&account("telegram-a")).await, Err(AdapterError::AuthRequired));
+
+        let key = CredentialKey::new("telegram:account:telegram-a:api_hash").unwrap();
+        store.create(&key, &SecretValue::new("synthetic-api-hash").unwrap()).unwrap();
+        assert_eq!(adapter.connect(&account("telegram-a")).await, Err(AdapterError::AuthRequired));
+    }
+
+    #[tokio::test]
+    async fn authorization_is_not_connected_until_ready() {
+        let store = Arc::new(MockCredentialStore::new());
+        let account_id = account("telegram-a");
+        store_credentials(&store, &account_id);
+        let transport = Arc::new(MockTelegramTransport::new(TelegramAuthState::WaitCode));
+        let adapter = adapter(store, transport.clone());
+        assert_eq!(adapter.connect(&account_id).await, Ok(ConnectionState::AuthRequired));
+        transport.set_auth_state(TelegramAuthState::Ready);
+        assert_eq!(adapter.connect(&account_id).await, Ok(ConnectionState::Connected));
+    }
+
+    #[tokio::test]
+    async fn incoming_messages_are_normalized_with_account_bound_ids_and_cursor() {
+        let store = Arc::new(MockCredentialStore::new());
+        let account_id = account("telegram-a");
+        store_credentials(&store, &account_id);
+        let transport = Arc::new(MockTelegramTransport::new(TelegramAuthState::Ready));
+        transport.set_update_page(TelegramUpdatePage {
+            messages: vec![TelegramMessage {
+                message_id: RemoteId::new("message-7").unwrap(),
+                chat_id: RemoteId::new("chat-42").unwrap(),
+                sender_id: RemoteId::new("user-9").unwrap(),
+                text: MessageBody::new("synthetic hello").unwrap(),
+                timestamp_ms: 1_700_000_000_000,
+            }],
+            cursor: Some("cursor-7".to_owned()),
+        });
+        let updates = adapter(store, transport).poll_updates(&account_id, None).await.unwrap();
+        assert_eq!(updates.len(), 1);
+        assert_eq!(updates[0].event.account_id, account_id);
+        assert_eq!(updates[0].event.remote_event_id.as_str(), "telegram:message:chat-42:message-7");
+        assert_eq!(updates[0].event.normalized_payload["text"], "synthetic hello");
+        assert_eq!(updates[0].cursor.as_ref().unwrap().cursor.as_str(), "cursor-7");
+    }
+
+    #[tokio::test]
+    async fn outgoing_send_preserves_explicit_target_and_account_isolation() {
+        let store = Arc::new(MockCredentialStore::new());
+        let account_id = account("telegram-a");
+        store_credentials(&store, &account_id);
+        let transport = Arc::new(MockTelegramTransport::new(TelegramAuthState::Ready));
+        let adapter = adapter(store, transport.clone());
+        assert_eq!(
+            adapter.send_text(&send_request(account_id.clone())).await,
+            Ok(SendReceipt::Accepted)
+        );
+        assert_eq!(transport.sent()[0].0, account_id);
+        assert_eq!(
+            transport.sent()[0].1,
+            RemoteTarget::Chat(RemoteId::new("telegram-chat-42").unwrap())
+        );
+        assert_eq!(
+            adapter.send_text(&send_request(account("telegram-b"))).await,
+            Err(AdapterError::AuthRequired)
+        );
+    }
+
+    #[tokio::test]
+    async fn flood_wait_and_ambiguous_delivery_are_mapped_conservatively() {
+        let store = Arc::new(MockCredentialStore::new());
+        let account_id = account("telegram-a");
+        store_credentials(&store, &account_id);
+        let transport = Arc::new(MockTelegramTransport::new(TelegramAuthState::Ready));
+        let adapter = adapter(store, transport.clone());
+        transport
+            .set_send_error(Some(TelegramTransportError::FloodWait { retry_after_seconds: 12 }));
+        assert_eq!(
+            adapter.send_text(&send_request(account_id.clone())).await,
+            Err(AdapterError::RateLimited { retry_after_seconds: Some(12) })
+        );
+        transport.set_send_error(Some(TelegramTransportError::Timeout));
+        assert_eq!(
+            adapter.send_text(&send_request(account_id)).await,
+            Err(AdapterError::UnknownDelivery)
+        );
+    }
+
+    #[test]
+    fn capabilities_are_explicit_and_invalid_api_ids_fail_closed() {
+        assert_eq!(
+            TelegramAdapter::<MockCredentialStore, MockTelegramTransport>::capabilities(),
+            AdapterCapabilities { receive_updates: true, send_text: true, list_chats: true }
+        );
+        assert_eq!(
+            TelegramAccountSettings { api_id: 0 }.validate(),
+            Err(TelegramTransportError::InvalidResponse)
+        );
+    }
+
+    #[test]
+    fn secret_values_are_not_present_in_debuggable_transport_state() {
+        let secret = SecretValue::new("synthetic-secret").unwrap();
+        assert_eq!(format!("{secret:?}"), "SecretValue(REDACTED)");
+        assert!(!format!("{secret:?}").contains("synthetic-secret"));
+    }
+}

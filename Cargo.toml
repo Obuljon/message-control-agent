@@ -6,6 +6,7 @@ members = [
     "crates/wall-e-storage",
     "crates/wall-e-platform",
     "adapters/max",
+    "adapters/telegram",
 ]
 resolver = "2"
 
