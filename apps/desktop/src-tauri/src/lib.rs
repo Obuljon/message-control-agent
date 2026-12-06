@@ -44,6 +44,8 @@ struct AppRuntime {
     background: Option<BackgroundRuntime>,
     storage: Option<ProtectedStorageRuntime>,
     telegram: Option<TelegramLifecycle>,
+    telegram_application_config: Option<TelegramApplicationConfig>,
+    telegram_application_config_state: TelegramApplicationConfigState,
     mvp: Arc<Mutex<MvpState>>,
     ai: Arc<Mutex<AiRuntime>>,
     scheduler: Option<TaskScheduler<wall_e_storage::SqliteRepositories, DesktopTaskExecutor>>,
@@ -221,6 +223,83 @@ enum TelegramStorageState {
     Unavailable,
 }
 
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+enum TelegramApplicationConfigState {
+    Available,
+    Missing,
+    Invalid,
+}
+
+#[derive(Clone)]
+struct TelegramApplicationConfig {
+    api_id: i32,
+    api_hash: SecretValue,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TelegramApplicationConfigError {
+    MissingApiId,
+    MissingApiHash,
+    InvalidApiId,
+    InvalidApiHash,
+}
+
+impl TelegramApplicationConfig {
+    fn load() -> Result<Self, TelegramApplicationConfigError> {
+        #[cfg(test)]
+        {
+            Self::from_values("12345", "synthetic-api-hash")
+        }
+
+        #[cfg(not(test))]
+        {
+            let _ = dotenvy::dotenv();
+            let api_id = std::env::var("TG_API_ID")
+                .map_err(|_| TelegramApplicationConfigError::MissingApiId)?;
+            let api_hash = std::env::var("TG_API_HASH")
+                .map_err(|_| TelegramApplicationConfigError::MissingApiHash)?;
+            Self::from_values(&api_id, &api_hash)
+        }
+    }
+
+    fn from_values(api_id: &str, api_hash: &str) -> Result<Self, TelegramApplicationConfigError> {
+        let api_id = api_id
+            .trim()
+            .parse::<i32>()
+            .map_err(|_| TelegramApplicationConfigError::InvalidApiId)?;
+        if api_id <= 0 {
+            return Err(TelegramApplicationConfigError::InvalidApiId);
+        }
+        let api_hash = api_hash.trim();
+        if api_hash.is_empty() || api_hash.chars().count() > 256 {
+            return Err(TelegramApplicationConfigError::InvalidApiHash);
+        }
+        let api_hash = SecretValue::new(api_hash.to_owned())
+            .map_err(|_| TelegramApplicationConfigError::InvalidApiHash)?;
+        Ok(Self { api_id, api_hash })
+    }
+}
+
+fn telegram_application_config_state(
+    config: &Option<TelegramApplicationConfig>,
+    error: Option<TelegramApplicationConfigError>,
+) -> TelegramApplicationConfigState {
+    if config.is_some() {
+        TelegramApplicationConfigState::Available
+    } else if matches!(
+        error,
+        Some(
+            TelegramApplicationConfigError::InvalidApiId
+                | TelegramApplicationConfigError::InvalidApiHash
+        )
+    ) {
+        TelegramApplicationConfigState::Invalid
+    } else {
+        TelegramApplicationConfigState::Missing
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 struct TelegramStatus {
     integration: &'static str,
@@ -229,6 +308,7 @@ struct TelegramStatus {
     tdlib_version: Option<String>,
     credential_vault: TelegramVaultState,
     protected_storage: TelegramStorageState,
+    application_config: TelegramApplicationConfigState,
     security_ready: bool,
     state: TelegramConnectionState,
     authorization: TelegramAuthorizationState,
@@ -335,10 +415,12 @@ fn get_telegram_status(state: tauri::State<'_, Mutex<AppRuntime>>) -> TelegramSt
         }
     };
     let authorization_enabled = telegram_authorization_enabled();
+    let application_config = runtime.telegram_application_config_state.clone();
     let authorization_blocked_reason = telegram_authorization_blocked_reason(
         &snapshot,
         &protected_storage,
         &credential_vault,
+        &application_config,
         authorization_enabled,
     );
     let authorization_ready = authorization_blocked_reason.is_none();
@@ -361,6 +443,7 @@ fn get_telegram_status(state: tauri::State<'_, Mutex<AppRuntime>>) -> TelegramSt
         tdlib_version: snapshot.tdlib_version,
         credential_vault,
         protected_storage,
+        application_config,
         security_ready,
         state: snapshot.state,
         authorization,
@@ -407,6 +490,7 @@ fn telegram_authorization_blocked_reason(
     snapshot: &telegram_lifecycle::TelegramLifecycleSnapshot,
     protected_storage: &TelegramStorageState,
     credential_vault: &TelegramVaultState,
+    application_config: &TelegramApplicationConfigState,
     authorization_enabled: bool,
 ) -> Option<String> {
     if !cfg!(debug_assertions) {
@@ -420,6 +504,21 @@ fn telegram_authorization_blocked_reason(
             "Live Telegram authorization is disabled. A separately approved debug test must set WALLE_ENABLE_TELEGRAM_AUTHORIZATION=1; TDLib readiness alone does not enable account authorization."
                 .to_owned(),
         );
+    }
+    match application_config {
+        TelegramApplicationConfigState::Missing => {
+            return Some(
+                "Telegram application configuration is missing. Set TG_API_ID and TG_API_HASH in the repository-root .env file, then restart WALL-E."
+                    .to_owned(),
+            );
+        }
+        TelegramApplicationConfigState::Invalid => {
+            return Some(
+                "Telegram application configuration is invalid. TG_API_ID must be positive and TG_API_HASH must be non-empty."
+                    .to_owned(),
+            );
+        }
+        TelegramApplicationConfigState::Available => {}
     }
     if !matches!(protected_storage, TelegramStorageState::Available) {
         return Some(
@@ -469,20 +568,6 @@ fn telegram_authorization_handle(
         .ok_or_else(|| "Telegram runtime is unavailable".to_owned())
 }
 
-fn save_telegram_credential(
-    store: &OsCredentialStore,
-    key: &CredentialKey,
-    value: &SecretValue,
-) -> Result<(), String> {
-    match store.create(key, value) {
-        Ok(()) => Ok(()),
-        Err(CredentialError::AlreadyExists) => {
-            store.replace(key, value).map_err(map_telegram_credential_error)
-        }
-        Err(error) => Err(map_telegram_credential_error(error)),
-    }
-}
-
 fn load_or_create_telegram_database_key(
     store: &OsCredentialStore,
     key: &CredentialKey,
@@ -508,9 +593,7 @@ fn map_telegram_credential_error(error: CredentialError) -> String {
         CredentialError::InvalidKey | CredentialError::InvalidSecret => {
             "the Telegram credential is invalid"
         }
-        CredentialError::NotFound => {
-            "the Telegram API hash is not configured in the native credential vault; enter the owner-provided API hash in Developer Tools"
-        }
+        CredentialError::NotFound => "the Telegram credential was not found",
         CredentialError::AlreadyExists | CredentialError::OperationFailed => {
             "the Telegram credential could not be stored"
         }
@@ -639,8 +722,6 @@ async fn get_telegram_authorization_status(
 async fn start_telegram_authorization(
     state: tauri::State<'_, Mutex<AppRuntime>>,
     account_id: String,
-    api_id: i32,
-    api_hash: String,
 ) -> Result<TelegramAuthorizationStatus, String> {
     if !telegram_authorization_enabled() {
         return Err(
@@ -649,7 +730,16 @@ async fn start_telegram_authorization(
         );
     }
     let account_id = telegram_account_id(account_id)?;
-    let settings = TelegramAccountSettings { api_id }
+    let application_config = state
+        .lock()
+        .map_err(|_| "runtime state is unavailable".to_owned())?
+        .telegram_application_config
+        .clone()
+        .ok_or_else(|| {
+            "Telegram application configuration is missing or invalid; set TG_API_ID and TG_API_HASH in the repository-root .env file and restart WALL-E"
+                .to_owned()
+        })?;
+    let settings = TelegramAccountSettings { api_id: application_config.api_id }
         .validate()
         .map_err(|_| "Telegram API ID is invalid".to_owned())?;
     let handle = telegram_authorization_handle(&state)?;
@@ -657,22 +747,10 @@ async fn start_telegram_authorization(
         return Err("native Telegram runtime is not ready".to_owned());
     }
     let store = OsCredentialStore;
-    let api_hash_key = telegram_credential_key(&account_id, "api_hash")?;
-    let api_hash = if api_hash.trim().is_empty() {
-        store.retrieve(&api_hash_key).map_err(map_telegram_credential_error)?
-    } else {
-        if api_hash.chars().count() > 256 {
-            return Err("Telegram API hash is invalid".to_owned());
-        }
-        let value =
-            SecretValue::new(api_hash).map_err(|_| "Telegram API hash is invalid".to_owned())?;
-        save_telegram_credential(&store, &api_hash_key, &value)?;
-        value
-    };
     let database_key = telegram_credential_key(&account_id, "tdlib_key")?;
     let database_key = load_or_create_telegram_database_key(&store, &database_key)?;
     let next = handle
-        .initialize(&account_id, settings, &api_hash, &database_key)
+        .initialize(&account_id, settings, &application_config.api_hash, &database_key)
         .await
         .map_err(map_telegram_transport_error)?;
     Ok(authorization_status(&account_id, next))
@@ -1188,6 +1266,12 @@ impl AppRuntime {
         library_path: Option<PathBuf>,
         session_root: Option<PathBuf>,
     ) -> Result<Self, BackgroundStartError> {
+        let telegram_application_config_result = TelegramApplicationConfig::load();
+        let telegram_application_config = telegram_application_config_result.clone().ok();
+        let telegram_application_config_state = telegram_application_config_state(
+            &telegram_application_config,
+            telegram_application_config_result.err(),
+        );
         let mut service = RuntimeService::default();
         service.set_settings(state.settings);
         if state.automation_paused {
@@ -1216,6 +1300,8 @@ impl AppRuntime {
             background: None,
             storage: Some(storage),
             telegram: Some(telegram),
+            telegram_application_config,
+            telegram_application_config_state,
             mvp,
             ai,
             scheduler,
@@ -1715,6 +1801,51 @@ mod tests {
     }
 
     #[test]
+    fn telegram_application_config_validates_synthetic_values_without_exposure() {
+        let config = TelegramApplicationConfig::from_values("12345", "synthetic-api-hash")
+            .expect("synthetic application configuration is valid");
+        assert_eq!(config.api_id, 12345);
+        assert_eq!(format!("{:?}", config.api_hash), "SecretValue(REDACTED)");
+        assert_eq!(
+            telegram_application_config_state(&Some(config), None,),
+            TelegramApplicationConfigState::Available
+        );
+    }
+
+    #[test]
+    fn telegram_application_config_rejects_missing_and_invalid_values() {
+        assert!(matches!(
+            TelegramApplicationConfig::from_values("", "synthetic-api-hash"),
+            Err(TelegramApplicationConfigError::InvalidApiId)
+        ));
+        assert!(matches!(
+            TelegramApplicationConfig::from_values("12345", ""),
+            Err(TelegramApplicationConfigError::InvalidApiHash)
+        ));
+        assert_eq!(
+            telegram_application_config_state(
+                &None,
+                Some(TelegramApplicationConfigError::MissingApiId),
+            ),
+            TelegramApplicationConfigState::Missing
+        );
+        assert_eq!(
+            telegram_application_config_state(
+                &None,
+                Some(TelegramApplicationConfigError::MissingApiHash),
+            ),
+            TelegramApplicationConfigState::Missing
+        );
+        assert_eq!(
+            telegram_application_config_state(
+                &None,
+                Some(TelegramApplicationConfigError::InvalidApiHash),
+            ),
+            TelegramApplicationConfigState::Invalid
+        );
+    }
+
+    #[test]
     fn telegram_authorization_status_explains_gate_and_runtime_blockers() {
         let snapshot = telegram_lifecycle::TelegramLifecycleSnapshot {
             native_transport: TelegramNativeState::LibraryAvailable,
@@ -1724,15 +1855,27 @@ mod tests {
         };
         let ready_storage = TelegramStorageState::Available;
         let ready_vault = TelegramVaultState::Available;
+        let ready_config = TelegramApplicationConfigState::Available;
 
-        let gate_reason =
-            telegram_authorization_blocked_reason(&snapshot, &ready_storage, &ready_vault, false)
-                .unwrap();
+        let gate_reason = telegram_authorization_blocked_reason(
+            &snapshot,
+            &ready_storage,
+            &ready_vault,
+            &ready_config,
+            false,
+        )
+        .unwrap();
         assert!(gate_reason.contains("WALLE_ENABLE_TELEGRAM_AUTHORIZATION=1"));
 
         assert!(
-            telegram_authorization_blocked_reason(&snapshot, &ready_storage, &ready_vault, true,)
-                .is_none()
+            telegram_authorization_blocked_reason(
+                &snapshot,
+                &ready_storage,
+                &ready_vault,
+                &ready_config,
+                true,
+            )
+            .is_none()
         );
 
         let blocked_snapshot = telegram_lifecycle::TelegramLifecycleSnapshot {
@@ -1744,6 +1887,7 @@ mod tests {
                 &blocked_snapshot,
                 &ready_storage,
                 &ready_vault,
+                &ready_config,
                 true,
             )
             .unwrap()
@@ -1755,6 +1899,7 @@ mod tests {
                 &snapshot,
                 &TelegramStorageState::Unavailable,
                 &ready_vault,
+                &ready_config,
                 true,
             )
             .unwrap()
@@ -1765,6 +1910,7 @@ mod tests {
                 &snapshot,
                 &ready_storage,
                 &TelegramVaultState::Unavailable,
+                &ready_config,
                 true,
             )
             .unwrap()
@@ -1778,6 +1924,7 @@ mod tests {
                 },
                 &ready_storage,
                 &ready_vault,
+                &ready_config,
                 true,
             )
             .unwrap()

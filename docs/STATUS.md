@@ -8,6 +8,37 @@
 - Local `main`: `cb53c9b` — reviewed AI provider foundation fast-forward
 - Protected runtime: integrated and Linux-verified
 
+## Application-level Telegram API configuration
+
+Telegram application credentials are now loaded by the Rust desktop process
+from the untracked repository-root `.env` file using `TG_API_ID` and
+`TG_API_HASH`. The frontend no longer accepts or sends these values through
+IPC. The same validated application configuration is reused for explicitly
+authorized accounts, while each account retains a separate encrypted TDLib
+session key in the native credential vault.
+
+The committed [`.env.example`](../.env.example) contains empty placeholders.
+Changing `.env` requires restarting WALL-E. Missing or invalid configuration is
+reported as a typed readiness blocker in Developer Tools and on the Telegram
+authorization page. The debug authorization gate remains independent and
+default-deny.
+
+See [ADR-0021](adr/0021-telegram-application-configuration.md) for the
+boundary and account-session isolation decision.
+
+Verification for this change:
+
+| Check | Result |
+|---|---|
+| `cargo fmt --all -- --check` | PASS |
+| `cargo check --workspace --locked` | PASS |
+| `cargo clippy --workspace --all-targets --locked -- -D warnings` | PASS |
+| `cargo test --workspace --locked --quiet` | PASS — synthetic configuration tests; native/Secret-Service tests intentionally ignored |
+| `bun run lint`, `bun run typecheck`, `bun run test`, `bun run build` | PASS — 5 frontend tests |
+| `bun run tauri build --debug` | PASS |
+| Linux `WALLE_ENABLE_TELEGRAM_AUTHORIZATION=1 bun run tauri dev` | Process startup PASS — local `.env` path loaded by Rust; TDLib initialized; bounded shutdown, no panic |
+| Linux GUI click verification | INCOMPLETE — `wmctrl` and `xdotool` unavailable |
+
 ## Telegram authorization readiness follow-up
 
 The remaining `Authorization is disabled` state is an expected default-deny
@@ -20,8 +51,8 @@ native TDLib readiness.
 The phone method now performs the same account-scoped initialization as QR
 before submitting a phone number. The existing synthetic TDLib fixtures cover
 phone/code/password, QR refresh, cancellation and logout transitions. Missing
-API hashes now produce an actionable vault/setup error without exposing a
-secret.
+or invalid application configuration now produces an actionable `.env` error
+without exposing a secret.
 
 Verification for this follow-up:
 

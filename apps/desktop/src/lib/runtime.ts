@@ -19,6 +19,7 @@ export type TelegramStatus = {
   tdlib_version: string | null;
   credential_vault: "available" | "unavailable";
   protected_storage: "starting" | "available" | "unavailable";
+  application_config: "available" | "missing" | "invalid";
   security_ready: boolean;
   state:
     | "disabled"
@@ -239,13 +240,9 @@ export function getTelegramAuthorizationStatus(
 
 export function startTelegramAuthorization(
   accountId: string,
-  apiId: number,
-  apiHash: string,
 ): Promise<TelegramAuthorizationStatus> {
   return invoke<TelegramAuthorizationStatus>("start_telegram_authorization", {
     accountId,
-    apiId,
-    apiHash,
   });
 }
 

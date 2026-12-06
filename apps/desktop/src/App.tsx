@@ -99,7 +99,6 @@ import {
 } from "./lib/status";
 
 type Theme = "dark" | "light";
-type TelegramApiSetup = { apiId: string; apiHash: string };
 type RuntimeCommand =
   | "pause_automation"
   | "resume_automation"
@@ -120,10 +119,6 @@ function App() {
   const [telegramStatus, setTelegramStatus] = useState<TelegramStatus | null>(
     null,
   );
-  const [telegramApiSetup, setTelegramApiSetup] = useState<TelegramApiSetup>({
-    apiId: "",
-    apiHash: "",
-  });
 
   useEffect(() => {
     window.localStorage.setItem("walle-theme", theme);
@@ -186,12 +181,7 @@ function App() {
         return (
           <TelegramAuthorizationPage
             status={telegramStatus}
-            setup={telegramApiSetup}
             onBack={() => setActivePage("accounts")}
-            onOpenDeveloperTools={() => setActivePage("developer-tools")}
-            onSetupUsed={() =>
-              setTelegramApiSetup((current) => ({ ...current, apiHash: "" }))
-            }
             onStatusChanged={refreshTelegramStatus}
           />
         );
@@ -199,8 +189,6 @@ function App() {
         return (
           <DeveloperToolsPage
             telegramStatus={telegramStatus}
-            setup={telegramApiSetup}
-            onSetupChange={setTelegramApiSetup}
           />
         );
       default:
@@ -517,17 +505,11 @@ function ChatsPage() {
 
 function TelegramAuthorizationPage({
   status,
-  setup,
   onBack,
-  onOpenDeveloperTools,
-  onSetupUsed,
   onStatusChanged,
 }: {
   status: TelegramStatus | null;
-  setup: TelegramApiSetup;
   onBack: () => void;
-  onOpenDeveloperTools: () => void;
-  onSetupUsed: () => void;
   onStatusChanged: () => void;
 }) {
   return (
@@ -548,9 +530,6 @@ function TelegramAuthorizationPage({
       />
       <TelegramAuthorizationFlow
         status={status}
-        setup={setup}
-        onOpenDeveloperTools={onOpenDeveloperTools}
-        onSetupUsed={onSetupUsed}
         onStatusChanged={onStatusChanged}
         onCancel={onBack}
       />
@@ -794,12 +773,8 @@ function SettingsPage({
 }
 function DeveloperToolsPage({
   telegramStatus,
-  setup,
-  onSetupChange,
 }: {
   telegramStatus: TelegramStatus | null;
-  setup: TelegramApiSetup;
-  onSetupChange: (setup: TelegramApiSetup) => void;
 }) {
   return (
     <>
@@ -815,69 +790,22 @@ function DeveloperToolsPage({
           authorizes a real account by itself.
         </span>
       </div>
-      <TelegramDeveloperSetup setup={setup} onChange={onSetupChange} />
+      <section className="panel">
+        <SectionHeading
+          eyebrow="Application configuration"
+          title="Telegram API configuration"
+        />
+        <p className="panel-copy">
+          Rust loads the application-owned Telegram credentials from the local
+          repository-root <code>.env</code> file at startup. The supported keys
+          are <code>TG_API_ID</code> and <code>TG_API_HASH</code>; values are
+          never sent to React, returned by IPC, logged, or bundled into the
+          frontend. Restart WALL-E after changing this file.
+        </p>
+      </section>
       <TelegramDiagnostics status={telegramStatus} />
       <SyntheticTelegramPanel showAuthorization />
     </>
-  );
-}
-
-function TelegramDeveloperSetup({
-  setup,
-  onChange,
-}: {
-  setup: TelegramApiSetup;
-  onChange: (setup: TelegramApiSetup) => void;
-}) {
-  const apiIdReady = Number.isInteger(Number(setup.apiId)) && Number(setup.apiId) > 0;
-  const apiHashReady = setup.apiHash.trim().length > 0;
-
-  return (
-    <section className="panel developer-setup-panel">
-      <SectionHeading
-        eyebrow="Telegram developer setup"
-        title="Owner-provided API configuration"
-      />
-      <p className="panel-copy">
-        This configuration is intentionally kept out of the normal authorization
-        page. Values remain in memory only; the API hash is cleared after a
-        successful authorization start and is never logged or persisted by the
-        UI.
-      </p>
-      <div className="form-grid two">
-        <Field label="Telegram API ID">
-          <input
-            aria-label="Developer Telegram API ID"
-            inputMode="numeric"
-            value={setup.apiId}
-            onChange={(event) =>
-              onChange({ ...setup, apiId: event.target.value })
-            }
-            placeholder="API ID"
-            className="ui-input"
-          />
-        </Field>
-        <Field label="Telegram API hash">
-          <input
-            aria-label="Developer Telegram API hash"
-            type="password"
-            autoComplete="off"
-            value={setup.apiHash}
-            onChange={(event) =>
-              onChange({ ...setup, apiHash: event.target.value })
-            }
-            placeholder="API hash (optional when already in vault)"
-            className="ui-input"
-          />
-        </Field>
-      </div>
-      <p className="panel-copy">
-        API ID: {apiIdReady ? "ready in memory" : "required"}. API hash: {apiHashReady
-          ? "provided in memory"
-          : "will be looked up in the protected vault when the account session starts"}.
-        Neither value is reported as a secret or written by the UI.
-      </p>
-    </section>
   );
 }
 
@@ -1076,6 +1004,10 @@ function TelegramDiagnostics({ status }: { status: TelegramStatus | null }) {
           }
         />
         <Detail
+          label="Application config"
+          value={status?.application_config?.replaceAll("_", " ") ?? "Unavailable"}
+        />
+        <Detail
           label="Credential vault"
           value={
             status?.credential_vault?.replaceAll("_", " ") ?? "Unavailable"
@@ -1098,16 +1030,10 @@ function TelegramDiagnostics({ status }: { status: TelegramStatus | null }) {
 
 function TelegramAuthorizationFlow({
   status,
-  setup,
-  onOpenDeveloperTools,
-  onSetupUsed,
   onStatusChanged,
   onCancel,
 }: {
   status: TelegramStatus | null;
-  setup: TelegramApiSetup;
-  onOpenDeveloperTools: () => void;
-  onSetupUsed: () => void;
   onStatusChanged: () => void;
   onCancel: () => void;
 }) {
@@ -1150,7 +1076,6 @@ function TelegramAuthorizationFlow({
 
   const run = (
     operation: () => Promise<TelegramAuthorizationStatus>,
-    clearSetup = false,
     markCancelled = false,
   ) => {
     setLoading(true);
@@ -1164,7 +1089,6 @@ function TelegramAuthorizationFlow({
         setPassword("");
         setMessage(next.message);
         setCancelled(markCancelled);
-        if (clearSetup) onSetupUsed();
         if (next.state === "ready") onStatusChanged();
       })
       .catch((next: unknown) => {
@@ -1187,30 +1111,17 @@ function TelegramAuthorizationFlow({
     cancelled,
     error,
   );
-  const parsedApiId = Number(setup.apiId);
-  const hasSetup = Number.isInteger(parsedApiId) && parsedApiId > 0;
   const fullPhone = `${countryCode}${phoneNumber.replace(/\D/g, "")}`;
   const canSubmitPhone = /^\+\d{7,15}$/.test(fullPhone);
 
   const start = () => {
-    if (!hasSetup) {
-      setMessage(
-        "Telegram developer setup is required before an authorization test can start.",
-      );
-      setError(true);
-      return;
-    }
     run(async () => {
-      const next = await startTelegramAuthorization(
-        account,
-        parsedApiId,
-        setup.apiHash,
-      );
+      const next = await startTelegramAuthorization(account);
       if (method === "qr" && next.state === "wait_phone_number") {
         return requestTelegramQr(account);
       }
       return next;
-    }, true);
+    });
   };
 
   return (
@@ -1285,7 +1196,6 @@ function TelegramAuthorizationFlow({
             state={state}
             qrLink={authorization?.qr_link ?? null}
             busy={loading}
-            setupReady={hasSetup}
             onStart={start}
             onUsePhone={() => setMethod("phone")}
           />
@@ -1297,7 +1207,6 @@ function TelegramAuthorizationFlow({
             setCountryCode={setCountryCode}
             phoneNumber={phoneNumber}
             setPhoneNumber={setPhoneNumber}
-            setupReady={hasSetup}
             disabled={loading}
             canSubmit={canSubmitPhone}
             onStart={start}
@@ -1392,7 +1301,7 @@ function TelegramAuthorizationFlow({
             onClick={
               state !== "closed" && status?.authorization_ready
                 ? () =>
-                    run(() => cancelTelegramAuthorization(account), false, true)
+                    run(() => cancelTelegramAuthorization(account), true)
                 : onCancel
             }
           >
@@ -1406,11 +1315,6 @@ function TelegramAuthorizationFlow({
             onClick={() => run(() => logoutTelegramAccount(account))}
           >
             <LogOut size={15} /> Log out
-          </Button>
-        )}
-        {!hasSetup && status?.authorization_ready && (
-          <Button variant="ghost" onClick={onOpenDeveloperTools}>
-            <KeyRound size={15} /> Open developer setup
           </Button>
         )}
         <span>
@@ -1468,14 +1372,12 @@ function QrAuthorizationView({
   state,
   qrLink,
   busy,
-  setupReady,
   onStart,
   onUsePhone,
 }: {
   state: TelegramAuthState;
   qrLink: string | null;
   busy: boolean;
-  setupReady: boolean;
   onStart: () => void;
   onUsePhone: () => void;
 }) {
@@ -1500,13 +1402,7 @@ function QrAuthorizationView({
               : "TDLib is waiting for a verified QR link. The development UI never creates a token locally."
             : "Open Telegram on an already authorized device and scan the QR code supplied by the approved TDLib flow."}
         </p>
-        {!setupReady && (
-          <p className="inline-message">
-            Add the owner-provided API ID and API hash in Developer Tools before
-            starting this account-scoped session.
-          </p>
-        )}
-        <Button disabled={busy || !setupReady} onClick={onStart}>
+        <Button disabled={busy} onClick={onStart}>
           {busy ? "Starting…" : "Start QR authorization"}
         </Button>
         <Button variant="ghost" onClick={onUsePhone}>
@@ -1523,7 +1419,6 @@ function PhoneAuthorizationView({
   setCountryCode,
   phoneNumber,
   setPhoneNumber,
-  setupReady,
   disabled,
   canSubmit,
   onStart,
@@ -1534,7 +1429,6 @@ function PhoneAuthorizationView({
   setCountryCode: (value: string) => void;
   phoneNumber: string;
   setPhoneNumber: (value: string) => void;
-  setupReady: boolean;
   disabled: boolean;
   canSubmit: boolean;
   onStart: () => void;
@@ -1571,14 +1465,8 @@ function PhoneAuthorizationView({
           className="ui-input"
         />
       </div>
-      {!started && !setupReady && (
-        <p className="inline-message">
-          Add a valid Telegram API ID in Developer Tools. The API hash may be
-          entered there or loaded from the protected vault for this account.
-        </p>
-      )}
       <Button
-        disabled={disabled || (started ? !canSubmit : !setupReady)}
+        disabled={disabled || (started ? !canSubmit : false)}
         onClick={started ? onSubmit : onStart}
       >
         {started ? "Continue with phone number" : "Start phone authorization"}

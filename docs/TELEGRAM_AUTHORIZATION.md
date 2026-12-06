@@ -7,10 +7,10 @@ remains disabled unless a separately approved debug gate is explicitly enabled.
 
 The desktop composition layer owns the authorization IPC and delegates protocol
 operations to the existing account-scoped native TDLib transport. Rust validates
-account identifiers and input shapes, stores the API hash and TDLib database key
-only through the native credential vault, and returns only a sanitized account
-identifier, state and generic message. React never receives a credential or
-session key.
+account identifiers and input shapes, loads the application-owned API ID and API
+hash from the repository-root `.env` only in the Rust process, and stores each
+account's TDLib database key through the native credential vault. React never
+receives an application credential or session key.
 
 The live path is default-deny. For a separately approved Linux test only, the
 owner must explicitly launch the debug application with
@@ -33,15 +33,21 @@ security review for the test account.
    WALLE_ENABLE_TELEGRAM_AUTHORIZATION=1 bun run tauri dev
    ```
 
-3. Open Developer Tools and enter the `api_id` and `api_hash` belonging to the
-   owner's Telegram application. The API hash is held in memory by the UI and
-   is written only through the native credential vault when an authorization
-   session starts. If an account-scoped hash is already in the vault, the hash
-   field may remain empty.
-4. Confirm the Developer Tools diagnostics show: `Authorization gate` enabled,
-   protected storage available, credential vault available, native client
-   verified, and runtime state `ready for authorization`. If any prerequisite
-   is missing, stop and follow the displayed blocker; do not retry blindly.
+3. Create or edit the untracked repository-root `.env` file using the empty
+   placeholders from [`.env.example`](../.env.example):
+
+   ```text
+   TG_API_ID=<owner application's numeric API ID>
+   TG_API_HASH=<owner application's API hash>
+   ```
+
+   Rust loads these values at startup. They are never returned through IPC,
+   rendered by React, logged or bundled. Restart WALL-E after changing `.env`.
+4. Confirm Developer Tools diagnostics show application config available,
+   `Authorization gate` enabled, protected storage available, credential vault
+   available, native client verified, and runtime state `ready for
+   authorization`. If any prerequisite is missing, stop and follow the
+   displayed blocker; do not retry blindly.
 5. Open Accounts → Telegram → Connect. Choose QR or Phone Number. QR must use
    the link returned by the managed TDLib client; phone authorization must
    advance through TDLib's returned phone, code and password states. WALL-E
@@ -73,7 +79,9 @@ where this MVP does not collect the required additional input.
 Cancel closes the account-scoped TDLib client without logging out, preserving
 the encrypted account session for a later `start or resume` operation. Logout
 uses TDLib `logOut`; after `closed`, the local TDLib database key is removed
-from the OS vault. The API hash remains in the vault for explicit reuse.
+from the OS vault. The application API configuration remains process-level and
+is reused for each explicitly authorized account; account session keys remain
+separate.
 
 ## Security and policy limits
 
