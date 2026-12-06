@@ -42,9 +42,9 @@ Verification for this work:
 
 ## Telegram client MVP acceptance review
 
-The acceptance review found and fixed one concrete isolation defect: the
-history command now verifies that the requested chat belongs to the selected
-account in protected SQLite before making the TDLib history request. A
+The acceptance review found and fixed a concrete isolation defect: history and
+manual-send commands now verify that the requested chat belongs to the
+selected account in protected SQLite before making a TDLib request. A
 cross-account regression test covers the rejection path. Chat discovery,
 history, search, unread counts, switching, replies and manual text sending
 remain account-scoped; synthetic accounts and developer configuration remain

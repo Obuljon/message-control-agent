@@ -1306,6 +1306,8 @@ async fn send_telegram_message(
         .transpose()
         .map_err(|_| "Telegram message identifier is invalid".to_owned())?;
     let handle = telegram_client_gate(&state)?;
+    let repositories = telegram_repositories(&state)?;
+    ensure_telegram_chat_access(&repositories, &account_id, &chat_id).await?;
     handle
         .send_text(&account_id, &chat_id, body, reply_to_message_id.as_ref())
         .await
@@ -2192,7 +2194,7 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn telegram_chat_scope_is_verified_before_history_access() {
+    async fn telegram_chat_scope_is_verified_before_remote_operations() {
         let store = wall_e_storage::SqliteStore::connect_in_memory().await.unwrap();
         let repositories = store.repositories();
         let owner = AccountId::new("telegram-owner").unwrap();
