@@ -15,6 +15,7 @@ use wall_e_platform::OsCredentialStore;
 use wall_e_runtime::{
     BackgroundRuntime, BackgroundStartError, MessengerAdapter, RuntimeService, RuntimeSettings,
 };
+use wall_e_storage::SqliteStore;
 
 struct AppRuntime {
     service: RuntimeService,
@@ -86,6 +87,7 @@ enum TelegramVaultState {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "snake_case")]
 enum TelegramStorageState {
+    Available,
     Unavailable,
 }
 
@@ -180,13 +182,25 @@ async fn get_telegram_status(app: AppHandle) -> TelegramStatus {
         }
     }
     let security_ready = false;
+    let protected_storage = if matches!(credential_vault, TelegramVaultState::Available)
+        && SqliteStore::probe_encryption().await.is_ok()
+    {
+        TelegramStorageState::Available
+    } else {
+        TelegramStorageState::Unavailable
+    };
+    let message = if matches!(protected_storage, TelegramStorageState::Available) {
+        "Native TDLib and encrypted-storage capabilities are ready; live authentication remains disabled until owner approval and platform-policy gates pass."
+    } else {
+        "Telegram remains disabled because the credential vault or encrypted-storage capability is unavailable."
+    };
     TelegramStatus {
         integration: "official_tdlib",
         native_transport,
         native_client,
         tdlib_version,
         credential_vault,
-        protected_storage: TelegramStorageState::Unavailable,
+        protected_storage,
         security_ready,
         state: TelegramConnectionState::Disabled,
         authorization: if security_ready {
@@ -202,7 +216,7 @@ async fn get_telegram_status(app: AppHandle) -> TelegramStatus {
             "incoming_updates",
             "authorized_text",
         ],
-        message: "Native readiness is reported from the packaged TDLib probe; live authentication remains disabled until protected storage and owner-approval gates pass.".to_owned(),
+        message: message.to_owned(),
     }
 }
 

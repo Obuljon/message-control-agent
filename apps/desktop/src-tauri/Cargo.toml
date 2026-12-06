@@ -26,6 +26,7 @@ wall-e-adapter-telegram = { path = "../../../adapters/telegram", features = ["na
 wall-e-core.workspace = true
 wall-e-platform.workspace = true
 wall-e-runtime.workspace = true
+wall-e-storage.workspace = true
 
 [dev-dependencies]
 tokio.workspace = true
