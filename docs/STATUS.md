@@ -3,8 +3,8 @@
 - State: `PHASE_4_NATIVE_TELEGRAM_TRANSPORT_ACTIVE`
 - Date: 2026-12-06
 - Branch: `feat/telegram-native-transport`
-- Native implementation tip before final report commit: pending current verification commits
-- Working tree: native verification changes pending commit
+- Native verification tip: `8241e13`
+- Working tree: clean
 - Local `main`: `d7fc597` — reviewed Telegram foundation fast-forward
 - Native Telegram baseline: `d7fc597`
 
@@ -136,11 +136,13 @@ local development polling is explicitly capability-gated.
 | Temporary-port Linux Tauri launch (`--config`, port 1421) | PASS — Vite and `.native/cargo-target/debug/wall-e-desktop` launched and remained alive for the timeout; no Tokio panic; GUI interaction not available in this run |
 | Pinned TDLib source build | PASS — commit `d18edaa2992e9caf2968d44b5fb8bec52ebd1e66`, version 1.8.71, Linux x86_64 |
 | Real native TDLib FFI probe | PASS — 1 ignored integration test; version request, correlation, close and destruction verified |
+| Final post-commit native probe rerun | BLOCKED — dependency rebuild exhausted the filesystem before test startup; generated target then cleaned |
 | Native Windows/macOS desktop smoke tests | NOT RUN — requires native runners |
 | `cargo audit`, `cargo deny`, Gitleaks, Trivy, OSV Scanner | NOT AVAILABLE — not installed |
 
 The Linux Tauri build produced `.native/cargo-target/debug/wall-e-desktop`. The default-port
-smoke attempt was blocked by port occupancy; the temporary-port launch reached
+smoke attempt was blocked by Vite `EPERM` while binding 127.0.0.1:1420; the
+temporary-port launch reached
 the desktop executable and exited only when the bounded smoke-test timeout
 terminated the dev process. No unavailable security scanner or native platform
 test is represented as a pass.

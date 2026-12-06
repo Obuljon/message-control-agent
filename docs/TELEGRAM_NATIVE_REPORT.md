@@ -225,6 +225,9 @@ Native preparation then used these atomic commits:
 2f0deec feat(telegram): add audited tdjson FFI boundary
 587ace4 feat(desktop): expose Telegram native readiness
 8357a55 fix(telegram): use current tdlib database key contract
+8d43fa7 feat(telegram): verify source-built tdjson readiness
+5bf3b66 docs(telegram): record source-built tdlib verification
+8241e13 docs(telegram): record final probe limitation
 ```
 
 The native branch remains unmerged and unpushed.
