@@ -1,12 +1,49 @@
 # Implementation status
 
-- State: `TASK_SCHEDULER_MVP_ACTIVE`
+- State: `PRODUCT_UI_REDESIGN_ACTIVE`
 - Date: 2026-12-06
-- Branch: `feat/task-scheduler`
+- Branch: `feat/product-ui-redesign`
 - Native verification baseline: `801723a`
-- Working tree: Task Scheduler MVP implemented; branch pending owner review
-- Local `main`: `2c4d157` — reviewed Telegram foundation fast-forward
+- Working tree: Product UI/UX redesign implemented; branch pending owner review
+- Local `main`: `cb53c9b` — reviewed AI provider foundation fast-forward
 - Protected runtime: integrated and Linux-verified
+
+## Product UI/UX redesign
+
+The `feat/product-ui-redesign` branch replaces the single diagnostic dashboard
+with a persistent sidebar and dedicated Overview, Accounts, Chats, AI Models,
+Tasks, Automation, Workflows, Activity, Settings and Developer Tools pages.
+The redesign is presentation-only: existing typed Tauri commands, storage,
+scheduler, Telegram authorization gates, vault boundaries and AI exclusion
+rules are preserved. Lucide icons, semantic light/dark theme variables,
+accessible focus states, explicit empty/error states and dark-mode select
+styling are included.
+
+Messenger cards reflect actual support boundaries. Telegram continues to report
+real TDLib status and the default-deny authorization form; MAX retains its
+vault-backed bot credential flow; WhatsApp, Instagram and Viber link to their
+official documentation without creating unsupported connections. Synthetic
+chat fixtures and native readiness diagnostics are isolated under Developer
+Tools.
+
+UI verification on this branch:
+
+| Check | Result |
+|---|---|
+| `bun run lint` | PASS |
+| `bun run typecheck` | PASS |
+| `bun run test` | PASS — 3 tests in 2 files |
+| `bun run build` | PASS |
+| `cargo fmt --all -- --check` | PASS |
+| `cargo check --workspace --locked` | PASS |
+| `cargo clippy --workspace --all-targets --locked -- -D warnings` | PASS |
+| `cargo test --workspace --locked` | PASS — existing workspace suite; 2 environment/native tests intentionally ignored |
+| `bun run tauri build --debug` | INCOMPLETE — frontend build passed; observation window ended during the unchanged Rust desktop compile |
+| Linux GUI startup | BLOCKED — `bun run tauri dev` could not start because port 1420 was already in use; direct built binary exited 0 without observable GUI output |
+
+No live messenger authentication, personal messages or external AI provider
+requests were used. Click-level GUI verification and native Windows/macOS
+verification remain owner/platform checks.
 
 ## AI provider MVP
 
