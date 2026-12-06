@@ -181,6 +181,7 @@ function TelegramPanel({ status }: { status: TelegramStatus | null }) {
         <div className="rounded-xl border border-slate-800 bg-slate-950/60 p-4 text-sm text-slate-300">
           <p className="font-semibold text-white">Authentication</p>
           <p className="mt-2">{status?.authenticated ? "Authenticated account available." : "No account connected; live authentication is disabled."}</p>
+          <p className="mt-2 text-slate-500">Account: {status?.account ?? "none configured"}</p>
         </div>
         <div className="rounded-xl border border-slate-800 bg-slate-950/60 p-4 text-sm text-slate-300">
           <p className="font-semibold text-white">Planned capabilities</p>
@@ -194,6 +195,7 @@ function TelegramPanel({ status }: { status: TelegramStatus | null }) {
       <div className="mt-4 flex flex-wrap items-center gap-4">
         <button disabled className="rounded-lg border border-slate-700 px-4 py-2 text-sm font-semibold text-slate-500">Connect account</button>
         <button disabled className="text-sm text-slate-600">Disconnect</button>
+        <button disabled className="text-sm text-slate-600">Remove credentials</button>
         <p role="status" className="text-sm text-amber-200">{status?.message ?? "Telegram status is available only inside the desktop shell."}</p>
       </div>
     </section>
