@@ -163,3 +163,19 @@ without a concrete current use case.
 
 Phase 5 remains blocked. Phase 4 Telegram preparation is ready for owner review;
 live-account authentication must remain a separately authorized follow-up.
+
+## Actual Git history
+
+The branch was created from the existing Phase 4 finalization commit and was not
+merged or pushed:
+
+```text
+983c10d feat(telegram): add synthetic adapter boundary
+38a9688 feat(desktop): expose disabled Telegram status
+77ca33e docs(telegram): record integration decision and status
+3ad4f38 test(telegram): verify lifecycle isolation boundaries
+536fbad docs(telegram): record integration verification
+95823bb fix(desktop): show Telegram account controls
+```
+
+The final working tree is clean at `95823bb`.
