@@ -5300,6 +5300,7 @@ name = "wall-e-adapter-telegram"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "base64 0.22.1",
  "libloading",
  "serde",
  "serde_json",

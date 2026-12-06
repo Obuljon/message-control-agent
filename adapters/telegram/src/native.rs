@@ -15,6 +15,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use libloading::Library;
 use serde_json::{Value, json};
 use thiserror::Error;
@@ -367,23 +368,21 @@ impl NativeTdJsonTransport {
             "use_secret_chats": false,
             "api_id": settings.api_id,
             "api_hash": api_hash.expose(),
+            "database_encryption_key": encode_database_key(database_key),
             "system_language_code": "en",
             "device_model": "WALL-E",
             "application_version": env!("CARGO_PKG_VERSION"),
+            "system_version": format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH),
             "enable_storage_optimizer": true,
         });
         self.request(session, params).await?;
-        let mut state = self.wait_for_auth_state(session).await?;
+        let state = self.wait_for_auth_state(session).await?;
         if state == TelegramAuthState::WaitEncryptionKey {
-            self.request(
-                session,
-                json!({
-                    "@type": "checkDatabaseEncryptionKey",
-                    "encryption_key": database_key.expose(),
-                }),
-            )
-            .await?;
-            state = self.wait_for_auth_state(session).await?;
+            // The current TDLib contract receives the database key as bytes
+            // in setTdlibParameters. A second checkDatabaseEncryptionKey
+            // request would follow an obsolete flow, so fail closed if TDLib
+            // still asks for a separate key operation.
+            return Err(TelegramTransportError::NativeProtocol);
         }
         Ok(state)
     }
@@ -614,6 +613,10 @@ fn value_as_string(value: &Value) -> Option<String> {
     value.as_str().map(ToOwned::to_owned).or_else(|| value.as_i64().map(|value| value.to_string()))
 }
 
+fn encode_database_key(key: &SecretValue) -> String {
+    STANDARD.encode(key.expose().as_bytes())
+}
+
 fn map_tdlib_error(value: &Value) -> TelegramTransportError {
     let message = value.get("message").and_then(Value::as_str).unwrap_or_default();
     if let Some(seconds) = message.strip_prefix("FLOOD_WAIT_").and_then(|value| value.parse().ok())
@@ -741,6 +744,12 @@ mod tests {
             "authorization_state": { "@type": "authorizationStateReady" }
         });
         assert_eq!(auth_state_from_update(&ready), Some(TelegramAuthState::Ready));
+    }
+
+    #[test]
+    fn database_key_uses_tdlib_json_bytes_encoding() {
+        let key = SecretValue::new("synthetic-key").unwrap();
+        assert_eq!(encode_database_key(&key), "c3ludGhldGljLWtleQ==");
     }
 
     #[test]
