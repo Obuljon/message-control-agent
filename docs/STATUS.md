@@ -110,7 +110,7 @@ local development polling is explicitly capability-gated.
 |---|---|
 | `cargo fmt --all -- --check` | PASS |
 | `cargo check --workspace --locked` | PASS |
-| `cargo test --workspace --locked` | PASS — prior Phase 4 baseline: MAX 5, core 8, desktop 3, platform 2, runtime 13, storage 6 |
+| `cargo test --workspace --locked` | PASS — 46 Rust tests: MAX 5, Telegram 9, core 8, desktop 3, platform 2, runtime 13, storage 6 |
 | `cargo clippy --workspace --all-targets --locked -- -D warnings` | PASS |
 | `bun install --frozen-lockfile` | PASS — no changes |
 | `bun run lint` | PASS |
@@ -118,12 +118,16 @@ local development polling is explicitly capability-gated.
 | `bun run test` | PASS — 2 tests |
 | `bun run build` | PASS |
 | `bun run tauri build --debug` | PASS — Linux debug executable |
-| `RUST_BACKTRACE=full bun run tauri dev` after runtime fix | PASS — process launched and remained alive; GUI interaction unavailable |
+| `RUST_BACKTRACE=full bun run tauri dev` | BLOCKED before launch by an occupied fixed port 1420; no application panic |
+| Temporary-port Linux Tauri launch (`--config`, port 1421) | PASS — Vite and `target/debug/wall-e-desktop` launched and remained alive for the timeout; no Tokio panic; GUI interaction not available in this run |
 | Native Windows/macOS desktop smoke tests | NOT RUN — requires native runners |
 | `cargo audit`, `cargo deny`, Gitleaks, Trivy, OSV Scanner | NOT AVAILABLE — not installed |
 
-The Linux Tauri build produced `target/debug/wall-e-desktop`. No unavailable
-security scanner or native platform test is represented as a pass.
+The Linux Tauri build produced `target/debug/wall-e-desktop`. The default-port
+smoke attempt was blocked by port occupancy; the temporary-port launch reached
+the desktop executable and exited only when the bounded smoke-test timeout
+terminated the dev process. No unavailable security scanner or native platform
+test is represented as a pass.
 
 ## Architecture and security review
 

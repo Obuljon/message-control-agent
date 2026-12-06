@@ -1,7 +1,13 @@
 # WALL-E Phase 4 plan — secure credentials and restricted MAX adapter
 
-Status: authorized and active on `feat/phase-4-secure-max-integration`.
-Baseline: local `main` at `71161ba`.
+Status: Phase 4 finalized in local `main`; Telegram preparation active on
+`feat/phase-4-telegram-integration`.
+Baseline: local `main` at `8dd676f`.
+
+Telegram preparation is tracked in
+[`docs/TELEGRAM_INTEGRATION_PLAN.md`](TELEGRAM_INTEGRATION_PLAN.md). Native
+TDLib, live authentication and real personal-message persistence remain gated;
+Phase 5 is not started.
 
 ## Scope
 
