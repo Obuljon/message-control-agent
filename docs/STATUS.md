@@ -8,6 +8,39 @@
 - Local `main`: `cb53c9b` — reviewed AI provider foundation fast-forward
 - Protected runtime: integrated and Linux-verified
 
+## Telegram authorization readiness follow-up
+
+The remaining `Authorization is disabled` state is an expected default-deny
+result when the debug process was started without
+`WALLE_ENABLE_TELEGRAM_AUTHORIZATION=1`. The page now distinguishes unavailable
+runtime status from a known disabled gate, and Developer Tools exposes the
+authorization-gate state alongside protected storage, credential-vault and
+native TDLib readiness.
+
+The phone method now performs the same account-scoped initialization as QR
+before submitting a phone number. The existing synthetic TDLib fixtures cover
+phone/code/password, QR refresh, cancellation and logout transitions. Missing
+API hashes now produce an actionable vault/setup error without exposing a
+secret.
+
+Verification for this follow-up:
+
+| Check | Result |
+|---|---|
+| `cargo fmt --all -- --check` | PASS |
+| `cargo test -p wall-e-desktop --locked` | PASS — 10 tests |
+| `cargo clippy --workspace --all-targets --locked -- -D warnings` | PASS |
+| `cargo test --workspace --locked --quiet` | PASS — native/Secret-Service tests intentionally ignored |
+| `bun run lint`, `bun run typecheck`, `bun run test` | PASS — 5 frontend tests |
+| `bun run build` | PASS |
+| Linux `WALLE_ENABLE_TELEGRAM_AUTHORIZATION=1 bun run tauri dev` | Process startup PASS — Vite and WALL-E launched without panic; bounded shutdown completed |
+| Linux GUI click verification | INCOMPLETE — `wmctrl` and `xdotool` are unavailable in this environment |
+
+The owner-approved live procedure is documented in
+[`docs/TELEGRAM_AUTHORIZATION.md`](TELEGRAM_AUTHORIZATION.md). It remains
+unexecuted: no real account, credentials, QR token or personal messages were
+used.
+
 ## Telegram authorization runtime and UX fix
 
 Root cause: the readiness probe was successful, but the live authorization

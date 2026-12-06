@@ -17,6 +17,44 @@ owner must explicitly launch the debug application with
 `WALLE_ENABLE_TELEGRAM_AUTHORIZATION=1`. Automated tests never set this
 variable and never authenticate an account.
 
+## Owner-approved live test procedure
+
+This procedure is not part of automated testing. Perform it only after the
+owner has confirmed account eligibility, consent, Telegram API terms and the
+security review for the test account.
+
+1. Use an up-to-date Linux desktop session with Secret Service available. Do
+   not paste API values, phone numbers, codes or passwords into logs or issue
+   trackers.
+2. Start the debug application from the same shell that sets the explicit
+   gate. The environment variable is not enabled by ordinary `bun run tauri dev`:
+
+   ```text
+   WALLE_ENABLE_TELEGRAM_AUTHORIZATION=1 bun run tauri dev
+   ```
+
+3. Open Developer Tools and enter the `api_id` and `api_hash` belonging to the
+   owner's Telegram application. The API hash is held in memory by the UI and
+   is written only through the native credential vault when an authorization
+   session starts. If an account-scoped hash is already in the vault, the hash
+   field may remain empty.
+4. Confirm the Developer Tools diagnostics show: `Authorization gate` enabled,
+   protected storage available, credential vault available, native client
+   verified, and runtime state `ready for authorization`. If any prerequisite
+   is missing, stop and follow the displayed blocker; do not retry blindly.
+5. Open Accounts → Telegram → Connect. Choose QR or Phone Number. QR must use
+   the link returned by the managed TDLib client; phone authorization must
+   advance through TDLib's returned phone, code and password states. WALL-E
+   must show success only after TDLib reports `authorizationStateReady`.
+6. Observe cancellation and logout behavior, then stop the app with its normal
+   quit action. Confirm no authentication secret, QR link or personal message
+   appears in logs. Do not enable messaging or AI processing as part of this
+   authorization test.
+
+If the gate is disabled, the expected result is an unavailable authorization
+page with the exact prerequisite explanation. Readiness from the disposable
+TDLib version probe does not authorize an account.
+
 ## State transitions
 
 ```text

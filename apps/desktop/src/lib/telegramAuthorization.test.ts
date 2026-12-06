@@ -61,9 +61,9 @@ describe("Telegram authorization presentation", () => {
         false,
       ),
     ).toBe("additional_verification");
-    expect(
-      authorizationView("closed", "phone", true, false, false, false),
-    ).toBe("cancelled");
+    expect(authorizationView("closed", "phone", true, false, false, false)).toBe(
+      "phone",
+    );
     expect(authorizationView("closed", "qr", true, false, true, false)).toBe(
       "cancelled",
     );

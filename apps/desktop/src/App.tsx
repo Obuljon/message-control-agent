@@ -829,6 +829,9 @@ function TelegramDeveloperSetup({
   setup: TelegramApiSetup;
   onChange: (setup: TelegramApiSetup) => void;
 }) {
+  const apiIdReady = Number.isInteger(Number(setup.apiId)) && Number(setup.apiId) > 0;
+  const apiHashReady = setup.apiHash.trim().length > 0;
+
   return (
     <section className="panel developer-setup-panel">
       <SectionHeading
@@ -868,6 +871,12 @@ function TelegramDeveloperSetup({
           />
         </Field>
       </div>
+      <p className="panel-copy">
+        API ID: {apiIdReady ? "ready in memory" : "required"}. API hash: {apiHashReady
+          ? "provided in memory"
+          : "will be looked up in the protected vault when the account session starts"}.
+        Neither value is reported as a secret or written by the UI.
+      </p>
     </section>
   );
 }
@@ -1059,6 +1068,14 @@ function TelegramDiagnostics({ status }: { status: TelegramStatus | null }) {
           value={status?.tdlib_version ?? "Not verified"}
         />
         <Detail
+          label="Authorization gate"
+          value={
+            status?.authorization_enabled
+              ? "enabled (debug approval)"
+              : "disabled (explicit approval required)"
+          }
+        />
+        <Detail
           label="Credential vault"
           value={
             status?.credential_vault?.replaceAll("_", " ") ?? "Unavailable"
@@ -1244,10 +1261,14 @@ function TelegramAuthorizationFlow({
       <div className="authorization-body">
         {view === "gate_disabled" && (
           <AuthorizationNotice
-            title="Authorization is disabled"
+            title={
+              status
+                ? "Authorization is unavailable"
+                : "Authorization readiness is unavailable"
+            }
             body={
               status?.authorization_blocked_reason ??
-              "The backend has not approved an account authorization session."
+              "WALL-E could not read the Rust runtime readiness status. Open Developer Tools and restart the desktop runtime before trying again."
             }
             tone="warning"
           />
@@ -1271,12 +1292,15 @@ function TelegramAuthorizationFlow({
         )}
         {view === "phone" && (
           <PhoneAuthorizationView
+            started={state === "wait_phone_number"}
             countryCode={countryCode}
             setCountryCode={setCountryCode}
             phoneNumber={phoneNumber}
             setPhoneNumber={setPhoneNumber}
+            setupReady={hasSetup}
             disabled={loading}
             canSubmit={canSubmitPhone}
+            onStart={start}
             onSubmit={() => run(() => submitTelegramPhone(account, fullPhone))}
           />
         )}
@@ -1494,20 +1518,26 @@ function QrAuthorizationView({
 }
 
 function PhoneAuthorizationView({
+  started,
   countryCode,
   setCountryCode,
   phoneNumber,
   setPhoneNumber,
+  setupReady,
   disabled,
   canSubmit,
+  onStart,
   onSubmit,
 }: {
+  started: boolean;
   countryCode: string;
   setCountryCode: (value: string) => void;
   phoneNumber: string;
   setPhoneNumber: (value: string) => void;
+  setupReady: boolean;
   disabled: boolean;
   canSubmit: boolean;
+  onStart: () => void;
   onSubmit: () => void;
 }) {
   return (
@@ -1541,8 +1571,17 @@ function PhoneAuthorizationView({
           className="ui-input"
         />
       </div>
-      <Button disabled={disabled || !canSubmit} onClick={onSubmit}>
-        Continue with phone number
+      {!started && !setupReady && (
+        <p className="inline-message">
+          Add a valid Telegram API ID in Developer Tools. The API hash may be
+          entered there or loaded from the protected vault for this account.
+        </p>
+      )}
+      <Button
+        disabled={disabled || (started ? !canSubmit : !setupReady)}
+        onClick={started ? onSubmit : onStart}
+      >
+        {started ? "Continue with phone number" : "Start phone authorization"}
       </Button>
     </div>
   );

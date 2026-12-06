@@ -508,7 +508,9 @@ fn map_telegram_credential_error(error: CredentialError) -> String {
         CredentialError::InvalidKey | CredentialError::InvalidSecret => {
             "the Telegram credential is invalid"
         }
-        CredentialError::NotFound => "the Telegram credential was not found",
+        CredentialError::NotFound => {
+            "the Telegram API hash is not configured in the native credential vault; enter the owner-provided API hash in Developer Tools"
+        }
         CredentialError::AlreadyExists | CredentialError::OperationFailed => {
             "the Telegram credential could not be stored"
         }
@@ -1735,7 +1737,7 @@ mod tests {
 
         let blocked_snapshot = telegram_lifecycle::TelegramLifecycleSnapshot {
             state: TelegramConnectionState::WaitingForStorage,
-            ..snapshot
+            ..snapshot.clone()
         };
         assert!(
             telegram_authorization_blocked_reason(
@@ -1746,6 +1748,40 @@ mod tests {
             )
             .unwrap()
             .contains("managed Telegram runtime")
+        );
+
+        assert!(
+            telegram_authorization_blocked_reason(
+                &snapshot,
+                &TelegramStorageState::Unavailable,
+                &ready_vault,
+                true,
+            )
+            .unwrap()
+            .contains("Protected storage")
+        );
+        assert!(
+            telegram_authorization_blocked_reason(
+                &snapshot,
+                &ready_storage,
+                &TelegramVaultState::Unavailable,
+                true,
+            )
+            .unwrap()
+            .contains("credential vault")
+        );
+        assert!(
+            telegram_authorization_blocked_reason(
+                &telegram_lifecycle::TelegramLifecycleSnapshot {
+                    native_client: TelegramClientState::VerificationFailed,
+                    ..snapshot.clone()
+                },
+                &ready_storage,
+                &ready_vault,
+                true,
+            )
+            .unwrap()
+            .contains("native TDLib client")
         );
     }
 

@@ -30,6 +30,7 @@ export function authorizationView(
   if (state === "ready") return "ready";
   if (cancelled) return "cancelled";
   if (state === "closed" && method === "qr") return "qr";
+  if (state === "closed" && method === "phone") return "phone";
   if (state === "wait_other_device_confirmation") return "confirmation";
   if (state === "wait_phone_number" && method === "phone") return "phone";
   if (state === "wait_phone_number" && method === "qr") return "qr";
