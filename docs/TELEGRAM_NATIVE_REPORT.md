@@ -97,6 +97,18 @@ cross-platform encrypted WALL-E database are not implemented in this phase.
 The native transport therefore reports security readiness as blocked and the
 desktop connection controls remain disabled.
 
+## Telegram policy boundary
+
+The implementation follows Telegram's official API surface and does not use
+authentication bypasses, unofficial account access, hidden automation or
+unsolicited delivery. Telegram's official API terms impose restrictions on
+use of platform data for AI/ML development and require application owners to
+meet the applicable consent, privacy, disclosure and API-credential
+requirements. WALL-E therefore keeps Telegram-originated data out of external
+AI processing and training until a separate platform-policy and privacy review
+approves the exact use case. References: [Telegram API terms](https://core.telegram.org/api/terms)
+and [Telegram API documentation](https://core.telegram.org/api).
+
 ## Desktop and port verification
 
 The typed desktop status now exposes:
