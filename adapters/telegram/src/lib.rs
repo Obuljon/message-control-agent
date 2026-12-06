@@ -218,7 +218,6 @@ where
     }
 
     async fn disconnect(&self, account_id: &AccountId) -> Result<(), AdapterError> {
-        self.credentials(account_id)?;
         self.transport.disconnect(account_id).await.map_err(map_transport_error)
     }
 
@@ -448,6 +447,7 @@ mod tests {
     use wall_e_core::policy::{AutomationOperation, PermissionRequest, TargetScope};
     use wall_e_core::value_objects::UtcTimestamp;
     use wall_e_platform::MockCredentialStore;
+    use wall_e_runtime::{AdapterRegistry, ConnectionManager};
 
     fn account(value: &str) -> AccountId {
         AccountId::new(value).unwrap()
@@ -521,6 +521,32 @@ mod tests {
         assert_eq!(adapter.connect(&account_id).await, Ok(ConnectionState::AuthRequired));
         transport.set_auth_state(TelegramAuthState::Ready);
         assert_eq!(adapter.connect(&account_id).await, Ok(ConnectionState::Connected));
+    }
+
+    #[tokio::test]
+    async fn registry_and_connection_manager_preserve_telegram_auth_state() {
+        let store = Arc::new(MockCredentialStore::new());
+        let account_id = account("telegram-a");
+        store_credentials(&store, &account_id);
+        let transport = Arc::new(MockTelegramTransport::new(TelegramAuthState::WaitPassword));
+        let adapter = Arc::new(adapter(store, transport));
+        let registry = AdapterRegistry::default();
+        registry.register(adapter).unwrap();
+        let manager = ConnectionManager::new(registry);
+
+        assert_eq!(
+            manager.connect(&account_id, Platform::Telegram).await,
+            Ok(ConnectionState::AuthRequired)
+        );
+        assert_eq!(manager.state(&account_id), ConnectionState::AuthRequired);
+    }
+
+    #[tokio::test]
+    async fn disconnect_does_not_depend_on_credentials_still_existing() {
+        let store = Arc::new(MockCredentialStore::new());
+        let transport = Arc::new(MockTelegramTransport::new(TelegramAuthState::Ready));
+        let adapter = adapter(store, transport);
+        assert_eq!(adapter.disconnect(&account("telegram-a")).await, Ok(()));
     }
 
     #[tokio::test]
