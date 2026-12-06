@@ -27,15 +27,16 @@ specification is the source of truth; implement only the next incomplete phase.
 
 Phase 0 is the foundation only: environment report, Cargo/Bun workspace, Tauri
 skeleton, CI matrix, ADRs and status documentation. Phase 1, Phase 2 and Phase
-3 are finalized on local `main`. Phase 4 and the reviewed Telegram foundation
-are fast-forwarded into local `main` at `d7fc597`; native Telegram transport
-preparation is active on `feat/telegram-native-transport`. The native slice is
-feature-gated, uses the official TDLib JSON boundary, and exposes only a
-readiness probe in the desktop shell; the live transport remains unregistered
-and has no live authentication. Do not enable live
-personal-account sessions, production inbound webhooks, database encryption,
-real personal messages, external AI or automatic sending beyond the documented
-authorized adapter boundary.
+3 are finalized on local `main`. Phase 4 remains finalized on local `main` at
+`d7fc597`; the reviewed native Telegram foundation is at `801723a` on
+`feat/telegram-native-transport` and is included in the current
+`feat/encrypted-storage` branch. The native slice is feature-gated, uses the
+official TDLib JSON boundary, and exposes only a readiness probe in the desktop
+shell; the live transport remains unregistered and has no live authentication.
+The encrypted-storage implementation is owner-review pending on
+`feat/encrypted-storage`. Do not enable live personal-account sessions,
+production inbound webhooks, real personal messages, external AI or automatic
+sending beyond the documented authorized adapter boundary.
 
 ## Phase -1 preparation
 
@@ -73,5 +74,8 @@ locally. Any future desktop initialization, lifecycle, IPC or background
 runtime change must repeat a real application startup smoke test; a successful
 build is never proof of successful application execution. The native TDLib
 feature must also be tested against a source-built library on native runners.
-Do not start Phase 5 or enable live Telegram authentication until the native
-build, encrypted sensitive-data gate and owner review are complete.
+Encrypted file-backed storage must use SQLCipher through the injected
+credential-vault port, fail closed when the vault is unavailable or a key is
+missing, and never silently convert plaintext files. Do not start Phase 5 or
+enable live Telegram authentication until the native build, encrypted
+sensitive-data gate, cross-platform evidence and owner review are complete.

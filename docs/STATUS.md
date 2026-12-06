@@ -111,10 +111,12 @@ temporary file followed by atomic replacement. Missing or invalid settings
 fall back to safe defaults; paused automation is restored paused. No secrets,
 session credentials or message content are written by Phase 3.
 
-Ordinary SQLite remains unencrypted, so real personal messages and sensitive
-account metadata remain blocked by ADR-0010. MAX inbound production delivery
-remains disabled because the official API requires a public HTTPS webhook;
-local development polling is explicitly capability-gated.
+The encrypted-storage implementation is now present on the owner-review
+branch `feat/encrypted-storage`, but real personal messages and sensitive
+account metadata remain blocked by ADR-0010 until cross-platform evidence and
+owner review complete. MAX inbound production delivery remains disabled
+because the official API requires a public HTTPS webhook; local development
+polling is explicitly capability-gated.
 
 ## Verification evidence
 
@@ -191,15 +193,16 @@ remove project files, user data, databases, credentials, or unrelated caches.
   not implemented.
 - MAX production inbound webhooks, chat discovery, message-to-local-chat
   materialization, media and personal-account access remain unsupported.
-- Real personal message persistence is blocked until the cross-platform
-  encrypted SQLite gate in ADR-0010 is completed.
+- Real personal message persistence is blocked until the selected encrypted
+  SQLite implementation passes cross-platform review and ADR-0010 is closed.
 - Native Windows/macOS/Linux credential-vault and desktop smoke tests remain
   outstanding; no native platform test is claimed as passing.
 - Dependency/advisory scanners listed above are unavailable in this session.
 - Linux x86_64 native TDLib source build and ABI smoke test are complete; Linux
   ARM64, Windows and macOS native builds remain unavailable.
-- Cross-platform packaging, signing, loader-path review and encrypted WALL-E
-  SQLite remain required before live authentication.
+- Cross-platform packaging, signing, loader-path review, encrypted-storage
+  owner review and native vault evidence remain required before live
+  authentication.
 
 ## Phase 4 readiness
 
@@ -209,3 +212,40 @@ the current feature branch. Phase 5
 remains explicitly blocked. The next roadmap decision must preserve the
 native-vault, default-deny, pause/kill-switch, remote-target and
 real-startup-smoke-test boundaries.
+
+## Encrypted storage implementation
+
+The current feature branch adds SQLCipher through SQLx 0.8.6 and
+`libsqlite3-sys` 0.30.1 with the vendored OpenSSL build. Persistent storage
+requires the explicit `connect_encrypted` path and a database-specific key in
+the injected credential vault. Plaintext file connections, implicit conversion,
+missing keys, unavailable vaults, wrong keys and corrupted files fail closed.
+Live Telegram authentication remains disabled.
+
+| Check | Result |
+|---|---|
+| `cargo fmt --all -- --check` | PASS |
+| `cargo check --workspace --locked --all-features --offline` | PASS |
+| `cargo clippy --workspace --all-targets --locked --all-features --offline -- -D warnings` | PASS |
+| `cargo test --workspace --locked --all-features --offline` | PASS — 64 non-ignored Rust tests; 1 native TDLib test ignored by design |
+| `bun run lint` | PASS |
+| `bun run typecheck` | PASS |
+| `bun run test` | PASS — 2 tests |
+| `bun run build` | PASS |
+| `bun run tauri build --debug` | PASS — `target/debug/wall-e-desktop` |
+| Focused encrypted-storage suite | PASS — 9 tests; SQLCipher `4.5.7 community` |
+| Real Linux default `bun run tauri dev` | BLOCKED — Vite received `EPERM` binding 127.0.0.1:1420 before app launch |
+| Real Linux temporary-port `bun run tauri dev` | BLOCKED — Vite received `EPERM` binding 127.0.0.1:1421 |
+| Direct built desktop executable | BLOCKED — GTK backend initialization failed in this non-GUI execution environment; no window/tray interaction was possible |
+| Native Windows/macOS/ARM64 encrypted-storage tests | NOT RUN — native runners unavailable |
+| `cargo audit`, `cargo deny`, Gitleaks, Trivy, OSV Scanner | NOT AVAILABLE — not installed |
+
+The direct executable was also attempted under `xvfb-run`; GTK initialization
+still failed. This is an environment-level desktop smoke blocker, not a
+successful native GUI test. The scoped cleanup before the debug build removed
+13.2 GiB from the repository `target` directory and 4.3 GiB from the exact
+`.native/cargo-target` directory; `.native/tdlib-build` was preserved.
+
+The detailed implementation and security review are in
+`docs/ENCRYPTED_STORAGE_REPORT.md`; the design decision is in
+`docs/adr/0016-encrypted-sqlite-through-sqlcipher.md`.
