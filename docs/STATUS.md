@@ -8,6 +8,17 @@
 - Local `main`: `cb53c9b` — reviewed AI provider foundation fast-forward
 - Protected runtime: integrated and Linux-verified
 
+## Telegram credential security incident
+
+Commit `14fbc77` contained real Telegram application credentials in the tracked
+`.env.example`. The working tree is now sanitized in `94b7cc0`; `.env` remains
+untracked and ignored. A non-disclosing guard is enforced locally and in CI.
+The credentials still exist in local Git history, so rotation and history
+cleanup remain pending explicit owner approval. No remote push has occurred.
+
+See [the incident report](TELEGRAM_CREDENTIAL_INCIDENT.md) for the scan results,
+official management links, and the safe cleanup procedure.
+
 ## Application-level Telegram API configuration
 
 Telegram application credentials are now loaded by the Rust desktop process
