@@ -5,7 +5,8 @@
 - Native foundation baseline: `801723a`
 - Live Telegram authentication: disabled
 - Real credentials and personal messages: not used
-- Status: implementation complete for owner review; not merged to local `main`
+- Status: integrated into the desktop runtime on the owner-review branch; not
+  merged to local `main`
 
 ## Outcome
 
@@ -35,9 +36,13 @@ provided.
 - Backups checkpoint and truncate WAL, copy the already-encrypted database to
   a sibling temporary file, fsync it, and atomically rename it without
   overwriting an existing destination.
-- Desktop Telegram readiness reports protected-storage capability only when
-  the OS credential-vault probe and an ephemeral SQLCipher probe both pass.
-  Authorization remains disabled and no account session is created.
+- Desktop Telegram readiness now reports the actual protected-storage runtime
+  state. Authorization remains disabled and no account session is created.
+- The desktop runtime now opens the real application database through
+  `OsCredentialStore` in an owned cancellable task, keeps the encrypted pool
+  alive, and closes it during graceful shutdown. Telegram native preparation
+  waits for that task, verifies TDLib, and retains the transport without
+  starting authorization.
 
 ## Verification evidence
 
@@ -55,10 +60,11 @@ The focused encrypted-storage suite passed 9 tests, including:
 - explicit key removal preserving the file while blocking reopen.
 
 The complete command matrix and actual results are maintained in
-`docs/STATUS.md` after the final gate run. Native Windows/macOS/ARM64 tests,
-credential-vault behavior and packaged distribution licensing review remain
-open release gates. No unavailable scanner or native test is represented as a
-pass.
+`docs/STATUS.md`. The native Linux credential-vault test was run and returned
+`Unavailable` because this session has no Secret Service provider; no mock or
+plaintext fallback was substituted. Native Windows/macOS/ARM64 tests and
+packaged distribution licensing review remain open release gates. No
+unavailable scanner or native test is represented as a pass.
 
 ## Security review
 

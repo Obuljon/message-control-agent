@@ -1,12 +1,12 @@
 # Implementation status
 
-- State: `PHASE_4_NATIVE_TELEGRAM_TRANSPORT_ACTIVE`
+- State: `MVP_RUNTIME_INTEGRATION_ACTIVE`
 - Date: 2026-12-06
-- Branch: `feat/telegram-native-transport`
-- Native verification tip: `71346b2`
-- Working tree: clean
-- Local `main`: `d7fc597` — reviewed Telegram foundation fast-forward
-- Native Telegram baseline: `d7fc597`
+- Branch: `feat/encrypted-storage`
+- Native verification baseline: `801723a`
+- Working tree: implementation changes pending commit
+- Local `main`: `801723a` — native Telegram foundation fast-forward
+- Protected runtime: integrated, owner review pending
 
 ## Completed
 
@@ -59,11 +59,11 @@ Native Telegram preparation adds an opt-in `native-tdlib` feature with a direct
 FFI boundary for the official `td_json_client_*` API. The native module owns
 library/client lifetimes, copies returned strings before the next native call,
 correlates `@extra`, bounds update queues, creates account-scoped directories,
-and exposes async shutdown. The default workspace and desktop remain free of a
-native TDLib dependency at runtime; the feature is not registered or enabled by
-the desktop composition layer. The pinned official TDLib source was built on
-Linux x86_64 and the real `tdjson` ABI was verified through client creation,
-`getOption(version)`, close and destruction without credentials.
+and exposes async shutdown. The desktop composition layer now owns a managed
+transport task that waits for protected storage, verifies TDLib, and retains
+the transport without authenticating. The pinned official TDLib source was
+built on Linux x86_64 and the real `tdjson` ABI was verified through client
+creation, `getOption(version)`, close and destruction without credentials.
 
 ## Runtime startup incident
 
@@ -124,9 +124,9 @@ polling is explicitly capability-gated.
 |---|---|
 | `cargo fmt --all -- --check` | PASS |
 | `cargo check --workspace --locked` | PASS |
-| `cargo test --workspace --locked` | PASS — 46 Rust tests: MAX 5, Telegram foundation 9, core 8, desktop 3, platform 2, runtime 13, storage 6 |
+| `cargo test --workspace --locked` | PASS — 64 non-ignored Rust tests; native TDLib and Linux vault tests ignored by design |
 | `cargo check --workspace --locked --all-features --offline` | PASS — feature-gated native boundary and desktop readiness compile |
-| `cargo test --workspace --locked --all-features --offline` | PASS — 55 non-ignored tests |
+| `cargo test --workspace --locked --all-features --offline` | PASS — 64 non-ignored tests; 2 ignored environment/native tests |
 | `cargo clippy --workspace --all-targets --locked --all-features --offline -- -D warnings` | PASS |
 | `bun install --frozen-lockfile` | PASS — no changes |
 | `bun run lint` | PASS |
@@ -135,10 +135,12 @@ polling is explicitly capability-gated.
 | `bun run build` | PASS |
 | `bun run tauri build --debug` | PASS — Linux debug executable with absolute target path |
 | `RUST_BACKTRACE=full bun run tauri dev` | BLOCKED before launch by Vite `EPERM` binding 127.0.0.1:1420; no owning process was visible afterward |
-| Temporary-port Linux Tauri launch (`--config`, port 1421) | PASS — Vite and `.native/cargo-target/debug/wall-e-desktop` launched and remained alive for the timeout; no Tokio panic; GUI interaction not available in this run |
+| Temporary-port Linux Tauri launch (`--config`, port 1421) | BLOCKED — Vite also received `EPERM` binding 127.0.0.1:1421 |
 | Pinned TDLib source build | PASS — commit `d18edaa2992e9caf2968d44b5fb8bec52ebd1e66`, version 1.8.71, Linux x86_64 |
 | Real native TDLib FFI probe | PASS — 1 ignored integration test; version request, correlation, close and destruction verified |
-| Final post-commit native probe rerun | BLOCKED — dependency rebuild exhausted the filesystem before test startup; generated target then cleaned |
+| Final native probe baseline | PASS — repeated source-built TDLib probe at the native foundation baseline; no live authorization |
+| Linux native credential-vault test | BLOCKED — Secret Service provider unavailable in the current user D-Bus session |
+| Direct built desktop executable | BLOCKED — GTK initialization failed in this execution environment; no GUI interaction available |
 | Native Windows/macOS desktop smoke tests | NOT RUN — requires native runners |
 | `cargo audit`, `cargo deny`, Gitleaks, Trivy, OSV Scanner | NOT AVAILABLE — not installed |
 
@@ -212,6 +214,32 @@ the current feature branch. Phase 5
 remains explicitly blocked. The next roadmap decision must preserve the
 native-vault, default-deny, pause/kill-switch, remote-target and
 real-startup-smoke-test boundaries.
+
+## MVP course correction: protected runtime and Telegram preparation
+
+The current `feat/encrypted-storage` branch now integrates the protected
+database into the Tauri application lifecycle. A managed task opens
+`walle.db` through the native credential vault, runs SQLx migrations, holds the
+encrypted pool for the process lifetime and closes it during graceful exit.
+Telegram preparation is a second managed task: it waits for protected storage,
+loads and verifies the configured native TDLib library, retains the transport
+until shutdown and never starts live authorization. The frontend now reports
+`waiting_for_storage`, `ready_for_authorization` or `blocked` states through
+typed status data.
+
+Synthetic regressions remain green:
+
+| Check | Result |
+|---|---|
+| Workspace Rust tests | PASS — 64 non-ignored tests; native TDLib and Linux vault tests are intentionally ignored |
+| Desktop clippy | PASS — `cargo clippy -p wall-e-desktop --all-targets --locked --offline -- -D warnings` |
+| Frontend lint/typecheck/test/build | PASS — 2 frontend tests |
+| Tauri debug build | PASS |
+| Native Linux credential-vault test | BLOCKED — `OsCredentialStore::probe()` returned `Unavailable`; no Secret Service provider is exposed on the current D-Bus session |
+| Linux desktop startup | BLOCKED — Vite loopback binding is denied (`EPERM` on 1420); direct binary launch cannot initialize GTK in this execution environment |
+
+The old Tokio reactor panic did not recur in the post-change checks. Live
+Telegram authentication, AI processing and real messages remain disabled.
 
 ## Encrypted storage implementation
 
