@@ -1,6 +1,33 @@
 import { useEffect, useState } from "react";
 import { StatusCard } from "./components/StatusCard";
-import { deleteMaxCredential, getRuntimeSettings, getRuntimeStatus, getTelegramStatus, saveMaxCredential, setAutostart, setRuntimeSettings, testMaxConnection, updateRuntimeStatus, type MaxAccountStatus, type TelegramStatus } from "./lib/runtime";
+import {
+  deleteMaxCredential,
+  disconnectSyntheticTelegram,
+  getAiProviderSettings,
+  getRuntimeSettings,
+  getRuntimeStatus,
+  getSyntheticChats,
+  getSyntheticMessages,
+  getSyntheticTelegramAccounts,
+  getTelegramStatus,
+  saveMaxCredential,
+  sendSyntheticMessage,
+  setAiProviderSettings,
+  setAutostart,
+  setRuntimeSettings,
+  startSyntheticTelegramAuthorization,
+  submitSyntheticTelegramCode,
+  submitSyntheticTelegramPhone,
+  testMaxConnection,
+  updateRuntimeStatus,
+  type AiProviderSettings,
+  type MaxAccountStatus,
+  type SyntheticAuthorizationState,
+  type SyntheticChat,
+  type SyntheticMessage,
+  type SyntheticTelegramAccount,
+  type TelegramStatus,
+} from "./lib/runtime";
 import { fallbackStatus, type RuntimeSettings, type RuntimeStatus } from "./lib/status";
 
 function App() {
@@ -84,6 +111,10 @@ function App() {
         <MaxAccountPanel />
 
         <TelegramPanel status={telegramStatus} />
+
+        <SyntheticTelegramPanel />
+
+        <AiProviderPanel />
 
         <section className="mt-6 grid gap-6 md:grid-cols-2">
           <InfoCard
@@ -207,6 +238,212 @@ function TelegramPanel({ status }: { status: TelegramStatus | null }) {
       </div>
     </section>
   );
+}
+
+function SyntheticTelegramPanel() {
+  const [accounts, setAccounts] = useState<SyntheticTelegramAccount[]>([]);
+  const [selectedAccountId, setSelectedAccountId] = useState("");
+  const [chats, setChats] = useState<SyntheticChat[]>([]);
+  const [selectedChatId, setSelectedChatId] = useState("");
+  const [messages, setMessages] = useState<SyntheticMessage[]>([]);
+  const [phone, setPhone] = useState("");
+  const [code, setCode] = useState("");
+  const [draft, setDraft] = useState("");
+  const [message, setMessage] = useState("Loading synthetic workspace…");
+  const [busy, setBusy] = useState(false);
+
+  const selectedAccount = accounts.find((account) => account.id === selectedAccountId);
+  const selectedChat = chats.find((chat) => chat.id === selectedChatId);
+
+  const refreshAccounts = () => {
+    void getSyntheticTelegramAccounts()
+      .then((nextAccounts) => {
+        setAccounts(nextAccounts);
+        setSelectedAccountId((current) => current || nextAccounts[0]?.id || "");
+        setMessage("Synthetic data only. No Telegram account or personal messages are accessed.");
+      })
+      .catch(() => setMessage("Synthetic workspace is available only inside the desktop shell."));
+  };
+
+  useEffect(refreshAccounts, []);
+
+  useEffect(() => {
+    if (!selectedAccountId) {
+      return;
+    }
+    void getSyntheticChats(selectedAccountId)
+      .then((nextChats) => {
+        setChats(nextChats);
+        setSelectedChatId((current) => nextChats.some((chat) => chat.id === current) ? current : nextChats[0]?.id || "");
+      })
+      .catch((error: unknown) => setMessage(error instanceof Error ? error.message : "Synthetic chats could not be loaded."));
+  }, [selectedAccountId]);
+
+  useEffect(() => {
+    if (!selectedAccountId || !selectedChatId) {
+      return;
+    }
+    void getSyntheticMessages(selectedAccountId, selectedChatId)
+      .then(setMessages)
+      .catch((error: unknown) => setMessage(error instanceof Error ? error.message : "Synthetic messages could not be loaded."));
+  }, [selectedAccountId, selectedChatId]);
+
+  const applyAuthorization = (operation: () => Promise<unknown>) => {
+    setBusy(true);
+    setMessage("");
+    void operation()
+      .then(() => refreshAccounts())
+      .catch((error: unknown) => setMessage(typeof error === "string" ? error : "Synthetic authorization could not be updated."))
+      .finally(() => setBusy(false));
+  };
+
+  const sendMessage = () => {
+    if (!selectedAccountId || !selectedChatId || !draft.trim()) return;
+    setBusy(true);
+    void sendSyntheticMessage(selectedAccountId, selectedChatId, draft)
+      .then((sent) => {
+        setMessages((current) => [...current, sent]);
+        setDraft("");
+      })
+      .catch((error: unknown) => setMessage(typeof error === "string" ? error : "Synthetic message could not be sent."))
+      .finally(() => setBusy(false));
+  };
+
+  return (
+    <section className="mt-6 rounded-2xl border border-slate-800 bg-slate-900/70 p-6">
+      <div className="flex flex-wrap items-start justify-between gap-4">
+        <div>
+          <p className="text-xs font-semibold uppercase tracking-[0.24em] text-cyan-300">Synthetic Telegram workspace</p>
+          <h2 className="mt-2 text-xl font-semibold text-white">Accounts and local chat demo</h2>
+          <p className="mt-2 max-w-3xl text-sm leading-6 text-slate-400">
+            Exercise the account and chat experience with deterministic in-memory fixtures. This panel never calls TDLib, a network, or a live Telegram account.
+          </p>
+        </div>
+        <span className="rounded-full border border-emerald-400/40 px-3 py-1 text-xs text-emerald-200">synthetic only</span>
+      </div>
+
+      <div className="mt-5 grid gap-5 lg:grid-cols-[minmax(13rem,0.8fr)_minmax(0,1.8fr)]">
+        <div className="space-y-3">
+          <p className="text-sm font-semibold text-white">Accounts</p>
+          {accounts.map((account) => (
+            <button
+              key={account.id}
+              className={`w-full rounded-xl border p-4 text-left transition ${account.id === selectedAccountId ? "border-cyan-300/70 bg-cyan-300/10" : "border-slate-800 bg-slate-950/60 hover:border-slate-600"}`}
+              onClick={() => setSelectedAccountId(account.id)}
+            >
+              <span className="block font-semibold text-white">{account.label}</span>
+              <span className="mt-1 block text-xs text-slate-400">{authorizationLabel(account.authorization)}</span>
+            </button>
+          ))}
+          {selectedAccount && selectedAccount.authorization !== "ready" && (
+            <div className="rounded-xl border border-slate-800 bg-slate-950/60 p-4">
+              <p className="text-sm font-semibold text-white">Synthetic authorization</p>
+              <p className="mt-2 text-xs leading-5 text-slate-400">Demo values: phone <code className="text-cyan-200">+15550001111</code>, code <code className="text-cyan-200">12345</code>.</p>
+              {selectedAccount.authorization === "not_configured" || selectedAccount.authorization === "disconnected" ? (
+                <button disabled={busy} onClick={() => applyAuthorization(() => startSyntheticTelegramAuthorization(selectedAccount.id))} className="mt-3 w-full rounded-lg bg-cyan-400 px-3 py-2 text-sm font-semibold text-slate-950 disabled:opacity-50">Start demo flow</button>
+              ) : selectedAccount.authorization === "waiting_phone_number" ? (
+                <div className="mt-3 space-y-2">
+                  <input aria-label="Synthetic phone number" value={phone} onChange={(event) => setPhone(event.target.value)} placeholder="Synthetic phone number" className="w-full rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-sm text-white outline-none focus:border-cyan-300" />
+                  <button disabled={busy} onClick={() => applyAuthorization(() => submitSyntheticTelegramPhone(selectedAccount.id, phone))} className="w-full rounded-lg bg-cyan-400 px-3 py-2 text-sm font-semibold text-slate-950 disabled:opacity-50">Submit phone</button>
+                </div>
+              ) : (
+                <div className="mt-3 space-y-2">
+                  <input aria-label="Synthetic authorization code" value={code} onChange={(event) => setCode(event.target.value)} placeholder="Synthetic authorization code" className="w-full rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-sm text-white outline-none focus:border-cyan-300" />
+                  <button disabled={busy} onClick={() => applyAuthorization(() => submitSyntheticTelegramCode(selectedAccount.id, code))} className="w-full rounded-lg bg-cyan-400 px-3 py-2 text-sm font-semibold text-slate-950 disabled:opacity-50">Submit code</button>
+                </div>
+              )}
+            </div>
+          )}
+          {selectedAccount?.authorization === "ready" && (
+            <button disabled={busy} onClick={() => applyAuthorization(() => disconnectSyntheticTelegram(selectedAccount.id))} className="w-full rounded-lg border border-rose-400/60 px-3 py-2 text-sm font-semibold text-rose-200 disabled:opacity-50">Disconnect demo account</button>
+          )}
+        </div>
+
+        <div className="grid gap-4 md:grid-cols-[minmax(11rem,0.7fr)_minmax(0,1.3fr)]">
+          <div>
+            <p className="text-sm font-semibold text-white">Chats</p>
+            <div className="mt-3 space-y-2">
+              {chats.length === 0 ? <p className="text-sm text-slate-500">Authorize the demo account to view synthetic chats.</p> : chats.map((chat) => (
+                <button key={chat.id} onClick={() => setSelectedChatId(chat.id)} className={`w-full rounded-xl border p-3 text-left ${chat.id === selectedChatId ? "border-cyan-300/70 bg-cyan-300/10" : "border-slate-800 bg-slate-950/60"}`}>
+                  <span className="block text-sm font-semibold text-white">{chat.title}</span>
+                  <span className="mt-1 block text-xs text-slate-400">{chat.preview}</span>
+                </button>
+              ))}
+            </div>
+          </div>
+          <div className="flex min-h-64 flex-col rounded-xl border border-slate-800 bg-slate-950/60 p-4">
+            <p className="text-sm font-semibold text-white">{selectedChat?.title ?? "Select a synthetic chat"}</p>
+            <div className="mt-3 flex-1 space-y-2 overflow-y-auto">
+              {messages.map((item) => (
+                <div key={item.id} className={`max-w-[90%] rounded-lg px-3 py-2 text-sm ${item.direction === "outbound" ? "ml-auto bg-cyan-400/15 text-cyan-100" : "bg-slate-800 text-slate-200"}`}>
+                  <p className="text-xs text-slate-500">{item.sender}</p>
+                  <p className="mt-1">{item.body}</p>
+                </div>
+              ))}
+              {selectedChat && messages.length === 0 && <p className="text-sm text-slate-500">No synthetic messages yet.</p>}
+            </div>
+            <div className="mt-4 flex gap-2">
+              <input aria-label="Synthetic message" disabled={!selectedChat || selectedAccount?.authorization !== "ready" || busy} value={draft} onChange={(event) => setDraft(event.target.value)} onKeyDown={(event) => { if (event.key === "Enter") sendMessage(); }} placeholder="Write a synthetic message" className="min-w-0 flex-1 rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-sm text-white outline-none focus:border-cyan-300 disabled:opacity-50" />
+              <button disabled={!selectedChat || selectedAccount?.authorization !== "ready" || busy || !draft.trim()} onClick={sendMessage} className="rounded-lg bg-cyan-400 px-3 py-2 text-sm font-semibold text-slate-950 disabled:opacity-50">Send</button>
+            </div>
+          </div>
+        </div>
+      </div>
+      <p role="status" className="mt-4 text-sm text-amber-200">{message}</p>
+    </section>
+  );
+}
+
+function AiProviderPanel() {
+  const [settings, setSettings] = useState<AiProviderSettings>({ provider: "mock", endpoint: "", model: "synthetic-demo", enabled: false, api_key_configured: false });
+  const [message, setMessage] = useState("Loading provider settings…");
+  const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    void getAiProviderSettings().then((next) => {
+      setSettings(next);
+      setMessage("Provider settings are local and disabled by default.");
+    }).catch(() => setMessage("AI settings are available only inside the desktop shell."));
+  }, []);
+
+  const save = () => {
+    setBusy(true);
+    void setAiProviderSettings({ ...settings, enabled: false, api_key_configured: false })
+      .then((next) => {
+        setSettings(next);
+        setMessage("Saved locally. AI processing remains disabled and no Telegram data is sent.");
+      })
+      .catch((error: unknown) => setMessage(typeof error === "string" ? error : "Provider settings could not be saved."))
+      .finally(() => setBusy(false));
+  };
+
+  return (
+    <section className="mt-6 rounded-2xl border border-slate-800 bg-slate-900/70 p-6">
+      <div className="flex flex-wrap items-start justify-between gap-4">
+        <div>
+          <p className="text-xs font-semibold uppercase tracking-[0.24em] text-cyan-300">AI provider settings</p>
+          <h2 className="mt-2 text-xl font-semibold text-white">Prepare a local provider</h2>
+          <p className="mt-2 max-w-3xl text-sm leading-6 text-slate-400">Configure a provider target for future approved work. This MVP stores no key, makes no external calls, and never sends Telegram data for processing.</p>
+        </div>
+        <span className="rounded-full border border-amber-400/40 px-3 py-1 text-xs text-amber-200">processing disabled</span>
+      </div>
+      <div className="mt-5 grid gap-3 md:grid-cols-[1fr_1.2fr_1fr_auto]">
+        <select aria-label="AI provider" value={settings.provider} onChange={(event) => setSettings({ ...settings, provider: event.target.value as AiProviderSettings["provider"] })} className="rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white outline-none focus:border-cyan-300">
+          <option value="mock">Mock provider</option>
+          <option value="local">Local model</option>
+          <option value="open_ai_compatible">OpenAI-compatible endpoint</option>
+        </select>
+        <input aria-label="AI provider endpoint" value={settings.endpoint} onChange={(event) => setSettings({ ...settings, endpoint: event.target.value })} placeholder="Optional local endpoint" className="rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white outline-none focus:border-cyan-300" />
+        <input aria-label="AI provider model" value={settings.model} onChange={(event) => setSettings({ ...settings, model: event.target.value })} placeholder="Model name" className="rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white outline-none focus:border-cyan-300" />
+        <button disabled={busy} onClick={save} className="rounded-lg bg-cyan-400 px-4 py-2 text-sm font-semibold text-slate-950 disabled:opacity-50">{busy ? "Saving…" : "Save"}</button>
+      </div>
+      <p role="status" className="mt-3 text-sm text-amber-200">{message}</p>
+    </section>
+  );
+}
+
+function authorizationLabel(state: SyntheticAuthorizationState) {
+  return state.replaceAll("_", " ");
 }
 
 function Toggle({ label, checked, onChange }: { label: string; checked: boolean; onChange: (checked: boolean) => void }) {

@@ -277,3 +277,39 @@ successful native GUI test. The scoped cleanup before the debug build removed
 The detailed implementation and security review are in
 `docs/ENCRYPTED_STORAGE_REPORT.md`; the design decision is in
 `docs/adr/0016-encrypted-sqlite-through-sqlcipher.md`.
+
+## Linux MVP user experience
+
+The MVP course correction adds a desktop-owned, synthetic workspace for
+account management, Telegram-style authorization states, isolated chats and
+local message composition. The demo flow uses only the documented fixtures
+`+15550001111` and `12345`; it never calls TDLib, reaches a network, stores
+credentials or reads personal messages. Chat reads and writes require both the
+selected account and chat identifier.
+
+The desktop also exposes local AI provider settings for Mock, Local and
+OpenAI-compatible targets. Provider processing is hard-disabled, API-key
+configuration is not accepted, and no Telegram data is connected to this
+surface. Existing protected storage and native TDLib readiness remain owned by
+the Rust lifecycle and are reported separately.
+
+| Check | Result |
+|---|---|
+| `cargo fmt --all -- --check` | PASS |
+| `cargo check --workspace --locked --all-features --offline` | PASS |
+| `cargo clippy --workspace --all-targets --locked --all-features --offline -- -D warnings` | PASS |
+| `cargo test --workspace --locked --all-features --offline` | PASS — 67 non-ignored Rust tests; native TDLib and Linux vault tests intentionally ignored |
+| `bun run lint` | PASS |
+| `bun run typecheck` | PASS |
+| `bun run test` | PASS — 2 tests |
+| `bun run build` | PASS |
+| `CARGO_BUILD_JOBS=2 bun run tauri build --debug` | PASS |
+| Real `bun run tauri dev` | BLOCKED — Vite cannot bind `127.0.0.1:1420` (`EPERM`) |
+| Direct Linux desktop executable | BLOCKED — GTK backend initialization fails before Tauri setup |
+| Linux Secret Service vault probe | BLOCKED — no Secret Service provider is exposed in the current D-Bus session |
+
+The synthetic interface is ready for owner review. Live Telegram
+authentication, personal-message processing, external AI calls and production
+credential storage remain disabled. The GUI, vault and native platform checks
+must be repeated in a real supported Linux desktop session before claiming the
+Linux MVP as operational.

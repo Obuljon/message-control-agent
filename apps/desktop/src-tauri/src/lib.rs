@@ -15,9 +15,14 @@ use wall_e_runtime::{
     BackgroundRuntime, BackgroundStartError, MessengerAdapter, RuntimeService, RuntimeSettings,
 };
 
+mod mvp_state;
 mod storage;
 mod telegram_lifecycle;
 
+use mvp_state::{
+    AiProviderSettings, MvpState, SyntheticAuthorizationStatus, SyntheticChat, SyntheticMessage,
+    SyntheticTelegramAccount,
+};
 use storage::{ProtectedStorageRuntime, ProtectedStorageStatus};
 use telegram_lifecycle::TelegramLifecycle;
 
@@ -26,6 +31,7 @@ struct AppRuntime {
     background: Option<BackgroundRuntime>,
     storage: Option<ProtectedStorageRuntime>,
     telegram: Option<TelegramLifecycle>,
+    mvp: MvpState,
     settings_path: PathBuf,
     quitting: bool,
 }
@@ -256,6 +262,107 @@ fn get_protected_storage_status(
         .unwrap_or(ProtectedStorageStatus::Stopped)
 }
 
+#[tauri::command]
+fn get_synthetic_telegram_accounts(
+    state: tauri::State<'_, Mutex<AppRuntime>>,
+) -> Vec<SyntheticTelegramAccount> {
+    state.lock().expect("runtime state mutex is not poisoned").mvp.accounts()
+}
+
+#[tauri::command]
+fn start_synthetic_telegram_authorization(
+    state: tauri::State<'_, Mutex<AppRuntime>>,
+    account_id: String,
+) -> Result<SyntheticAuthorizationStatus, String> {
+    state
+        .lock()
+        .map_err(|_| "runtime state is unavailable".to_owned())?
+        .mvp
+        .start_authorization(&account_id)
+}
+
+#[tauri::command]
+fn submit_synthetic_telegram_phone(
+    state: tauri::State<'_, Mutex<AppRuntime>>,
+    account_id: String,
+    phone: String,
+) -> Result<SyntheticAuthorizationStatus, String> {
+    state
+        .lock()
+        .map_err(|_| "runtime state is unavailable".to_owned())?
+        .mvp
+        .submit_phone(&account_id, &phone)
+}
+
+#[tauri::command]
+fn submit_synthetic_telegram_code(
+    state: tauri::State<'_, Mutex<AppRuntime>>,
+    account_id: String,
+    code: String,
+) -> Result<SyntheticAuthorizationStatus, String> {
+    state
+        .lock()
+        .map_err(|_| "runtime state is unavailable".to_owned())?
+        .mvp
+        .submit_code(&account_id, &code)
+}
+
+#[tauri::command]
+fn disconnect_synthetic_telegram(
+    state: tauri::State<'_, Mutex<AppRuntime>>,
+    account_id: String,
+) -> Result<SyntheticAuthorizationStatus, String> {
+    state.lock().map_err(|_| "runtime state is unavailable".to_owned())?.mvp.disconnect(&account_id)
+}
+
+#[tauri::command]
+fn get_synthetic_chats(
+    state: tauri::State<'_, Mutex<AppRuntime>>,
+    account_id: String,
+) -> Result<Vec<SyntheticChat>, String> {
+    state.lock().map_err(|_| "runtime state is unavailable".to_owned())?.mvp.chats(&account_id)
+}
+
+#[tauri::command]
+fn get_synthetic_messages(
+    state: tauri::State<'_, Mutex<AppRuntime>>,
+    account_id: String,
+    chat_id: String,
+) -> Result<Vec<SyntheticMessage>, String> {
+    state
+        .lock()
+        .map_err(|_| "runtime state is unavailable".to_owned())?
+        .mvp
+        .messages(&account_id, &chat_id)
+}
+
+#[tauri::command]
+fn send_synthetic_message(
+    state: tauri::State<'_, Mutex<AppRuntime>>,
+    account_id: String,
+    chat_id: String,
+    body: String,
+) -> Result<SyntheticMessage, String> {
+    state.lock().map_err(|_| "runtime state is unavailable".to_owned())?.mvp.send_message(
+        &account_id,
+        &chat_id,
+        &body,
+    )
+}
+
+#[tauri::command]
+fn get_ai_provider_settings(state: tauri::State<'_, Mutex<AppRuntime>>) -> AiProviderSettings {
+    state.lock().expect("runtime state mutex is not poisoned").mvp.ai()
+}
+
+#[tauri::command]
+fn set_ai_provider_settings(
+    state: tauri::State<'_, Mutex<AppRuntime>>,
+    settings: AiProviderSettings,
+) -> Result<AiProviderSettings, String> {
+    state.lock().map_err(|_| "runtime state is unavailable".to_owned())?.mvp.set_ai(settings)
+}
+
 fn map_credential_error(error: CredentialError) -> String {
     match error {
         CredentialError::Unavailable => {
@@ -296,6 +403,7 @@ impl AppRuntime {
             background: None,
             storage: Some(storage),
             telegram: Some(telegram),
+            mvp: MvpState::default(),
             settings_path,
             quitting: false,
         };
@@ -680,7 +788,17 @@ pub fn run() {
             test_max_connection,
             delete_max_credential,
             get_telegram_status,
-            get_protected_storage_status
+            get_protected_storage_status,
+            get_synthetic_telegram_accounts,
+            start_synthetic_telegram_authorization,
+            submit_synthetic_telegram_phone,
+            submit_synthetic_telegram_code,
+            disconnect_synthetic_telegram,
+            get_synthetic_chats,
+            get_synthetic_messages,
+            send_synthetic_message,
+            get_ai_provider_settings,
+            set_ai_provider_settings
         ])
         .build(tauri::generate_context!())
         .expect("error while building WALL-E")
