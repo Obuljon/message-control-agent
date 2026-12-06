@@ -30,6 +30,12 @@ import {
 } from "lucide-react";
 import { NAV_ITEMS, type PageId, pageTitle } from "./lib/navigation";
 import {
+  authorizationStateExplanation,
+  authorizationStateLabel,
+  authorizationView,
+  type AuthorizationMethod,
+} from "./lib/telegramAuthorization";
+import {
   cancelAiRequest,
   cancelTelegramAuthorization,
   completeAiPrompt,
@@ -91,6 +97,7 @@ import {
 } from "./lib/status";
 
 type Theme = "dark" | "light";
+type TelegramApiSetup = { apiId: string; apiHash: string };
 type RuntimeCommand =
   | "pause_automation"
   | "resume_automation"
@@ -111,6 +118,10 @@ function App() {
   const [telegramStatus, setTelegramStatus] = useState<TelegramStatus | null>(
     null,
   );
+  const [telegramApiSetup, setTelegramApiSetup] = useState<TelegramApiSetup>({
+    apiId: "",
+    apiHash: "",
+  });
 
   useEffect(() => {
     window.localStorage.setItem("walle-theme", theme);
@@ -140,11 +151,21 @@ function App() {
       .then(setStatus)
       .catch(() => undefined);
   };
+  const refreshTelegramStatus = () => {
+    void getTelegramStatus()
+      .then(setTelegramStatus)
+      .catch(() => undefined);
+  };
   const renderPage = () => {
     const controls = { settings, status, updateSetting, updateStatus };
     switch (activePage) {
       case "accounts":
-        return <AccountsPage telegramStatus={telegramStatus} />;
+        return (
+          <AccountsPage
+            telegramStatus={telegramStatus}
+            onConnect={() => setActivePage("telegram-authorization")}
+          />
+        );
       case "chats":
         return <ChatsPage />;
       case "ai-models":
@@ -159,8 +180,27 @@ function App() {
         return <ActivityPage status={status} />;
       case "settings":
         return <SettingsPage {...controls} theme={theme} setTheme={setTheme} />;
+      case "telegram-authorization":
+        return (
+          <TelegramAuthorizationPage
+            status={telegramStatus}
+            setup={telegramApiSetup}
+            onBack={() => setActivePage("accounts")}
+            onOpenDeveloperTools={() => setActivePage("developer-tools")}
+            onSetupUsed={() =>
+              setTelegramApiSetup((current) => ({ ...current, apiHash: "" }))
+            }
+            onStatusChanged={refreshTelegramStatus}
+          />
+        );
       case "developer-tools":
-        return <DeveloperToolsPage telegramStatus={telegramStatus} />;
+        return (
+          <DeveloperToolsPage
+            telegramStatus={telegramStatus}
+            setup={telegramApiSetup}
+            onSetupChange={setTelegramApiSetup}
+          />
+        );
       default:
         return (
           <OverviewPage
@@ -407,8 +447,10 @@ function OverviewPage({
 
 function AccountsPage({
   telegramStatus,
+  onConnect,
 }: {
   telegramStatus: TelegramStatus | null;
+  onConnect: () => void;
 }) {
   return (
     <>
@@ -418,7 +460,7 @@ function AccountsPage({
         description="Each messenger keeps its own official account model and authorization lifecycle. WALL-E never impersonates a provider."
       />
       <div className="platform-list">
-        <TelegramPanel status={telegramStatus} />
+        <TelegramPanel status={telegramStatus} onConnect={onConnect} />
         <MessengerConnectionCard
           name="WhatsApp"
           tone="whatsapp"
@@ -467,6 +509,49 @@ function ChatsPage() {
         </span>
       </div>
       <SyntheticTelegramPanel showAuthorization={false} />
+    </>
+  );
+}
+
+function TelegramAuthorizationPage({
+  status,
+  setup,
+  onBack,
+  onOpenDeveloperTools,
+  onSetupUsed,
+  onStatusChanged,
+}: {
+  status: TelegramStatus | null;
+  setup: TelegramApiSetup;
+  onBack: () => void;
+  onOpenDeveloperTools: () => void;
+  onSetupUsed: () => void;
+  onStatusChanged: () => void;
+}) {
+  return (
+    <>
+      <PageHeader
+        eyebrow="Telegram authorization"
+        title="Connect Telegram to WALL-E"
+        description="Authorize your own Telegram account inside WALL-E. WALL-E is a third-party client; it does not copy sessions from Telegram or another application."
+        action={
+          <Button
+            variant="ghost"
+            icon={<ArrowRight size={16} />}
+            onClick={onBack}
+          >
+            Back to accounts
+          </Button>
+        }
+      />
+      <TelegramAuthorizationFlow
+        status={status}
+        setup={setup}
+        onOpenDeveloperTools={onOpenDeveloperTools}
+        onSetupUsed={onSetupUsed}
+        onStatusChanged={onStatusChanged}
+        onCancel={onBack}
+      />
     </>
   );
 }
@@ -707,8 +792,12 @@ function SettingsPage({
 }
 function DeveloperToolsPage({
   telegramStatus,
+  setup,
+  onSetupChange,
 }: {
   telegramStatus: TelegramStatus | null;
+  setup: TelegramApiSetup;
+  onSetupChange: (setup: TelegramApiSetup) => void;
 }) {
   return (
     <>
@@ -724,9 +813,60 @@ function DeveloperToolsPage({
           authorizes a real account by itself.
         </span>
       </div>
+      <TelegramDeveloperSetup setup={setup} onChange={onSetupChange} />
       <TelegramDiagnostics status={telegramStatus} />
       <SyntheticTelegramPanel showAuthorization />
     </>
+  );
+}
+
+function TelegramDeveloperSetup({
+  setup,
+  onChange,
+}: {
+  setup: TelegramApiSetup;
+  onChange: (setup: TelegramApiSetup) => void;
+}) {
+  return (
+    <section className="panel developer-setup-panel">
+      <SectionHeading
+        eyebrow="Telegram developer setup"
+        title="Owner-provided API configuration"
+      />
+      <p className="panel-copy">
+        This configuration is intentionally kept out of the normal authorization
+        page. Values remain in memory only; the API hash is cleared after a
+        successful authorization start and is never logged or persisted by the
+        UI.
+      </p>
+      <div className="form-grid two">
+        <Field label="Telegram API ID">
+          <input
+            aria-label="Developer Telegram API ID"
+            inputMode="numeric"
+            value={setup.apiId}
+            onChange={(event) =>
+              onChange({ ...setup, apiId: event.target.value })
+            }
+            placeholder="API ID"
+            className="ui-input"
+          />
+        </Field>
+        <Field label="Telegram API hash">
+          <input
+            aria-label="Developer Telegram API hash"
+            type="password"
+            autoComplete="off"
+            value={setup.apiHash}
+            onChange={(event) =>
+              onChange({ ...setup, apiHash: event.target.value })
+            }
+            placeholder="API hash (optional when already in vault)"
+            className="ui-input"
+          />
+        </Field>
+      </div>
+    </section>
   );
 }
 
@@ -822,7 +962,13 @@ function RuntimeCard({
   );
 }
 
-function TelegramPanel({ status }: { status: TelegramStatus | null }) {
+function TelegramPanel({
+  status,
+  onConnect,
+}: {
+  status: TelegramStatus | null;
+  onConnect: () => void;
+}) {
   return (
     <section className="panel platform-panel platform-telegram">
       <div className="panel-heading">
@@ -867,6 +1013,9 @@ function TelegramPanel({ status }: { status: TelegramStatus | null }) {
         separately approved, platform-compliant test gate is enabled.
       </p>
       <div className="control-row secondary-row">
+        <Button icon={<Send size={15} />} onClick={onConnect}>
+          Connect Telegram
+        </Button>
         <a
           className="button secondary"
           href="https://core.telegram.org/tdlib/getting-started"
@@ -876,7 +1025,10 @@ function TelegramPanel({ status }: { status: TelegramStatus | null }) {
           <ExternalLink size={15} /> Read official TDLib authorization guidance
         </a>
       </div>
-      <TelegramAuthorizationForm status={status} />
+      <span className="inline-message">
+        The authorization experience opens on its own page. Account status comes
+        from TDLib.
+      </span>
     </section>
   );
 }
@@ -924,189 +1076,397 @@ function TelegramDiagnostics({ status }: { status: TelegramStatus | null }) {
   );
 }
 
-function TelegramAuthorizationForm({
+function TelegramAuthorizationFlow({
   status,
+  setup,
+  onOpenDeveloperTools,
+  onSetupUsed,
+  onStatusChanged,
+  onCancel,
 }: {
   status: TelegramStatus | null;
+  setup: TelegramApiSetup;
+  onOpenDeveloperTools: () => void;
+  onSetupUsed: () => void;
+  onStatusChanged: () => void;
+  onCancel: () => void;
 }) {
-  const [accountId, setAccountId] = useState("telegram-primary");
-  const [apiId, setApiId] = useState("");
-  const [apiHash, setApiHash] = useState("");
+  const [method, setMethod] = useState<AuthorizationMethod>("qr");
+  const accountId = "telegram-primary";
+  const [countryCode, setCountryCode] = useState("+998");
   const [phoneNumber, setPhoneNumber] = useState("");
   const [code, setCode] = useState("");
   const [password, setPassword] = useState("");
   const [authorization, setAuthorization] =
     useState<TelegramAuthorizationStatus | null>(null);
+  const [loading, setLoading] = useState(false);
   const [message, setMessage] = useState("");
-  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState(false);
+  const [cancelled, setCancelled] = useState(false);
+
+  const account = accountId.trim();
   useEffect(() => {
-    if (!status?.authorization_enabled || !accountId.trim()) return;
-    void getTelegramAuthorizationStatus(accountId.trim())
+    if (!status?.authorization_enabled || !account) return;
+    void getTelegramAuthorizationStatus(account)
       .then(setAuthorization)
-      .catch(() => undefined);
-  }, [status?.authorization_enabled, accountId]);
-  const run = (operation: () => Promise<TelegramAuthorizationStatus>) => {
-    setBusy(true);
+      .catch(() => setMessage("Authorization status could not be loaded."))
+      .finally(() => setLoading(false));
+  }, [status?.authorization_enabled, account]);
+
+  const run = (
+    operation: () => Promise<TelegramAuthorizationStatus>,
+    clearSetup = false,
+    markCancelled = false,
+  ) => {
+    setLoading(true);
+    setError(false);
+    setCancelled(false);
     setMessage("");
     void operation()
       .then((next) => {
         setAuthorization(next);
-        setApiHash("");
         setCode("");
         setPassword("");
         setMessage(next.message);
+        setCancelled(markCancelled);
+        if (clearSetup) onSetupUsed();
+        if (next.state === "ready") onStatusChanged();
       })
-      .catch((error: unknown) =>
+      .catch((next: unknown) => {
+        setError(true);
         setMessage(
-          typeof error === "string"
-            ? error
+          typeof next === "string"
+            ? next
             : "Telegram authorization could not be updated.",
-        ),
-      )
-      .finally(() => {
-        setBusy(false);
-        setApiHash("");
-        setCode("");
-        setPassword("");
-      });
+        );
+      })
+      .finally(() => setLoading(false));
   };
+
   const state = authorization?.state ?? "closed";
-  const account = accountId.trim();
-  const parsedApiId = Number(apiId);
-  const validApiId = Number.isInteger(parsedApiId) && parsedApiId > 0;
+  const view = authorizationView(
+    state,
+    method,
+    status?.authorization_enabled ?? false,
+    loading,
+    cancelled,
+    error,
+  );
+  const parsedApiId = Number(setup.apiId);
+  const hasSetup = Number.isInteger(parsedApiId) && parsedApiId > 0;
+  const fullPhone = `${countryCode}${phoneNumber.replace(/\D/g, "")}`;
+  const canSubmitPhone = /^\+\d{7,15}$/.test(fullPhone);
+
+  const start = () => {
+    if (!hasSetup) {
+      setMessage(
+        "Telegram developer setup is required before an authorization test can start.",
+      );
+      setError(true);
+      return;
+    }
+    run(
+      () => startTelegramAuthorization(account, parsedApiId, setup.apiHash),
+      true,
+    );
+  };
+
   return (
-    <div className="subpanel auth-panel">
-      <div className="panel-heading compact">
+    <section className="authorization-card">
+      <div className="authorization-brand">
+        <span className="authorization-logo">
+          <Send size={26} />
+        </span>
         <div>
-          <span className="eyebrow">Authorization</span>
-          <h3>Owner-approved connection test</h3>
+          <span className="eyebrow">WALL-E · third-party client</span>
+          <h2>Authorize Telegram securely</h2>
           <p>
-            Secret values are sent only through the typed Rust command and
-            cleared from this form after submission.
+            Your approval happens here in WALL-E. Telegram remains the service
+            you are connecting to.
           </p>
         </div>
-        <StateBadge
-          value={
-            status?.authorization_enabled ? "Gate enabled" : "Default-deny"
-          }
+      </div>
+      <div
+        className="authorization-methods"
+        role="tablist"
+        aria-label="Telegram authorization method"
+      >
+        <button
+          role="tab"
+          aria-selected={method === "qr"}
+          className={method === "qr" ? "is-selected" : ""}
+          onClick={() => setMethod("qr")}
+        >
+          <span className="method-icon">QR</span>
+          <span>
+            <strong>Scan QR code</strong>
+            <small>Recommended</small>
+          </span>
+        </button>
+        <button
+          role="tab"
+          aria-selected={method === "phone"}
+          className={method === "phone" ? "is-selected" : ""}
+          onClick={() => setMethod("phone")}
+        >
+          <span className="method-icon">+1</span>
+          <span>
+            <strong>Phone number</strong>
+            <small>Use a verification code</small>
+          </span>
+        </button>
+      </div>
+      <div className="authorization-body">
+        {view === "gate_disabled" && (
+          <AuthorizationNotice
+            title="Authorization is disabled"
+            body="Live Telegram authorization remains closed by default. A separately approved test gate is required; this page does not accept account data while it is disabled."
+            tone="warning"
+          />
+        )}
+        {view === "loading" && (
+          <AuthorizationNotice
+            title="Checking Telegram"
+            body="Waiting for the current authorization state from the Rust runtime."
+            tone="loading"
+          />
+        )}
+        {view === "qr" && (
+          <QrAuthorizationView
+            state={state}
+            busy={loading}
+            onStart={start}
+            onUsePhone={() => setMethod("phone")}
+          />
+        )}
+        {view === "phone" && (
+          <PhoneAuthorizationView
+            countryCode={countryCode}
+            setCountryCode={setCountryCode}
+            phoneNumber={phoneNumber}
+            setPhoneNumber={setPhoneNumber}
+            disabled={loading}
+            canSubmit={canSubmitPhone}
+            onSubmit={() => run(() => submitTelegramPhone(account, fullPhone))}
+          />
+        )}
+        {view === "code" && (
+          <AuthInput
+            label="Telegram authorization code"
+            value={code}
+            setValue={setCode}
+            button="Verify code"
+            disabled={loading || !code.trim()}
+            onSubmit={() => run(() => submitTelegramCode(account, code))}
+          />
+        )}
+        {view === "password" && (
+          <AuthInput
+            label="Two-step verification password"
+            value={password}
+            setValue={setPassword}
+            button="Verify password"
+            disabled={loading || !password}
+            onSubmit={() =>
+              run(() => submitTelegramPassword(account, password))
+            }
+            password
+          />
+        )}
+        {view === "confirmation" && (
+          <AuthorizationNotice
+            title="Confirm on another device"
+            body="TDLib is waiting for approval from a Telegram session that is already signed in. Use the QR/link presented by the approved TDLib client when it is available."
+            tone="loading"
+          />
+        )}
+        {view === "additional_verification" && (
+          <AuthorizationNotice
+            title="Additional verification required"
+            body={
+              authorization?.message ??
+              "Telegram requested an email verification step that this MVP does not collect. No account data was accepted."
+            }
+            tone="warning"
+          />
+        )}
+        {view === "ready" && (
+          <AuthorizationNotice
+            title="Telegram is connected"
+            body="TDLib confirmed authorization. WALL-E will not show chats or process messages until the corresponding product permissions are enabled."
+            tone="success"
+          />
+        )}
+        {view === "cancelled" && (
+          <AuthorizationNotice
+            title="Authorization cancelled"
+            body="The account-scoped session was closed without logging out. You can return to this flow and resume later."
+            tone="neutral"
+          />
+        )}
+        {view === "error" && (
+          <AuthorizationNotice
+            title="Authorization could not continue"
+            body={
+              message ||
+              authorization?.message ||
+              "The runtime reported a sanitized authorization error."
+            }
+            tone="danger"
+          />
+        )}
+        {view === "unsupported" && (
+          <AuthorizationNotice
+            title="This authorization step is not available"
+            body={
+              authorization?.message ??
+              "TDLib reported a state that this UI does not collect. The flow remains closed rather than guessing."
+            }
+            tone="warning"
+          />
+        )}
+      </div>
+      <p role="status" className="authorization-message">
+        {message ||
+          authorization?.message ||
+          `${authorizationStateLabel(state)} · ${authorizationStateExplanation(state)}`}
+      </p>
+      <div className="authorization-footer">
+        {view !== "ready" && (
+          <Button
+            variant="ghost"
+            onClick={
+              state !== "closed" && status?.authorization_enabled
+                ? () =>
+                    run(() => cancelTelegramAuthorization(account), false, true)
+                : onCancel
+            }
+          >
+            <X size={15} /> Cancel
+          </Button>
+        )}
+        {view === "ready" && (
+          <Button
+            variant="danger"
+            disabled={loading}
+            onClick={() => run(() => logoutTelegramAccount(account))}
+          >
+            <LogOut size={15} /> Log out
+          </Button>
+        )}
+        {!hasSetup && status?.authorization_enabled && (
+          <Button variant="ghost" onClick={onOpenDeveloperTools}>
+            <KeyRound size={15} /> Open developer setup
+          </Button>
+        )}
+        <span>
+          <LockKeyhole size={14} /> Secrets are handled by the Rust vault
+          boundary.
+        </span>
+      </div>
+    </section>
+  );
+}
+
+function QrAuthorizationView({
+  state,
+  busy,
+  onStart,
+  onUsePhone,
+}: {
+  state: TelegramAuthState;
+  busy: boolean;
+  onStart: () => void;
+  onUsePhone: () => void;
+}) {
+  return (
+    <div className="qr-flow">
+      <div className="qr-placeholder" aria-label="Non-scannable QR placeholder">
+        <span>QR</span>
+        <small>
+          TDLib link
+          <br />
+          appears here
+        </small>
+      </div>
+      <div className="qr-copy">
+        <span className="eyebrow">
+          {state === "wait_other_device_confirmation"
+            ? "Confirmation required"
+            : "QR authorization"}
+        </span>
+        <h3>
+          {state === "wait_other_device_confirmation"
+            ? "Approve from Telegram"
+            : "Use Telegram on your phone"}
+        </h3>
+        <p>
+          {state === "wait_other_device_confirmation"
+            ? "This state is reported by TDLib. The development UI intentionally does not generate or display a live QR token."
+            : "Open Telegram on an already authorized device and scan the QR code supplied by the approved TDLib flow."}
+        </p>
+        <Button disabled={busy} onClick={onStart}>
+          {busy ? "Starting…" : "Start QR authorization"}
+        </Button>
+        <Button variant="ghost" onClick={onUsePhone}>
+          Use phone number instead
+        </Button>
+      </div>
+    </div>
+  );
+}
+
+function PhoneAuthorizationView({
+  countryCode,
+  setCountryCode,
+  phoneNumber,
+  setPhoneNumber,
+  disabled,
+  canSubmit,
+  onSubmit,
+}: {
+  countryCode: string;
+  setCountryCode: (value: string) => void;
+  phoneNumber: string;
+  setPhoneNumber: (value: string) => void;
+  disabled: boolean;
+  canSubmit: boolean;
+  onSubmit: () => void;
+}) {
+  return (
+    <div className="phone-flow">
+      <span className="eyebrow">Phone authorization</span>
+      <h3>Enter your Telegram number</h3>
+      <p>
+        Use the international format for the account you own. Telegram will
+        deliver the next verification step through its official flow.
+      </p>
+      <div className="phone-input-row">
+        <select
+          aria-label="Country calling code"
+          value={countryCode}
+          onChange={(event) => setCountryCode(event.target.value)}
+          className="ui-input ui-select"
+        >
+          <option value="+998">Uzbekistan (+998)</option>
+          <option value="+1">United States / Canada (+1)</option>
+          <option value="+44">United Kingdom (+44)</option>
+          <option value="+49">Germany (+49)</option>
+          <option value="+7">Kazakhstan / Russia (+7)</option>
+          <option value="+90">Türkiye (+90)</option>
+        </select>
+        <input
+          aria-label="Telegram phone number"
+          inputMode="tel"
+          value={phoneNumber}
+          onChange={(event) => setPhoneNumber(event.target.value)}
+          placeholder="90 123 45 67"
+          className="ui-input"
         />
       </div>
-      {!status?.authorization_enabled ? (
-        <p role="status" className="inline-message warning-text">
-          Live authorization remains disabled. Enable{" "}
-          <code>WALLE_ENABLE_TELEGRAM_AUTHORIZATION=1</code> only for a
-          separately approved test.
-        </p>
-      ) : (
-        <>
-          <div className="form-grid three">
-            <Field label="Account identifier">
-              <input
-                aria-label="Telegram account identifier"
-                value={accountId}
-                onChange={(event) => setAccountId(event.target.value)}
-                placeholder="telegram-primary"
-                className="ui-input"
-              />
-            </Field>
-            <Field label="API ID">
-              <input
-                aria-label="Telegram API ID"
-                inputMode="numeric"
-                value={apiId}
-                onChange={(event) => setApiId(event.target.value)}
-                placeholder="API ID"
-                className="ui-input"
-              />
-            </Field>
-            <Field label="API hash">
-              <input
-                aria-label="Telegram API hash"
-                type="password"
-                autoComplete="off"
-                value={apiHash}
-                onChange={(event) => setApiHash(event.target.value)}
-                placeholder="Blank uses vault"
-                className="ui-input"
-              />
-            </Field>
-          </div>
-          <div className="control-row">
-            <Button
-              disabled={busy || !account || !validApiId}
-              onClick={() =>
-                run(() =>
-                  startTelegramAuthorization(account, parsedApiId, apiHash),
-                )
-              }
-            >
-              {busy ? "Working…" : "Start or resume"}
-            </Button>
-            <span className="state-inline">
-              {authorizationStateLabel(state)} ·{" "}
-              {authorizationStateExplanation(state)}
-            </span>
-          </div>
-          {state === "wait_phone_number" && (
-            <AuthInput
-              label="Telegram phone number"
-              value={phoneNumber}
-              setValue={setPhoneNumber}
-              button="Submit phone"
-              disabled={busy || !phoneNumber}
-              onSubmit={() =>
-                run(() => submitTelegramPhone(account, phoneNumber))
-              }
-            />
-          )}
-          {state === "wait_code" && (
-            <AuthInput
-              label="Telegram authorization code"
-              value={code}
-              setValue={setCode}
-              button="Submit code"
-              disabled={busy || !code}
-              onSubmit={() => run(() => submitTelegramCode(account, code))}
-            />
-          )}
-          {state === "wait_password" && (
-            <AuthInput
-              label="Telegram two-step verification password"
-              value={password}
-              setValue={setPassword}
-              button="Submit password"
-              disabled={busy || !password}
-              onSubmit={() =>
-                run(() => submitTelegramPassword(account, password))
-              }
-              password
-            />
-          )}
-          <div className="control-row secondary-row">
-            {state !== "closed" && state !== "ready" && (
-              <Button
-                variant="ghost"
-                disabled={busy}
-                onClick={() => run(() => cancelTelegramAuthorization(account))}
-              >
-                Cancel and preserve session
-              </Button>
-            )}
-            {state === "ready" && (
-              <Button
-                variant="danger"
-                disabled={busy}
-                onClick={() => run(() => logoutTelegramAccount(account))}
-              >
-                <LogOut size={15} /> Log out and remove local session
-              </Button>
-            )}
-            <span role="status" className="inline-message">
-              {message || authorization?.message}
-            </span>
-          </div>
-        </>
-      )}
+      <Button disabled={disabled || !canSubmit} onClick={onSubmit}>
+        Continue with phone number
+      </Button>
     </div>
   );
 }
@@ -1143,25 +1503,6 @@ function AuthInput({
       </Button>
     </div>
   );
-}
-function authorizationStateExplanation(state: TelegramAuthState) {
-  const explanations: Partial<Record<TelegramAuthState, string>> = {
-    wait_other_device_confirmation:
-      "waiting for confirmation on another logged-in device",
-    wait_email_address: "waiting for an email address",
-    wait_email_code: "waiting for an email code",
-    wait_registration: "registration is required",
-    wait_premium_purchase: "premium purchase is required",
-    wait_tdlib_parameters: "waiting for TDLib parameters",
-    wait_encryption_key: "waiting for the local encryption key",
-    logging_out: "logging out",
-    closing: "closing",
-    failed: "failed",
-  };
-  return explanations[state] ?? "state reported by TDLib";
-}
-function authorizationStateLabel(state: TelegramAuthState) {
-  return state.replaceAll("_", " ");
 }
 function authorizationLabel(state: SyntheticAuthorizationState) {
   return state.replaceAll("_", " ");
@@ -2584,6 +2925,40 @@ function EmptyState({
           {action} <ArrowRight size={14} />
         </span>
       )}
+    </div>
+  );
+}
+
+function AuthorizationNotice({
+  title,
+  body,
+  tone,
+}: {
+  title: string;
+  body: string;
+  tone: "warning" | "loading" | "success" | "danger" | "neutral";
+}) {
+  const icon =
+    tone === "success" ? (
+      <ShieldCheck size={20} />
+    ) : tone === "danger" ? (
+      <TriangleAlert size={20} />
+    ) : tone === "loading" ? (
+      <RefreshCw size={20} />
+    ) : (
+      <CircleHelp size={20} />
+    );
+  return (
+    <div
+      className={`notice-banner ${tone}`}
+      role={tone === "danger" || tone === "warning" ? "alert" : "status"}
+    >
+      <span>{icon}</span>
+      <span>
+        <strong>{title}</strong>
+        <br />
+        {body}
+      </span>
     </div>
   );
 }

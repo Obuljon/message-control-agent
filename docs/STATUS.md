@@ -8,6 +8,40 @@
 - Local `main`: `cb53c9b` — reviewed AI provider foundation fast-forward
 - Protected runtime: integrated and Linux-verified
 
+## Telegram native authorization UX
+
+The current branch adds a dedicated Telegram authorization workspace rather
+than placing technical setup in the normal account page. QR authorization is
+the preferred presentation with an explicitly non-scannable development
+placeholder; phone authorization provides country selection and the existing
+TDLib phone/code/password path. Confirmation, additional verification,
+loading, cancellation, error, unsupported and backend-confirmed ready states
+are rendered from the typed authorization status. API ID/hash setup remains in
+Developer Tools, in memory only, and live authorization remains default-deny.
+
+The UI change does not add QR IPC or generate live tokens. A future backend
+change must expose the TDLib QR link through the existing authorization
+boundary before a real QR can be displayed. No live account, credential,
+personal message or external provider was used.
+
+Verification for this change:
+
+| Check | Result |
+|---|---|
+| `bun run lint` | PASS |
+| `bun run typecheck` | PASS |
+| `bun run test` | PASS — 3 files, 5 tests |
+| `bun run build` | PASS |
+| `cargo fmt --all -- --check` | PASS |
+| `cargo check --workspace --locked` | PASS |
+| `cargo clippy --workspace --all-targets --locked -- -D warnings` | PASS |
+| `cargo test --workspace --locked --quiet` | PASS — workspace tests; 2 environment/native tests intentionally ignored |
+| Linux desktop startup | BLOCKED — the current `bun run tauri dev` attempt hit the occupied Vite port 1420; no GUI pass is claimed |
+
+The QR cancellation presentation regression was covered by a frontend
+regression test. Native Windows/macOS verification and live authorization
+remain outstanding.
+
 ## Product UI/UX redesign
 
 The `feat/product-ui-redesign` branch replaces the single diagnostic dashboard

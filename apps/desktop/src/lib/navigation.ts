@@ -22,6 +22,7 @@ export type PageId =
   | "workflows"
   | "activity"
   | "settings"
+  | "telegram-authorization"
   | "developer-tools";
 
 export type NavItem = {
@@ -95,5 +96,6 @@ export const NAV_ITEMS: NavItem[] = [
 ];
 
 export function pageTitle(page: PageId): string {
+  if (page === "telegram-authorization") return "Telegram authorization";
   return NAV_ITEMS.find((item) => item.id === page)?.label ?? "Overview";
 }

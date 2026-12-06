@@ -14,6 +14,7 @@ describe("desktop navigation", () => {
       "activity",
       "settings",
     ]);
+    expect(pageTitle("telegram-authorization")).toBe("Telegram authorization");
     expect(pageTitle("developer-tools")).toBe("Developer Tools");
     expect(new Set(NAV_ITEMS.map((item) => item.id)).size).toBe(
       NAV_ITEMS.length,
