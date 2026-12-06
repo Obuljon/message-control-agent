@@ -6,6 +6,15 @@ export type MaxAccountStatus = {
   state: "credential_saved" | "connected" | "auth_required" | "permission_denied" | "unavailable" | "failed";
 };
 
+export type TelegramStatus = {
+  integration: "official_tdlib";
+  state: "disabled";
+  authenticated: boolean;
+  account: string | null;
+  capabilities: ["user_authorization", "chat_discovery", "incoming_updates", "authorized_text"];
+  message: string;
+};
+
 export function getRuntimeStatus(): Promise<RuntimeStatus> {
   return invoke<RuntimeStatus>("get_runtime_status");
 }
@@ -38,4 +47,8 @@ export function testMaxConnection(accountId: string): Promise<MaxAccountStatus> 
 
 export function deleteMaxCredential(accountId: string): Promise<MaxAccountStatus> {
   return invoke<MaxAccountStatus>("delete_max_credential", { accountId });
+}
+
+export function getTelegramStatus(): Promise<TelegramStatus> {
+  return invoke<TelegramStatus>("get_telegram_status");
 }

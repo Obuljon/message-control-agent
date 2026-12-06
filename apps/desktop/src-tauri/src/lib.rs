@@ -47,6 +47,22 @@ struct MaxAccountStatus {
     state: MaxConnectionState,
 }
 
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum TelegramConnectionState {
+    Disabled,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct TelegramStatus {
+    integration: &'static str,
+    state: TelegramConnectionState,
+    authenticated: bool,
+    account: Option<&'static str>,
+    capabilities: [&'static str; 4],
+    message: &'static str,
+}
+
 fn max_credential_key(account_id: &AccountId) -> Result<CredentialKey, String> {
     CredentialKey::new(format!("max:account:{account_id}"))
         .map_err(|_| "MAX account identifier is invalid".to_owned())
@@ -54,6 +70,23 @@ fn max_credential_key(account_id: &AccountId) -> Result<CredentialKey, String> {
 
 fn max_account_id(value: String) -> Result<AccountId, String> {
     AccountId::new(value).map_err(|_| "MAX account identifier is invalid".to_owned())
+}
+
+#[tauri::command]
+fn get_telegram_status() -> TelegramStatus {
+    TelegramStatus {
+        integration: "official_tdlib",
+        state: TelegramConnectionState::Disabled,
+        authenticated: false,
+        account: None,
+        capabilities: [
+            "user_authorization",
+            "chat_discovery",
+            "incoming_updates",
+            "authorized_text",
+        ],
+        message: "Native TDLib transport is not enabled in this build; no Telegram account is connected.",
+    }
 }
 
 fn map_credential_error(error: CredentialError) -> String {
@@ -441,7 +474,8 @@ pub fn run() {
             quit_application,
             save_max_credential,
             test_max_connection,
-            delete_max_credential
+            delete_max_credential,
+            get_telegram_status
         ])
         .build(tauri::generate_context!())
         .expect("error while building WALL-E")

@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { StatusCard } from "./components/StatusCard";
-import { deleteMaxCredential, getRuntimeSettings, getRuntimeStatus, saveMaxCredential, setAutostart, setRuntimeSettings, testMaxConnection, updateRuntimeStatus, type MaxAccountStatus } from "./lib/runtime";
+import { deleteMaxCredential, getRuntimeSettings, getRuntimeStatus, getTelegramStatus, saveMaxCredential, setAutostart, setRuntimeSettings, testMaxConnection, updateRuntimeStatus, type MaxAccountStatus, type TelegramStatus } from "./lib/runtime";
 import { fallbackStatus, type RuntimeSettings, type RuntimeStatus } from "./lib/status";
 
 function App() {
@@ -10,6 +10,7 @@ function App() {
     close_to_tray: true,
     notifications_enabled: true,
   });
+  const [telegramStatus, setTelegramStatus] = useState<TelegramStatus | null>(null);
 
   useEffect(() => {
     void getRuntimeStatus()
@@ -18,6 +19,7 @@ function App() {
         // Browser previews do not expose Tauri IPC; the safe fallback is intentional.
       });
     void getRuntimeSettings().then(setSettings).catch(() => undefined);
+    void getTelegramStatus().then(setTelegramStatus).catch(() => undefined);
   }, []);
 
   const updateSetting = (next: RuntimeSettings) => {
@@ -80,6 +82,8 @@ function App() {
         </section>
 
         <MaxAccountPanel />
+
+        <TelegramPanel status={telegramStatus} />
 
         <section className="mt-6 grid gap-6 md:grid-cols-2">
           <InfoCard
@@ -153,6 +157,44 @@ function MaxAccountPanel() {
       <div className="mt-3 flex flex-wrap items-center gap-4">
         <button disabled={busy} onClick={remove} className="text-sm text-rose-300 disabled:opacity-50">Remove stored credential</button>
         {message && <p role="status" className="text-sm text-amber-200">{message}</p>}
+      </div>
+    </section>
+  );
+}
+
+function TelegramPanel({ status }: { status: TelegramStatus | null }) {
+  return (
+    <section className="mt-6 rounded-2xl border border-slate-800 bg-slate-900/70 p-6">
+      <div className="flex flex-wrap items-start justify-between gap-4">
+        <div>
+          <p className="text-xs font-semibold uppercase tracking-[0.24em] text-cyan-300">Telegram · TDLib</p>
+          <h2 className="mt-2 text-xl font-semibold text-white">User-account integration</h2>
+          <p className="mt-2 max-w-2xl text-sm leading-6 text-slate-400">
+            The official TDLib transport boundary and synthetic adapter tests are ready. Native TDLib, account authentication, phone numbers, codes and live messages remain disabled until their separate supply-chain and encrypted-storage gates pass.
+          </p>
+        </div>
+        <span className="rounded-full border border-amber-400/40 px-3 py-1 text-xs text-amber-200">
+          {status?.state.replaceAll("_", " ") ?? "status unavailable"}
+        </span>
+      </div>
+      <div className="mt-5 grid gap-3 sm:grid-cols-2">
+        <div className="rounded-xl border border-slate-800 bg-slate-950/60 p-4 text-sm text-slate-300">
+          <p className="font-semibold text-white">Authentication</p>
+          <p className="mt-2">{status?.authenticated ? "Authenticated account available." : "No account connected; live authentication is disabled."}</p>
+        </div>
+        <div className="rounded-xl border border-slate-800 bg-slate-950/60 p-4 text-sm text-slate-300">
+          <p className="font-semibold text-white">Planned capabilities</p>
+          <div className="mt-2 flex flex-wrap gap-2">
+            {(status?.capabilities ?? ["user_authorization", "chat_discovery", "incoming_updates", "authorized_text"]).map((capability) => (
+              <span key={capability} className="rounded-full border border-slate-700 px-2 py-1 text-xs text-slate-400">{capability.replaceAll("_", " ")}</span>
+            ))}
+          </div>
+        </div>
+      </div>
+      <div className="mt-4 flex flex-wrap items-center gap-4">
+        <button disabled className="rounded-lg border border-slate-700 px-4 py-2 text-sm font-semibold text-slate-500">Connect account</button>
+        <button disabled className="text-sm text-slate-600">Disconnect</button>
+        <p role="status" className="text-sm text-amber-200">{status?.message ?? "Telegram status is available only inside the desktop shell."}</p>
       </div>
     </section>
   );
