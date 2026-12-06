@@ -254,7 +254,7 @@ impl TelegramApplicationConfig {
 
         #[cfg(not(test))]
         {
-            let _ = dotenvy::dotenv();
+            let _ = dotenvy::from_path(telegram_development_env_path());
             let api_id = std::env::var("TG_API_ID")
                 .map_err(|_| TelegramApplicationConfigError::MissingApiId)?;
             let api_hash = std::env::var("TG_API_HASH")
@@ -279,6 +279,11 @@ impl TelegramApplicationConfig {
             .map_err(|_| TelegramApplicationConfigError::InvalidApiHash)?;
         Ok(Self { api_id, api_hash })
     }
+}
+
+#[cfg(not(test))]
+fn telegram_development_env_path() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../.env")
 }
 
 fn telegram_application_config_state(

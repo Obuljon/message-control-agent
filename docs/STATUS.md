@@ -23,6 +23,13 @@ reported as a typed readiness blocker in Developer Tools and on the Telegram
 authorization page. The debug authorization gate remains independent and
 default-deny.
 
+The startup defect was that `dotenvy::dotenv()` searched relative to the Tauri
+development working directory (`apps/desktop`) instead of the repository root.
+Rust now resolves the development file from the desktop manifest path to
+`../../../.env`, while explicitly supplied process environment variables still
+take precedence. The tracked template was also verified to contain only empty
+placeholders.
+
 See [ADR-0021](adr/0021-telegram-application-configuration.md) for the
 boundary and account-session isolation decision.
 
@@ -38,6 +45,11 @@ Verification for this change:
 | `bun run tauri build --debug` | PASS |
 | Linux `WALLE_ENABLE_TELEGRAM_AUTHORIZATION=1 bun run tauri dev` | Process startup PASS — local `.env` path loaded by Rust; TDLib initialized; bounded shutdown, no panic |
 | Linux GUI click verification | INCOMPLETE — `wmctrl` and `xdotool` unavailable |
+
+Additional native checks executed separately with synthetic/disposable data:
+
+- Linux Secret Service encrypted-storage test: PASS.
+- Source-built TDLib readiness test without authentication: PASS.
 
 ## Telegram authorization readiness follow-up
 
