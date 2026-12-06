@@ -49,6 +49,12 @@ pub enum NativeTransportError {
     MissingSymbol(&'static str),
 }
 
+/// Evidence from a non-authenticating request against a real TDLib client.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NativeClientVerification {
+    pub tdlib_version: String,
+}
+
 #[derive(Debug, Clone)]
 pub struct NativeTdJsonTransportConfig {
     pub library_path: PathBuf,
@@ -408,6 +414,39 @@ impl NativeTdJsonTransport {
             self.disconnect(&account_id).await?;
         }
         Ok(())
+    }
+
+    /// Verifies the loaded library and a newly-created TDLib client without
+    /// setting account parameters or authenticating. The `getOption` request
+    /// is local and only asks TDLib for its version.
+    pub async fn verify_native_client(
+        &self,
+    ) -> Result<NativeClientVerification, TelegramTransportError> {
+        let probe_path = self.config.session_root.join("readiness-probe");
+        std::fs::create_dir_all(probe_path.join("files"))
+            .map_err(|_| TelegramTransportError::NativeUnavailable)?;
+        restrict_directory(&probe_path).map_err(|_| TelegramTransportError::NativeUnavailable)?;
+        restrict_directory(&probe_path.join("files"))
+            .map_err(|_| TelegramTransportError::NativeUnavailable)?;
+
+        let session =
+            TdSession::new(self.library.clone(), probe_path.clone(), self.config.queue_capacity)?;
+        let response =
+            self.request(&session, json!({ "@type": "getOption", "name": "version" })).await;
+        let close = self.close_session(session).await;
+        let cleanup = std::fs::remove_dir_all(&probe_path)
+            .map_err(|_| TelegramTransportError::NativeUnavailable);
+
+        let response = response?;
+        close?;
+        cleanup?;
+        let version = response
+            .get("value")
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+            .ok_or(TelegramTransportError::NativeProtocol)?
+            .to_owned();
+        Ok(NativeClientVerification { tdlib_version: version })
     }
 }
 

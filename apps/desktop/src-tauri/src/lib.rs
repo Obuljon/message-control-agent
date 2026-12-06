@@ -7,6 +7,7 @@ use tauri::menu::{Menu, MenuItem};
 use tauri::tray::TrayIconBuilder;
 use tauri::{AppHandle, Manager, WindowEvent};
 use wall_e_adapter_max::{MaxAdapter, ReqwestMaxTransport};
+use wall_e_adapter_telegram::{NativeTdJsonTransport, NativeTdJsonTransportConfig};
 use wall_e_core::{
     AccountId, CredentialError, CredentialKey, CredentialStore, RuntimeStatus, SecretValue,
 };
@@ -54,15 +55,47 @@ enum TelegramConnectionState {
 }
 
 #[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum TelegramNativeState {
+    LibraryUnavailable,
+    LibraryAvailable,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum TelegramClientState {
+    NotChecked,
+    Verified,
+    VerificationFailed,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum TelegramVaultState {
+    Available,
+    Unavailable,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum TelegramStorageState {
+    Unavailable,
+}
+
+#[derive(Debug, Clone, Serialize)]
 struct TelegramStatus {
     integration: &'static str,
-    native_transport: &'static str,
+    native_transport: TelegramNativeState,
+    native_client: TelegramClientState,
+    tdlib_version: Option<String>,
+    credential_vault: TelegramVaultState,
+    protected_storage: TelegramStorageState,
     security_ready: bool,
     state: TelegramConnectionState,
     authenticated: bool,
     account: Option<&'static str>,
     capabilities: [&'static str; 4],
-    message: &'static str,
+    message: String,
 }
 
 fn max_credential_key(account_id: &AccountId) -> Result<CredentialKey, String> {
@@ -74,11 +107,77 @@ fn max_account_id(value: String) -> Result<AccountId, String> {
     AccountId::new(value).map_err(|_| "MAX account identifier is invalid".to_owned())
 }
 
+fn tdlib_library_name() -> &'static str {
+    #[cfg(target_os = "windows")]
+    {
+        "tdjson.dll"
+    }
+    #[cfg(target_os = "macos")]
+    {
+        "libtdjson.dylib"
+    }
+    #[cfg(target_os = "linux")]
+    {
+        "libtdjson.so"
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+    {
+        "libtdjson.so"
+    }
+}
+
+fn configured_tdlib_path(app: &AppHandle) -> Option<PathBuf> {
+    if cfg!(debug_assertions)
+        && let Some(path) = std::env::var_os("WALLE_TDLIB_LIBRARY")
+    {
+        let path = PathBuf::from(path);
+        if path.is_absolute() {
+            return Some(path);
+        }
+    }
+    app.path().resource_dir().ok().map(|path| path.join("tdlib").join(tdlib_library_name()))
+}
+
+fn probe_root(app: &AppHandle) -> Option<PathBuf> {
+    app.path().app_cache_dir().ok().map(|path| path.join("telegram-readiness"))
+}
+
 #[tauri::command]
-fn get_telegram_status() -> TelegramStatus {
+async fn get_telegram_status(app: AppHandle) -> TelegramStatus {
+    let credential_vault = match OsCredentialStore::probe() {
+        Ok(()) => TelegramVaultState::Available,
+        Err(_) => TelegramVaultState::Unavailable,
+    };
+    let mut native_transport = TelegramNativeState::LibraryUnavailable;
+    let mut native_client = TelegramClientState::NotChecked;
+    let mut tdlib_version = None;
+    if let (Some(library_path), Some(session_root)) =
+        (configured_tdlib_path(&app), probe_root(&app))
+    {
+        let config = NativeTdJsonTransportConfig {
+            library_path,
+            session_root,
+            request_timeout: std::time::Duration::from_secs(10),
+            queue_capacity: 32,
+        };
+        if let Ok(transport) = NativeTdJsonTransport::new(config) {
+            native_transport = TelegramNativeState::LibraryAvailable;
+            match transport.verify_native_client().await {
+                Ok(verification) => {
+                    tdlib_version = Some(verification.tdlib_version);
+                    native_client = TelegramClientState::Verified;
+                }
+                Err(_) => native_client = TelegramClientState::VerificationFailed,
+            }
+        }
+    }
     TelegramStatus {
         integration: "official_tdlib",
-        native_transport: "feature_gated_unregistered",
+        native_transport,
+        native_client,
+        tdlib_version,
+        credential_vault,
+        protected_storage: TelegramStorageState::Unavailable,
         security_ready: false,
         state: TelegramConnectionState::Disabled,
         authenticated: false,
@@ -89,7 +188,7 @@ fn get_telegram_status() -> TelegramStatus {
             "incoming_updates",
             "authorized_text",
         ],
-        message: "Native TDLib is feature-gated and not registered; secure session and encrypted-storage gates remain incomplete.",
+        message: "Native readiness is reported from the packaged TDLib probe; live authentication remains disabled until protected storage and owner-approval gates pass.".to_owned(),
     }
 }
 

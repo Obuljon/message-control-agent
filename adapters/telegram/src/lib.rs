@@ -26,7 +26,10 @@ use wall_e_runtime::{
 mod native;
 
 #[cfg(feature = "native-tdlib")]
-pub use native::{NativeTdJsonTransport, NativeTdJsonTransportConfig, NativeTransportError};
+pub use native::{
+    NativeClientVerification, NativeTdJsonTransport, NativeTdJsonTransportConfig,
+    NativeTransportError,
+};
 
 const MAX_TELEGRAM_TEXT_CHARS: usize = 4_096;
 const TELEGRAM_UPDATE_STREAM: &str = "telegram:updates";

@@ -13,6 +13,21 @@ impl OsCredentialStore {
     fn entry(key: &CredentialKey) -> Result<Entry, CredentialError> {
         Entry::new(SERVICE_NAME, key.as_str()).map_err(map_keyring_error)
     }
+
+    /// Performs a read-only keyring availability check without creating or
+    /// modifying a credential.
+    pub fn probe() -> Result<(), CredentialError> {
+        let timestamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(|_| CredentialError::OperationFailed)?
+            .as_nanos();
+        let key = CredentialKey::new(format!("readiness:probe:{}:{timestamp}", std::process::id()))
+            .map_err(|_| CredentialError::OperationFailed)?;
+        match Self::entry(&key)?.get_password() {
+            Ok(_) | Err(KeyringError::NoEntry) => Ok(()),
+            Err(error) => Err(map_keyring_error(error)),
+        }
+    }
 }
 
 impl CredentialStore for OsCredentialStore {

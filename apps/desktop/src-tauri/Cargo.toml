@@ -22,6 +22,7 @@ tauri-plugin-notification = "2"
 tauri-plugin-single-instance = "2"
 tauri-plugin-window-state = "2"
 wall-e-adapter-max = { path = "../../../adapters/max" }
+wall-e-adapter-telegram = { path = "../../../adapters/telegram", features = ["native-tdlib"] }
 wall-e-core.workspace = true
 wall-e-platform.workspace = true
 wall-e-runtime.workspace = true

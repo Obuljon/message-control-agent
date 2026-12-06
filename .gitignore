@@ -10,6 +10,7 @@ apps/desktop/dist/
 # Tauri generated artifacts and local signing material
 apps/desktop/src-tauri/target/
 apps/desktop/src-tauri/gen/
+/.native/
 *.key
 *.key.pub
 
