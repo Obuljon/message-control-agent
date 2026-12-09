@@ -19,7 +19,7 @@ export type TelegramStatus = {
   tdlib_version: string | null;
   credential_vault: "available" | "unavailable";
   protected_storage: "starting" | "available" | "unavailable";
-  application_config: "available" | "missing" | "invalid";
+  application_config: "available" | "configuration_unavailable";
   security_ready: boolean;
   state:
     | "disabled"

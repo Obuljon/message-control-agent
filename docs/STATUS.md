@@ -1,10 +1,10 @@
 # Implementation status
 
-- State: `TELEGRAM_CLIENT_MVP_ACCEPTANCE`
-- Date: 2026-12-07
+- State: `TELEGRAM_NATIVE_CLIENT_CONFIGURATION_REVIEW`
+- Date: 2026-12-10
 - Branch: `feat/telegram-client-mvp`
 - Native verification baseline: `801723a`
-- Working tree: clean after Telegram client acceptance review
+- Working tree: implementation changes and an uncommitted audit document are present
 - Local `main`: `cb53c9b` — reviewed AI provider foundation fast-forward
 - Protected runtime: integrated and Linux-verified
 
@@ -85,27 +85,19 @@ cleanup remain pending explicit owner approval. No remote push has occurred.
 See [the incident report](TELEGRAM_CREDENTIAL_INCIDENT.md) for the scan results,
 official management links, and the safe cleanup procedure.
 
-## Application-level Telegram API configuration
+## Historical application-level Telegram API configuration
 
-Telegram application credentials are now loaded by the Rust desktop process
-from the untracked repository-root `.env` file using `TG_API_ID` and
-`TG_API_HASH`. The frontend no longer accepts or sends these values through
-IPC. The same validated application configuration is reused for explicitly
-authorized accounts, while each account retains a separate encrypted TDLib
-session key in the native credential vault.
+The earlier implementation loaded `TG_API_ID` and `TG_API_HASH` from an
+untracked repository-root `.env` file. That mode has been removed. The current
+desktop process uses the build-time application-owned provider documented in
+[ADR-0021](adr/0021-telegram-application-configuration.md), reports
+`configuration_unavailable` when it is not provisioned, and keeps the default
+authorization gate closed.
 
-The committed [`.env.example`](../.env.example) contains empty placeholders.
-Changing `.env` requires restarting WALL-E. Missing or invalid configuration is
-reported as a typed readiness blocker in Developer Tools and on the Telegram
-authorization page. The debug authorization gate remains independent and
-default-deny.
-
-The startup defect was that `dotenvy::dotenv()` searched relative to the Tauri
-development working directory (`apps/desktop`) instead of the repository root.
-Rust now resolves the development file from the desktop manifest path to
-`../../../.env`, while explicitly supplied process environment variables still
-take precedence. The tracked template was also verified to contain only empty
-placeholders.
+The historical `.env.example` template is no longer part of the current tree.
+The credential incident remains reachable in local Git history and is tracked
+in [the incident report](TELEGRAM_CREDENTIAL_INCIDENT.md); rotation and any
+history cleanup still require owner action.
 
 See [ADR-0021](adr/0021-telegram-application-configuration.md) for the
 boundary and account-session isolation decision.
@@ -711,3 +703,42 @@ Synthetic transition, validation, redaction and account-isolation tests pass.
 No live account, phone number, code, password, message or AI operation was
 used. The authorization UI is ready for a separately approved, manually
 observed account test; that test has not been performed.
+
+## Native Telegram client runtime decision and configuration
+
+On 2026-12-10, the native Telegram client review retained the existing
+feature-gated TDLib 1.8.71 runtime as the single authoritative Telegram
+runtime. `grammers-client`/`grammers-session` were evaluated but not added; a
+second MTProto runtime would duplicate session ownership, authorization,
+updates and security review. See [ADR-0023](adr/0023-telegram-runtime-tdlib-over-grammers.md).
+
+The repository-root `.env` configuration mode was removed. The Rust desktop
+composition layer now reads application-owned build-time values named
+`WALLE_TELEGRAM_API_ID` and `WALLE_TELEGRAM_API_HASH` through an internal
+provider. Missing values produce the explicit `configuration_unavailable`
+state. The frontend receives only availability and sanitized blocker text; the
+values are never logged, persisted in account rows or sent through IPC. See
+[ADR-0021](adr/0021-telegram-application-configuration.md).
+
+Normal users do not configure Telegram API credentials. Development and release
+owners must provision the build environment through a protected secret
+mechanism. Application credentials embedded in a distributed desktop binary
+are not confidential from its user. The old `.env.example` template was
+removed from the current tree; the historical credential incident remains in
+local Git history and still requires owner-controlled rotation and any approved
+history cleanup.
+
+Verification for this change:
+
+| Check | Result |
+|---|---|
+| `cargo fmt --all -- --check` | PASS |
+| `cargo check --workspace --locked` | PASS |
+| `cargo clippy --workspace --all-targets --locked -- -D warnings` | PASS |
+| `cargo test --workspace --locked --quiet` | PASS — 88 passed, 2 environment/native tests intentionally ignored |
+| Synthetic build-time Telegram configuration compile check | PASS — `WALLE_TELEGRAM_API_ID/HASH` were synthetic and not logged |
+| `bash scripts/check-no-secrets.sh` | PASS |
+| `bun run lint`, `bun run typecheck`, `bun run test`, `bun run build` | PASS — 5 frontend tests |
+| `bun run tauri build --debug` | PASS |
+| Linux bounded `bun run tauri dev` without authorization gate | INCOMPLETE — exit code 1; no panic, port-conflict or secret-pattern evidence; GUI unavailable |
+| Live Telegram authorization/message exchange | NOT RUN |

@@ -9,28 +9,18 @@ if git ls-files --error-unmatch .env >/dev/null 2>&1; then
   failed=1
 fi
 
-if git ls-files | grep -E '(^|/)\.env($|\.)' | grep -v '^\.env\.example$' >/dev/null; then
+while IFS= read -r env_file; do
+  [[ -z "$env_file" || ! -e "$env_file" ]] && continue
   echo "secret guard: an unapproved environment file is tracked"
   failed=1
-fi
+done < <(git ls-files | grep -E '(^|/)\.env($|\.)' || true)
 
-if [[ -f .env.example ]] && awk -F= '
-  $1 == "TG_API_ID" { id = 1; if ($2 != "") { bad = 1 } }
-  $1 == "TG_API_HASH" { hash = 1; if ($2 != "") { bad = 1 } }
-  END { exit !(id && hash) || bad }
-' .env.example; then
-  :
-else
-  echo "secret guard: .env.example must contain empty Telegram placeholders"
-  failed=1
-fi
-
-if git grep -q -E 'TG_API_ID[[:space:]]*=[[:space:]]*[0-9]{4,}' -- ':!.env.example'; then
+if git grep -q -E '(TG_API_ID|WALLE_TELEGRAM_API_ID)[[:space:]]*=[[:space:]]*[0-9]{4,}' -- ':!docs/**'; then
   echo "secret guard: non-placeholder Telegram API ID assignment found"
   failed=1
 fi
 
-if git grep -q -E 'TG_API_HASH[[:space:]]*=[[:space:]]*[[:alnum:]]{16,}' -- ':!.env.example'; then
+if git grep -q -E '(TG_API_HASH|WALLE_TELEGRAM_API_HASH)[[:space:]]*=[[:space:]]*[[:alnum:]]{16,}' -- ':!docs/**'; then
   echo "secret guard: non-placeholder Telegram API hash assignment found"
   failed=1
 fi

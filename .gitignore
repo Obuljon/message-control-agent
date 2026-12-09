@@ -17,7 +17,6 @@ apps/desktop/src-tauri/gen/
 # Local environment and OS/editor files
 .env
 .env.*
-!.env.example
 .DS_Store
 Thumbs.db
 .idea/

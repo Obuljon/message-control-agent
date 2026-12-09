@@ -8,9 +8,9 @@ remains disabled unless a separately approved debug gate is explicitly enabled.
 The desktop composition layer owns the authorization IPC and delegates protocol
 operations to the existing account-scoped native TDLib transport. Rust validates
 account identifiers and input shapes, loads the application-owned API ID and API
-hash from the repository-root `.env` only in the Rust process, and stores each
-account's TDLib database key through the native credential vault. React never
-receives an application credential or session key.
+hash from build-time provisioned values only in the Rust process, and stores
+each account's TDLib database key through the native credential vault. React
+never receives an application credential or session key.
 
 The live path is default-deny. For a separately approved Linux test only, the
 owner must explicitly launch the debug application with
@@ -33,16 +33,13 @@ security review for the test account.
    WALLE_ENABLE_TELEGRAM_AUTHORIZATION=1 bun run tauri dev
    ```
 
-3. Create or edit the untracked repository-root `.env` file using the empty
-   placeholders from [`.env.example`](../.env.example):
-
-   ```text
-   TG_API_ID=<owner application's numeric API ID>
-   TG_API_HASH=<owner application's API hash>
-   ```
-
-   Rust loads these values at startup. They are never returned through IPC,
-   rendered by React, logged or bundled. Restart WALL-E after changing `.env`.
+3. Provision the owner application's values to the build environment using a
+   secret manager or protected process environment. The internal build names
+   are `WALLE_TELEGRAM_API_ID` and `WALLE_TELEGRAM_API_HASH`; do not place the
+   values in source, `.env`, shell history, logs or issue trackers. The values
+   are validated in Rust and are never returned through IPC, rendered by React,
+   logged or bundled into the frontend. A distributed binary is inspectable,
+   so embedded application credentials are not confidential from its user.
 4. Confirm Developer Tools diagnostics show application config available,
    `Authorization gate` enabled, protected storage available, credential vault
    available, native client verified, and runtime state `ready for
@@ -91,7 +88,8 @@ separate.
   account can use another account's session path.
 - No message history, incoming updates, outbound messages or AI processing is
   enabled by this authorization surface.
-- The API hash must belong to the user's own approved Telegram application.
+- The API hash must belong to the owner's approved Telegram application and be
+  provisioned by the build owner.
 - No automated tests use live credentials, live accounts or network access.
 
 The implementation follows TDLib's asynchronous `updateAuthorizationState`

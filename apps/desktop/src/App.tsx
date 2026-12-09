@@ -1116,19 +1116,6 @@ function DeveloperToolsPage({
           authorizes a real account by itself.
         </span>
       </div>
-      <section className="panel">
-        <SectionHeading
-          eyebrow="Application configuration"
-          title="Telegram API configuration"
-        />
-        <p className="panel-copy">
-          Rust loads the application-owned Telegram credentials from the local
-          repository-root <code>.env</code> file at startup. The supported keys
-          are <code>TG_API_ID</code> and <code>TG_API_HASH</code>; values are
-          never sent to React, returned by IPC, logged, or bundled into the
-          frontend. Restart WALL-E after changing this file.
-        </p>
-      </section>
       <TelegramDiagnostics status={telegramStatus} />
       <SyntheticTelegramPanel showAuthorization />
     </>

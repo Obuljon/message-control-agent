@@ -34,6 +34,7 @@ use wall_e_runtime::{
 mod mvp_state;
 mod scheduler;
 mod storage;
+mod telegram;
 mod telegram_lifecycle;
 
 use mvp_state::{
@@ -42,6 +43,7 @@ use mvp_state::{
 };
 use scheduler::DesktopTaskExecutor;
 use storage::{ProtectedStorageRuntime, ProtectedStorageStatus};
+use telegram::application_config::TelegramApplicationConfig;
 use telegram_lifecycle::{TelegramAuthorizationHandle, TelegramLifecycle};
 
 struct AppRuntime {
@@ -232,81 +234,16 @@ enum TelegramStorageState {
 #[serde(rename_all = "snake_case")]
 enum TelegramApplicationConfigState {
     Available,
-    Missing,
-    Invalid,
-}
-
-#[derive(Clone)]
-struct TelegramApplicationConfig {
-    api_id: i32,
-    api_hash: SecretValue,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum TelegramApplicationConfigError {
-    MissingApiId,
-    MissingApiHash,
-    InvalidApiId,
-    InvalidApiHash,
-}
-
-impl TelegramApplicationConfig {
-    fn load() -> Result<Self, TelegramApplicationConfigError> {
-        #[cfg(test)]
-        {
-            Self::from_values("12345", "synthetic-api-hash")
-        }
-
-        #[cfg(not(test))]
-        {
-            let _ = dotenvy::from_path(telegram_development_env_path());
-            let api_id = std::env::var("TG_API_ID")
-                .map_err(|_| TelegramApplicationConfigError::MissingApiId)?;
-            let api_hash = std::env::var("TG_API_HASH")
-                .map_err(|_| TelegramApplicationConfigError::MissingApiHash)?;
-            Self::from_values(&api_id, &api_hash)
-        }
-    }
-
-    fn from_values(api_id: &str, api_hash: &str) -> Result<Self, TelegramApplicationConfigError> {
-        let api_id = api_id
-            .trim()
-            .parse::<i32>()
-            .map_err(|_| TelegramApplicationConfigError::InvalidApiId)?;
-        if api_id <= 0 {
-            return Err(TelegramApplicationConfigError::InvalidApiId);
-        }
-        let api_hash = api_hash.trim();
-        if api_hash.is_empty() || api_hash.chars().count() > 256 {
-            return Err(TelegramApplicationConfigError::InvalidApiHash);
-        }
-        let api_hash = SecretValue::new(api_hash.to_owned())
-            .map_err(|_| TelegramApplicationConfigError::InvalidApiHash)?;
-        Ok(Self { api_id, api_hash })
-    }
-}
-
-#[cfg(not(test))]
-fn telegram_development_env_path() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../.env")
+    ConfigurationUnavailable,
 }
 
 fn telegram_application_config_state(
     config: &Option<TelegramApplicationConfig>,
-    error: Option<TelegramApplicationConfigError>,
 ) -> TelegramApplicationConfigState {
     if config.is_some() {
         TelegramApplicationConfigState::Available
-    } else if matches!(
-        error,
-        Some(
-            TelegramApplicationConfigError::InvalidApiId
-                | TelegramApplicationConfigError::InvalidApiHash
-        )
-    ) {
-        TelegramApplicationConfigState::Invalid
     } else {
-        TelegramApplicationConfigState::Missing
+        TelegramApplicationConfigState::ConfigurationUnavailable
     }
 }
 
@@ -793,15 +730,9 @@ fn telegram_authorization_blocked_reason(
         );
     }
     match application_config {
-        TelegramApplicationConfigState::Missing => {
+        TelegramApplicationConfigState::ConfigurationUnavailable => {
             return Some(
-                "Telegram application configuration is missing. Set TG_API_ID and TG_API_HASH in the repository-root .env file, then restart WALL-E."
-                    .to_owned(),
-            );
-        }
-        TelegramApplicationConfigState::Invalid => {
-            return Some(
-                "Telegram application configuration is invalid. TG_API_ID must be positive and TG_API_HASH must be non-empty."
+                "Application-owned Telegram credentials are not provisioned in this build. The owner must provision WALLE_TELEGRAM_API_ID and WALLE_TELEGRAM_API_HASH at build time; they are never entered in WALL-E or sent through IPC."
                     .to_owned(),
             );
         }
@@ -1023,7 +954,7 @@ async fn start_telegram_authorization(
         .telegram_application_config
         .clone()
         .ok_or_else(|| {
-            "Telegram application configuration is missing or invalid; set TG_API_ID and TG_API_HASH in the repository-root .env file and restart WALL-E"
+            "Application-owned Telegram credentials are not provisioned in this build; the owner must provision WALLE_TELEGRAM_API_ID and WALLE_TELEGRAM_API_HASH at build time"
                 .to_owned()
         })?;
     let settings = TelegramAccountSettings { api_id: application_config.api_id }
@@ -1703,12 +1634,9 @@ impl AppRuntime {
         library_path: Option<PathBuf>,
         session_root: Option<PathBuf>,
     ) -> Result<Self, BackgroundStartError> {
-        let telegram_application_config_result = TelegramApplicationConfig::load();
-        let telegram_application_config = telegram_application_config_result.clone().ok();
-        let telegram_application_config_state = telegram_application_config_state(
-            &telegram_application_config,
-            telegram_application_config_result.err(),
-        );
+        let telegram_application_config = TelegramApplicationConfig::load().ok();
+        let telegram_application_config_state =
+            telegram_application_config_state(&telegram_application_config);
         let mut service = RuntimeService::default();
         service.set_settings(state.settings);
         if state.automation_paused {
@@ -2192,6 +2120,7 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::telegram::application_config::TelegramApplicationConfigError;
 
     #[tokio::test]
     async fn telegram_chat_scope_is_verified_before_remote_operations() {
@@ -2292,7 +2221,7 @@ mod tests {
         assert_eq!(config.api_id, 12345);
         assert_eq!(format!("{:?}", config.api_hash), "SecretValue(REDACTED)");
         assert_eq!(
-            telegram_application_config_state(&Some(config), None,),
+            telegram_application_config_state(&Some(config)),
             TelegramApplicationConfigState::Available
         );
     }
@@ -2308,25 +2237,8 @@ mod tests {
             Err(TelegramApplicationConfigError::InvalidApiHash)
         ));
         assert_eq!(
-            telegram_application_config_state(
-                &None,
-                Some(TelegramApplicationConfigError::MissingApiId),
-            ),
-            TelegramApplicationConfigState::Missing
-        );
-        assert_eq!(
-            telegram_application_config_state(
-                &None,
-                Some(TelegramApplicationConfigError::MissingApiHash),
-            ),
-            TelegramApplicationConfigState::Missing
-        );
-        assert_eq!(
-            telegram_application_config_state(
-                &None,
-                Some(TelegramApplicationConfigError::InvalidApiHash),
-            ),
-            TelegramApplicationConfigState::Invalid
+            telegram_application_config_state(&None),
+            TelegramApplicationConfigState::ConfigurationUnavailable
         );
     }
 

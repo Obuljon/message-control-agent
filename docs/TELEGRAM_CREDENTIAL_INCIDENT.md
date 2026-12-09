@@ -8,9 +8,10 @@ Status: contained locally; credential rotation and history cleanup require owner
 
 Commit `14fbc77` added non-empty Telegram application credential values to the
 tracked `.env.example` file. The current branch has not been pushed remotely.
-Commit `94b7cc0` replaced the working-tree template with empty placeholders and
-kept the real development `.env` untracked and ignored. The exposed values
-remain reachable in local Git history until that history is explicitly cleaned.
+Commit `94b7cc0` sanitized the working-tree template. The application no
+longer reads repository-root `.env` files; any local `.env` remains ignored only
+as a defensive measure. The exposed values remain reachable in local Git
+history until that history is explicitly cleaned.
 
 The values are not repeated in this document, logs, command output, or reports.
 
@@ -19,8 +20,7 @@ The values are not repeated in this document, logs, command output, or reports.
 The following checks were performed without displaying credential material:
 
 - `.env` is not tracked and is ignored by the repository.
-- The current tracked `.env.example` contains empty `TG_API_ID` and
-  `TG_API_HASH` placeholders.
+- The current tree no longer uses a tracked `.env.example` configuration file.
 - The affected credential material was found in local reachable history only at
   `14fbc77`.
 - No matching material was found in the current generated `target` or desktop
@@ -40,8 +40,9 @@ application owners to `my.telegram.org` to manage API applications and obtain
 the API ID and hash. The official material does not document a separate hash
 rotation button. The owner should use the official revoke/delete control shown
 for the affected application, or delete and recreate the application there if
-that is the available official control, then update the untracked local `.env`
-with the replacement values.
+that is the available official control, then provision replacement values only
+through the protected build environment using `WALLE_TELEGRAM_API_ID` and
+`WALLE_TELEGRAM_API_HASH`.
 
 Telegram's [API terms](https://core.telegram.org/api/terms) also require the
 application owner to protect API credentials and use the API in accordance
@@ -73,8 +74,7 @@ provider; remote cleanup cannot be assumed from a local rewrite.
 
 ## Regression prevention
 
-`scripts/check-no-secrets.sh` verifies that `.env` is not tracked, the example
-template contains empty Telegram placeholders, and obvious non-placeholder
-Telegram assignments are absent from tracked source. CI runs this guard before
-the build and test gates. It intentionally reports only generic findings and
-never prints secret values.
+`scripts/check-no-secrets.sh` verifies that environment files are not tracked
+and that obvious non-placeholder Telegram assignments are absent from tracked
+source. CI runs this guard before the build and test gates. It intentionally
+reports only generic findings and never prints secret values.

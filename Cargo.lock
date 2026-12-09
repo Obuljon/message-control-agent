@@ -5367,7 +5367,6 @@ name = "wall-e-desktop"
 version = "0.1.0"
 dependencies = [
  "async-trait",
- "dotenvy",
  "getrandom 0.3.4",
  "hex",
  "serde",
