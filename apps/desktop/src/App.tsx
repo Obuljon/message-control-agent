@@ -5,6 +5,7 @@ import {
   Bot,
   Check,
   ChevronDown,
+  ChevronLeft,
   CircleHelp,
   Cloud,
   ExternalLink,
@@ -33,6 +34,10 @@ import {
 } from "lucide-react";
 import { NAV_ITEMS, type PageId, pageTitle } from "./lib/navigation";
 import { statusTone, taskRunTone, type StatusTone } from "./lib/statusTone";
+import {
+  readSidebarCollapsed,
+  writeSidebarCollapsed,
+} from "./lib/sidebarPreference";
 import { codeSegments } from "./lib/codeTokens";
 import QRCode from "qrcode";
 import {
@@ -129,6 +134,9 @@ function App() {
   const [theme, setTheme] = useState<Theme>(() =>
     window.localStorage.getItem("walle-theme") === "light" ? "light" : "dark",
   );
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(() =>
+    readSidebarCollapsed(window.localStorage),
+  );
   const [status, setStatus] = useState<RuntimeStatus>(fallbackStatus);
   const [settings, setSettings] = useState<RuntimeSettings>({
     autostart_enabled: false,
@@ -145,6 +153,9 @@ function App() {
   useEffect(() => {
     window.localStorage.setItem("walle-theme", theme);
   }, [theme]);
+  useEffect(() => {
+    writeSidebarCollapsed(window.localStorage, sidebarCollapsed);
+  }, [sidebarCollapsed]);
   useEffect(() => {
     let active = true;
     const refreshTelegram = () => {
@@ -249,10 +260,23 @@ function App() {
     <div
       className={`app-shell ${theme === "light" ? "theme-light" : "theme-dark"}`}
     >
-      <aside className="sidebar">
+      <aside
+        id="workspace-sidebar"
+        className={`sidebar${sidebarCollapsed ? " is-collapsed" : ""}`}
+      >
+        <button
+          className="sidebar-toggle"
+          aria-controls="workspace-sidebar"
+          aria-expanded={!sidebarCollapsed}
+          aria-label={sidebarCollapsed ? "Expand sidebar" : "Collapse sidebar"}
+          title={sidebarCollapsed ? "Expand sidebar" : "Collapse sidebar"}
+          onClick={() => setSidebarCollapsed((collapsed) => !collapsed)}
+        >
+          <ChevronLeft size={14} />
+        </button>
         <div className="brand-block">
           <div className="brand-mark">W</div>
-          <div>
+          <div className="brand-text">
             <p className="brand-name">WALL-E</p>
             <p className="brand-caption">Local automation</p>
           </div>
@@ -264,6 +288,7 @@ function App() {
               key={item.id}
               item={item}
               active={activePage === item.id}
+              collapsed={sidebarCollapsed}
               onClick={setActivePage}
             />
           ))}
@@ -271,13 +296,14 @@ function App() {
           <NavButton
             item={NAV_ITEMS[9]}
             active={activePage === "developer-tools"}
+            collapsed={sidebarCollapsed}
             onClick={setActivePage}
           />
         </nav>
         <div className="sidebar-footer">
-          <div className="privacy-note">
+          <div className="privacy-note" title={sidebarCollapsed ? "Local-first workspace" : undefined}>
             <LockKeyhole size={15} />
-            <span>Local-first workspace</span>
+            <span className="sidebar-text">Local-first workspace</span>
           </div>
           <p>
             WALL-E is a third-party application. Connections are always
@@ -332,22 +358,28 @@ function App() {
 function NavButton({
   item,
   active,
+  collapsed,
   onClick,
 }: {
   item: (typeof NAV_ITEMS)[number];
   active: boolean;
+  collapsed: boolean;
   onClick: (page: PageId) => void;
 }) {
   const Icon = item.icon;
+  // Collapsed: the visible label is hidden, so the button carries it as its
+  // accessible name and as a CSS tooltip instead of the native title.
   return (
     <button
       className={`nav-button ${active ? "is-active" : ""}`}
       aria-current={active ? "page" : undefined}
-      title={item.description}
+      aria-label={collapsed ? item.label : undefined}
+      data-tooltip={collapsed ? item.label : undefined}
+      title={collapsed ? undefined : item.description}
       onClick={() => onClick(item.id)}
     >
       <Icon size={18} />
-      <span>{item.label}</span>
+      <span className="sidebar-text">{item.label}</span>
     </button>
   );
 }

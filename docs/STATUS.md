@@ -111,6 +111,27 @@ Acceptance verification:
 | Tauri debug build | PASS |
 | `bun run tauri dev` startup | PARTIAL — desktop process remained alive until bounded timeout with no panic, port error or secret-pattern output; GUI interaction was unavailable |
 
+## Collapsible workspace sidebar (2026-12-10)
+
+Presentation-only: navigation logic, routes and IPC are unchanged.
+
+- A chevron toggle on the sidebar edge collapses the sidebar to a 64px
+  icon-only rail. The active item keeps its accent fill. Each icon shows its
+  label in a hover/focus tooltip and keeps it as its accessible name.
+- Width and padding animate over 180ms; labels fade without reflowing.
+  Reduced motion disables the animation. Below 820px the existing compact
+  layout applies and the toggle is hidden.
+- The preference persists in WebView `localStorage` (`walle-sidebar-collapsed`)
+  next to the theme preference. Unavailable storage falls back to expanded.
+
+| Check | Result |
+|---|---|
+| `bun run lint` / `typecheck` / `build` | PASS — exit 0 |
+| `bun run test` | PASS — 53 passed (4 new preference tests) |
+| `scripts/check-no-secrets.sh`, `git diff --check` | PASS — exit 0 |
+| Visual check | PASS — headless Chrome with a synthetic IPC stub. Collapsed rail measured at 64px and expanded at 250px. Width 108px at 90ms confirms the animation. Icons are centred within 1px. A Tasks hover tooltip renders. The preference survives a reload. |
+| Desktop startup smoke test | NOT RUN — no initialization, lifecycle, IPC or background-runtime code changed |
+
 ## Chats screen structure and token refinement (2026-12-10)
 
 Presentation-only pass on top of `a9377ef`: no Tauri command, IPC payload,
