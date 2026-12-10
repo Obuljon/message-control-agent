@@ -918,6 +918,8 @@ fn map_telegram_credential_error(error: CredentialError) -> String {
     .to_owned()
 }
 
+// Shared by authorization and chat commands (history, send, search), so the
+// wording must not assume an authorization step.
 fn map_telegram_transport_error(error: wall_e_adapter_telegram::TelegramTransportError) -> String {
     match error {
         wall_e_adapter_telegram::TelegramTransportError::AuthorizationState(_) => {
@@ -942,14 +944,14 @@ fn map_telegram_transport_error(error: wall_e_adapter_telegram::TelegramTranspor
             "TELEGRAM_RUNTIME_CLOSED: native Telegram runtime is closed"
         }
         wall_e_adapter_telegram::TelegramTransportError::Unsupported => {
-            "this Telegram authorization action is not supported"
+            "TELEGRAM_UNSUPPORTED_ACTION: this Telegram action is not supported"
         }
         wall_e_adapter_telegram::TelegramTransportError::FloodWait { .. } => {
-            "Telegram temporarily rate-limited authorization"
+            "TELEGRAM_FLOOD_WAIT: Telegram temporarily rate-limited this account; try again later"
         }
         wall_e_adapter_telegram::TelegramTransportError::InvalidResponse
         | wall_e_adapter_telegram::TelegramTransportError::NativeProtocol => {
-            "Telegram returned an invalid authorization response"
+            "TELEGRAM_INVALID_RESPONSE: Telegram returned a response WALL-E could not read"
         }
         wall_e_adapter_telegram::TelegramTransportError::InvalidJsonResponse => {
             "TELEGRAM_INVALID_JSON_RESPONSE: TDLib returned data that was not valid JSON"
@@ -967,7 +969,7 @@ fn map_telegram_transport_error(error: wall_e_adapter_telegram::TelegramTranspor
             "TELEGRAM_UNKNOWN_CONNECTION_STATE: TDLib reported an unsupported connection state"
         }
         wall_e_adapter_telegram::TelegramTransportError::TdlibErrorResponse => {
-            "TELEGRAM_TDLIB_ERROR_RESPONSE: Telegram rejected the authorization request"
+            "TELEGRAM_TDLIB_ERROR_RESPONSE: Telegram rejected the request"
         }
         wall_e_adapter_telegram::TelegramTransportError::Cancelled => {
             "Telegram authorization was cancelled"
@@ -2344,6 +2346,22 @@ pub fn run() {
 mod tests {
     use super::*;
     use crate::telegram::application_config::TelegramApplicationConfigError;
+
+    #[test]
+    fn errors_shared_with_chat_commands_do_not_claim_an_authorization_step() {
+        use wall_e_adapter_telegram::TelegramTransportError as E;
+        for error in [
+            E::NativeProtocol,
+            E::InvalidResponse,
+            E::FloodWait { retry_after_seconds: 5 },
+            E::TdlibErrorResponse,
+            E::Unsupported,
+        ] {
+            let message = map_telegram_transport_error(error);
+            assert!(!message.contains("authorization"), "{message}");
+            assert!(message.starts_with("TELEGRAM_"), "{message}");
+        }
+    }
 
     #[tokio::test]
     async fn telegram_chat_scope_is_verified_before_remote_operations() {
