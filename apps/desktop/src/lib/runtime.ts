@@ -28,6 +28,8 @@ export type TelegramStatus = {
     | "blocked"
     | "stopped";
   authorization: "required" | "disabled";
+  debug_build: boolean;
+  authorization_opt_in_present: boolean;
   authorization_enabled: boolean;
   authorization_ready: boolean;
   authorization_blocked_reason: string | null;
@@ -40,6 +42,8 @@ export type TelegramStatus = {
     "authorized_text",
   ];
   message: string;
+  supervisor_state: "disabled" | "starting" | "running" | "stopped" | "failed";
+  last_initialization_failure_category: string | null;
 };
 
 export type TelegramAuthState =
@@ -59,18 +63,51 @@ export type TelegramAuthState =
   | "closed"
   | "failed";
 
+export type TelegramConnectionState =
+  | "disconnected"
+  | "waiting_for_network"
+  | "connecting_to_proxy"
+  | "connecting"
+  | "updating"
+  | "ready";
+
 export type TelegramAuthorizationStatus = {
   account_id: string;
   state: TelegramAuthState;
   qr_link: string | null;
+  connection_state: TelegramConnectionState;
   message: string;
+  runtime_initialized: boolean;
+  client_registered: boolean;
+  update_receiver_active: boolean;
+  supervisor_state: string;
+  last_initialization_failure_category: string | null;
+  initialization_stage: string | null;
+  initialization_correlation_id: string | null;
+  initialization_response_type: string | null;
+  initialization_tdlib_error_code: number | null;
+  initialization_error_category: string | null;
+  initialization_first_authorization_state: TelegramAuthState | null;
+  initialization_next_authorization_state: TelegramAuthState | null;
+  initialization_elapsed_ms: number | null;
+};
+
+export type TelegramAccountInfo = {
+  user_id: string;
+  first_name: string;
+  last_name: string | null;
+  username: string | null;
+  phone_number: string | null;
+  is_premium: boolean;
 };
 
 export type TelegramAccountSummary = {
   account_id: string;
   label: string;
   state: TelegramAuthState;
+  connection_state: TelegramConnectionState;
   authenticated: boolean;
+  message: string | null;
 };
 
 export type TelegramClientChat = {
@@ -265,6 +302,12 @@ export function getTelegramAuthorizationStatus(
     "get_telegram_authorization_status",
     { accountId },
   );
+}
+
+export function getTelegramAccountInfo(
+  accountId: string,
+): Promise<TelegramAccountInfo> {
+  return invoke<TelegramAccountInfo>("get_telegram_account_info", { accountId });
 }
 
 export function startTelegramAuthorization(

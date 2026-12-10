@@ -2,6 +2,8 @@ import type { TelegramAuthState } from "./runtime";
 
 export type AuthorizationMethod = "qr" | "phone";
 
+export type AuthorizationMethodAction = "blocked" | "start_qr" | "start_phone";
+
 export type AuthorizationView =
   | "gate_disabled"
   | "loading"
@@ -15,6 +17,39 @@ export type AuthorizationView =
   | "cancelled"
   | "error"
   | "unsupported";
+
+export function authorizationMethodAction(
+  method: AuthorizationMethod,
+  gateEnabled: boolean,
+): AuthorizationMethodAction {
+  if (!gateEnabled) return "blocked";
+  return method === "qr" ? "start_qr" : "start_phone";
+}
+
+export function authorizationErrorMessage(error: unknown): string {
+  const message =
+    typeof error === "string"
+      ? error
+      : error instanceof Error
+        ? error.message
+        : "";
+  if (!message.trim()) {
+    return "Telegram authorization could not be updated. Check Developer Tools for runtime readiness.";
+  }
+
+  return message
+    .replace(
+      /(api[_ -]?hash|api[_ -]?id|password|authorization[_ -]?code|session[_ -]?key|token)\s*[:=]\s*[^\s,;]+/gi,
+      "$1: [redacted]",
+    )
+    .slice(0, 500);
+}
+
+export function shouldRenderAuthorizationStatusMessage(
+  view: AuthorizationView,
+): boolean {
+  return view !== "gate_disabled";
+}
 
 export function authorizationView(
   state: TelegramAuthState | null,

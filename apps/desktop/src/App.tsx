@@ -31,9 +31,12 @@ import {
 import { NAV_ITEMS, type PageId, pageTitle } from "./lib/navigation";
 import QRCode from "qrcode";
 import {
+  authorizationErrorMessage,
+  authorizationMethodAction,
   authorizationStateExplanation,
   authorizationStateLabel,
   authorizationView,
+  shouldRenderAuthorizationStatusMessage,
   type AuthorizationMethod,
 } from "./lib/telegramAuthorization";
 import {
@@ -54,6 +57,7 @@ import {
   getTaskHistory,
   getTasks,
   getTelegramAuthorizationStatus,
+  getTelegramAccountInfo,
   getTelegramAccounts,
   getTelegramChats,
   getTelegramMessages,
@@ -97,6 +101,7 @@ import {
   type TelegramAuthState,
   type TelegramAuthorizationStatus,
   type TelegramAccountSummary,
+  type TelegramAccountInfo,
   type TelegramClientChat,
   type TelegramClientMessage,
   type TelegramStatus,
@@ -136,15 +141,26 @@ function App() {
     window.localStorage.setItem("walle-theme", theme);
   }, [theme]);
   useEffect(() => {
+    let active = true;
+    const refreshTelegram = () => {
+      void getTelegramStatus()
+        .then((next) => {
+          if (active) setTelegramStatus(next);
+        })
+        .catch(() => undefined);
+    };
     void getRuntimeStatus()
       .then(setStatus)
       .catch(() => undefined);
     void getRuntimeSettings()
       .then(setSettings)
       .catch(() => undefined);
-    void getTelegramStatus()
-      .then(setTelegramStatus)
-      .catch(() => undefined);
+    refreshTelegram();
+    const interval = window.setInterval(refreshTelegram, 1_000);
+    return () => {
+      active = false;
+      window.clearInterval(interval);
+    };
   }, []);
 
   const updateSetting = (next: RuntimeSettings) => {
@@ -1291,8 +1307,24 @@ function TelegramDiagnostics({ status }: { status: TelegramStatus | null }) {
       <SectionHeading eyebrow="Native readiness" title="TDLib diagnostics" />
       <div className="detail-grid">
         <Detail
+          label="Build mode"
+          value={status?.debug_build ? "debug" : "release"}
+        />
+        <Detail
+          label="Debug opt-in variable"
+          value={status?.authorization_opt_in_present ? "present" : "absent"}
+        />
+        <Detail
           label="Runtime state"
           value={status?.state?.replaceAll("_", " ") ?? "Unavailable"}
+        />
+        <Detail
+          label="Supervisor"
+          value={status?.supervisor_state?.replaceAll("_", " ") ?? "Unavailable"}
+        />
+        <Detail
+          label="Last init failure"
+          value={status?.last_initialization_failure_category ?? "None"}
         />
         <Detail
           label="Native transport"
@@ -1312,8 +1344,8 @@ function TelegramDiagnostics({ status }: { status: TelegramStatus | null }) {
           label="Authorization gate"
           value={
             status?.authorization_enabled
-              ? "enabled (debug approval)"
-              : "disabled (explicit approval required)"
+              ? "open (debug approval detected)"
+              : "closed (explicit approval required)"
           }
         />
         <Detail
@@ -1361,10 +1393,15 @@ function TelegramAuthorizationFlow({
   const [password, setPassword] = useState("");
   const [authorization, setAuthorization] =
     useState<TelegramAuthorizationStatus | null>(null);
+  const [accountInfo, setAccountInfo] = useState<TelegramAccountInfo | null>(
+    null,
+  );
+  const [accountInfoFor, setAccountInfoFor] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   const [message, setMessage] = useState("");
   const [error, setError] = useState(false);
   const [cancelled, setCancelled] = useState(false);
+  const [statusRetry, setStatusRetry] = useState(0);
 
   const account = accountId.trim();
   useEffect(() => {
@@ -1373,10 +1410,17 @@ function TelegramAuthorizationFlow({
     const refresh = () => {
       void getTelegramAuthorizationStatus(account)
         .then((next) => {
-          if (active) setAuthorization(next);
+          if (active) {
+            setAuthorization(next);
+            setError(false);
+          }
         })
-        .catch(() => {
-          if (active) setMessage("Authorization status could not be loaded.");
+        .catch((next: unknown) => {
+          if (active) {
+            setAuthorization(null);
+            setError(true);
+            setMessage(authorizationErrorMessage(next));
+          }
         })
         .finally(() => {
           if (active) setLoading(false);
@@ -1388,7 +1432,54 @@ function TelegramAuthorizationFlow({
       active = false;
       window.clearInterval(interval);
     };
-  }, [status?.authorization_ready, account]);
+  }, [status?.authorization_ready, account, statusRetry]);
+
+  useEffect(() => {
+    if (authorization?.state !== "ready" || !account) {
+      return;
+    }
+    let active = true;
+    void getTelegramAccountInfo(account)
+      .then((next) => {
+        if (active) {
+          setAccountInfo(next);
+          setAccountInfoFor(account);
+        }
+      })
+      .catch((next: unknown) => {
+        if (active) {
+          setAccountInfo(null);
+          setAccountInfoFor(null);
+          setError(true);
+          setMessage(authorizationErrorMessage(next));
+        }
+      });
+    return () => {
+      active = false;
+    };
+  }, [authorization?.state, account]);
+
+  const visibleAccountInfo = accountInfoFor === account ? accountInfo : null;
+
+  const retryAuthorizationStatus = () => {
+    setAuthorization(null);
+    setError(false);
+    setMessage("");
+    setLoading(true);
+    setStatusRetry((current) => current + 1);
+  };
+
+  const blockedReason =
+    status?.authorization_blocked_reason ??
+    "WALL-E could not read the Rust runtime readiness status. Open Developer Tools and restart the desktop runtime before trying again.";
+
+  const selectMethod = (nextMethod: AuthorizationMethod) => {
+    setMethod(nextMethod);
+    if (!status?.authorization_ready) {
+      setError(false);
+      setMessage(blockedReason);
+    }
+  };
 
   const run = (
     operation: () => Promise<TelegramAuthorizationStatus>,
@@ -1409,11 +1500,7 @@ function TelegramAuthorizationFlow({
       })
       .catch((next: unknown) => {
         setError(true);
-        setMessage(
-          typeof next === "string"
-            ? next
-            : "Telegram authorization could not be updated.",
-        );
+        setMessage(authorizationErrorMessage(next));
       })
       .finally(() => setLoading(false));
   };
@@ -1431,9 +1518,19 @@ function TelegramAuthorizationFlow({
   const canSubmitPhone = /^\+\d{7,15}$/.test(fullPhone);
 
   const start = () => {
+    const action = authorizationMethodAction(
+      method,
+      status?.authorization_ready ?? false,
+    );
+    if (action === "blocked") {
+      setError(false);
+      setMessage(blockedReason);
+      return;
+    }
+
     run(async () => {
       const next = await startTelegramAuthorization(account);
-      if (method === "qr" && next.state === "wait_phone_number") {
+      if (action === "start_qr" && next.state === "wait_phone_number") {
         return requestTelegramQr(account);
       }
       return next;
@@ -1463,8 +1560,9 @@ function TelegramAuthorizationFlow({
         <button
           role="tab"
           aria-selected={method === "qr"}
+          aria-describedby={!status?.authorization_ready ? "telegram-auth-blocked" : undefined}
           className={method === "qr" ? "is-selected" : ""}
-          onClick={() => setMethod("qr")}
+          onClick={() => selectMethod("qr")}
         >
           <span className="method-icon">QR</span>
           <span>
@@ -1475,8 +1573,9 @@ function TelegramAuthorizationFlow({
         <button
           role="tab"
           aria-selected={method === "phone"}
+          aria-describedby={!status?.authorization_ready ? "telegram-auth-blocked" : undefined}
           className={method === "phone" ? "is-selected" : ""}
-          onClick={() => setMethod("phone")}
+          onClick={() => selectMethod("phone")}
         >
           <span className="method-icon">+1</span>
           <span>
@@ -1488,14 +1587,14 @@ function TelegramAuthorizationFlow({
       <div className="authorization-body">
         {view === "gate_disabled" && (
           <AuthorizationNotice
+            id="telegram-auth-blocked"
             title={
               status
                 ? "Authorization is unavailable"
                 : "Authorization readiness is unavailable"
             }
             body={
-              status?.authorization_blocked_reason ??
-              "WALL-E could not read the Rust runtime readiness status. Open Developer Tools and restart the desktop runtime before trying again."
+              blockedReason
             }
             tone="warning"
           />
@@ -1576,6 +1675,17 @@ function TelegramAuthorizationFlow({
               body="TDLib confirmed authorization. WALL-E will not show chats or process messages until the corresponding product permissions are enabled."
               tone="success"
             />
+            {visibleAccountInfo && (
+              <div className="authorization-account-info" aria-label="Telegram account information">
+                <strong>
+                  {visibleAccountInfo.first_name} {visibleAccountInfo.last_name ?? ""}
+                </strong>
+                <span>
+                  {visibleAccountInfo.username ? `@${visibleAccountInfo.username}` : "Telegram account"}
+                  {visibleAccountInfo.phone_number ? ` · ${visibleAccountInfo.phone_number}` : ""}
+                </span>
+              </div>
+            )}
             <Button icon={<MessageSquare size={15} />} onClick={onOpenChats}>
               Open Chats
             </Button>
@@ -1589,15 +1699,20 @@ function TelegramAuthorizationFlow({
           />
         )}
         {view === "error" && (
-          <AuthorizationNotice
-            title="Authorization could not continue"
-            body={
-              message ||
-              authorization?.message ||
-              "The runtime reported a sanitized authorization error."
-            }
-            tone="danger"
-          />
+          <>
+            <AuthorizationNotice
+              title="Authorization could not continue"
+              body={
+                message ||
+                authorization?.message ||
+                "The runtime reported a sanitized authorization error."
+              }
+              tone="danger"
+            />
+            <Button variant="secondary" onClick={retryAuthorizationStatus} disabled={loading}>
+              Retry status
+            </Button>
+          </>
         )}
         {view === "unsupported" && (
           <AuthorizationNotice
@@ -1610,11 +1725,66 @@ function TelegramAuthorizationFlow({
           />
         )}
       </div>
-      <p role="status" className="authorization-message">
-        {message ||
-          authorization?.message ||
-          `${authorizationStateLabel(state)} · ${authorizationStateExplanation(state)}`}
-      </p>
+      {authorization?.initialization_stage && (
+        <details className="authorization-diagnostics">
+          <summary>Initialization diagnostics</summary>
+          <div className="detail-grid">
+            <Detail label="Stage" value={authorization.initialization_stage} />
+            <Detail
+              label="Correlation"
+              value={authorization.initialization_correlation_id ?? "None"}
+            />
+            <Detail
+              label="TDLib response type"
+              value={authorization.initialization_response_type ?? "None"}
+            />
+            <Detail
+              label="TDLib error code"
+              value={
+                authorization.initialization_tdlib_error_code === null
+                  ? "None"
+                  : String(authorization.initialization_tdlib_error_code)
+              }
+            />
+            <Detail
+              label="Error category"
+              value={authorization.initialization_error_category ?? "None"}
+            />
+            <Detail
+              label="First auth state"
+              value={authorization.initialization_first_authorization_state ?? "None"}
+            />
+            <Detail
+              label="Next auth state"
+              value={authorization.initialization_next_authorization_state ?? "None"}
+            />
+            <Detail
+              label="Elapsed"
+              value={
+                authorization.initialization_elapsed_ms === null
+                  ? "None"
+                  : `${authorization.initialization_elapsed_ms} ms`
+              }
+            />
+            <Detail
+              label="Managed client"
+              value={authorization.client_registered ? "registered" : "not registered"}
+            />
+            <Detail
+              label="Connection"
+              value={authorization.connection_state.replaceAll("_", " ")}
+            />
+          </div>
+        </details>
+      )}
+      {shouldRenderAuthorizationStatusMessage(view) && (
+        <p role="status" className="authorization-message">
+          {message ||
+            authorization?.message ||
+            `${authorizationStateLabel(state)} · ${authorizationStateExplanation(state)}`}
+          {authorization && ` · connection: ${authorization.connection_state.replaceAll("_", " ")}`}
+        </p>
+      )}
       <div className="authorization-footer">
         {view !== "ready" && (
           <Button
@@ -3257,10 +3427,12 @@ function EmptyState({
 }
 
 function AuthorizationNotice({
+  id,
   title,
   body,
   tone,
 }: {
+  id?: string;
   title: string;
   body: string;
   tone: "warning" | "loading" | "success" | "danger" | "neutral";
@@ -3277,6 +3449,7 @@ function AuthorizationNotice({
     );
   return (
     <div
+      id={id}
       className={`notice-banner ${tone}`}
       role={tone === "danger" || tone === "warning" ? "alert" : "status"}
     >
