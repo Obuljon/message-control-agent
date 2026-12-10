@@ -26,9 +26,9 @@ use wall_e_core::models::{ChatKind, RemoteTarget};
 use wall_e_core::value_objects::{DisplayName, MessageBody};
 
 use crate::{
-    TelegramAccountSettings, TelegramAuthState, TelegramAuthorizationSnapshot, TelegramChat,
-    TelegramMessage, TelegramMessageKind, TelegramTransport, TelegramTransportError,
-    TelegramUpdatePage,
+    TelegramAccountInfo, TelegramAccountSettings, TelegramAuthState, TelegramAuthorizationSnapshot,
+    TelegramChat, TelegramConnectionState, TelegramMessage, TelegramMessageKind, TelegramTransport,
+    TelegramTransportError, TelegramUpdatePage,
 };
 
 const NATIVE_POLL_INTERVAL: Duration = Duration::from_millis(10);
@@ -57,6 +57,21 @@ pub enum NativeTransportError {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NativeClientVerification {
     pub tdlib_version: String,
+}
+
+/// Secret-free, in-memory evidence for one account initialization attempt.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct NativeInitializationDiagnostics {
+    pub stage: String,
+    pub correlation_id: Option<String>,
+    pub response_type: Option<String>,
+    pub tdlib_error_code: Option<i64>,
+    pub error_category: Option<String>,
+    pub first_authorization_state: Option<TelegramAuthState>,
+    pub next_authorization_state: Option<TelegramAuthState>,
+    pub connection_state: Option<TelegramConnectionState>,
+    pub elapsed_ms: u64,
+    pub client_registered: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -208,6 +223,7 @@ struct TdSession {
     closed: AtomicBool,
     queue_capacity: usize,
     storage_path: PathBuf,
+    connection_state: Mutex<TelegramConnectionState>,
 }
 
 impl TdSession {
@@ -228,7 +244,24 @@ impl TdSession {
             closed: AtomicBool::new(false),
             queue_capacity,
             storage_path,
+            connection_state: Mutex::new(TelegramConnectionState::Disconnected),
         }))
+    }
+
+    fn connection_state(&self) -> Result<TelegramConnectionState, TelegramTransportError> {
+        self.connection_state
+            .lock()
+            .map(|state| *state)
+            .map_err(|_| TelegramTransportError::NativeClosed)
+    }
+
+    fn record_connection_update(&self, value: &Value) -> Result<bool, TelegramTransportError> {
+        let Some(connection_state) = connection_state_from_update(value)? else {
+            return Ok(false);
+        };
+        *self.connection_state.lock().map_err(|_| TelegramTransportError::NativeClosed)? =
+            connection_state;
+        Ok(true)
     }
 
     fn send(&self, request: &Value) -> Result<(), TelegramTransportError> {
@@ -241,7 +274,7 @@ impl TdSession {
         let raw =
             self.client.lock().map_err(|_| TelegramTransportError::NativeClosed)?.receive_now()?;
         raw.map(|value| {
-            serde_json::from_str(&value).map_err(|_| TelegramTransportError::NativeProtocol)
+            serde_json::from_str(&value).map_err(|_| TelegramTransportError::InvalidJsonResponse)
         })
         .transpose()
     }
@@ -272,19 +305,50 @@ impl TdSession {
         updates.retain(|update| auth_state_from_update(update).is_none());
         Ok(())
     }
+
+    fn discard_auth_state(&self, state: TelegramAuthState) -> Result<(), TelegramTransportError> {
+        let mut updates = self.updates.lock().map_err(|_| TelegramTransportError::NativeClosed)?;
+        updates.retain(|update| auth_state_from_update(update) != Some(state));
+        Ok(())
+    }
 }
 
 pub struct NativeTdJsonTransport {
     library: Arc<NativeLibrary>,
     config: NativeTdJsonTransportConfig,
     sessions: Mutex<BTreeMap<AccountId, Arc<TdSession>>>,
+    initialization: Mutex<BTreeMap<AccountId, NativeInitializationDiagnostics>>,
 }
 
 impl NativeTdJsonTransport {
     pub fn new(config: NativeTdJsonTransportConfig) -> Result<Self, NativeTransportError> {
         config.validate()?;
         let library = NativeLibrary::load(&config.library_path)?;
-        Ok(Self { library, config, sessions: Mutex::new(BTreeMap::new()) })
+        Ok(Self {
+            library,
+            config,
+            sessions: Mutex::new(BTreeMap::new()),
+            initialization: Mutex::new(BTreeMap::new()),
+        })
+    }
+
+    pub fn initialization_diagnostics(
+        &self,
+        account_id: &AccountId,
+    ) -> Result<Option<NativeInitializationDiagnostics>, TelegramTransportError> {
+        self.initialization
+            .lock()
+            .map_err(|_| TelegramTransportError::NativeClosed)
+            .map(|diagnostics| diagnostics.get(account_id).cloned())
+    }
+
+    fn update_initialization_diagnostics<F>(&self, account_id: &AccountId, update: F)
+    where
+        F: FnOnce(&mut NativeInitializationDiagnostics),
+    {
+        if let Ok(mut diagnostics) = self.initialization.lock() {
+            update(diagnostics.entry(account_id.clone()).or_default());
+        }
     }
 
     fn session_path(&self, account_id: &AccountId) -> PathBuf {
@@ -303,6 +367,23 @@ impl NativeTdJsonTransport {
             .cloned())
     }
 
+    /// Reports whether an account-scoped TDLib client is currently owned by
+    /// this transport. This is a lifecycle diagnostic, not an authorization
+    /// result; callers must still inspect the TDLib authorization state.
+    pub fn has_session(&self, account_id: &AccountId) -> Result<bool, TelegramTransportError> {
+        Ok(self.session(account_id)?.is_some())
+    }
+
+    fn session_or_create(
+        &self,
+        account_id: &AccountId,
+    ) -> Result<Arc<TdSession>, TelegramTransportError> {
+        match self.session(account_id)? {
+            Some(session) => Ok(session),
+            None => self.create_session(account_id),
+        }
+    }
+
     fn create_session(
         &self,
         account_id: &AccountId,
@@ -314,47 +395,139 @@ impl NativeTdJsonTransport {
         restrict_directory(&path.join("files"))
             .map_err(|_| TelegramTransportError::NativeUnavailable)?;
         let session = TdSession::new(self.library.clone(), path, self.config.queue_capacity)?;
+        self.update_initialization_diagnostics(account_id, |diagnostics| {
+            diagnostics.stage = "client_created".to_owned();
+            diagnostics.client_registered = false;
+        });
         self.sessions
             .lock()
             .map_err(|_| TelegramTransportError::NativeClosed)?
             .insert(account_id.clone(), session.clone());
+        self.update_initialization_diagnostics(account_id, |diagnostics| {
+            diagnostics.stage = "managed_client_registered".to_owned();
+            diagnostics.client_registered = true;
+        });
         Ok(session)
     }
 
     async fn request(
         &self,
         session: &Arc<TdSession>,
+        request: Value,
+    ) -> Result<Value, TelegramTransportError> {
+        self.request_internal(session, request, None).await
+    }
+
+    async fn request_for_account(
+        &self,
+        session: &Arc<TdSession>,
+        request: Value,
+        account_id: &AccountId,
+    ) -> Result<Value, TelegramTransportError> {
+        self.request_internal(session, request, Some(account_id)).await
+    }
+
+    async fn request_internal(
+        &self,
+        session: &Arc<TdSession>,
         mut request: Value,
+        account_id: Option<&AccountId>,
     ) -> Result<Value, TelegramTransportError> {
         let _request_guard = session.request_lock.lock().await;
         let extra = format!("walle-{}", session.next_extra.fetch_add(1, Ordering::Relaxed));
+        let started = Instant::now();
         request
             .as_object_mut()
             .ok_or(TelegramTransportError::NativeProtocol)?
             .insert("@extra".to_owned(), Value::String(extra.clone()));
         session.send(&request)?;
+        if let Some(account_id) = account_id {
+            self.update_initialization_diagnostics(account_id, |diagnostics| {
+                diagnostics.stage = "request_sent".to_owned();
+                diagnostics.correlation_id = Some(extra.clone());
+                diagnostics.elapsed_ms = started.elapsed().as_millis() as u64;
+            });
+        }
         let deadline = Instant::now() + self.config.request_timeout;
         loop {
             if let Some(value) = session.receive_now()? {
-                if value
+                let kind = value
                     .get("@type")
                     .and_then(Value::as_str)
-                    .is_some_and(|kind| kind.starts_with("update"))
-                {
-                    session.push_update(value)?;
+                    .ok_or(TelegramTransportError::MissingResponseType)?;
+                if kind.starts_with("update") {
+                    if kind == "updateAuthorizationState" {
+                        let snapshot = parse_auth_snapshot(&value)?
+                            .ok_or(TelegramTransportError::MissingAuthorizationField)?;
+                        if let Some(account_id) = account_id {
+                            self.update_initialization_diagnostics(account_id, |diagnostics| {
+                                diagnostics.stage = "authorization_state_received".to_owned();
+                                diagnostics.first_authorization_state.get_or_insert(snapshot.state);
+                                diagnostics.next_authorization_state = Some(snapshot.state);
+                                diagnostics.elapsed_ms = started.elapsed().as_millis() as u64;
+                            });
+                        }
+                        session.push_update(value)?;
+                    } else if !session.record_connection_update(&value)? {
+                        session.push_update(value)?;
+                    } else if let Some(account_id) = account_id {
+                        let connection_state = session.connection_state()?;
+                        self.update_initialization_diagnostics(account_id, |diagnostics| {
+                            diagnostics.connection_state = Some(connection_state);
+                            diagnostics.elapsed_ms = started.elapsed().as_millis() as u64;
+                        });
+                    }
                     continue;
                 }
                 if value.get("@extra").and_then(Value::as_str) == Some(extra.as_str()) {
                     if value.get("@type") == Some(&Value::String("error".to_owned())) {
+                        if let Some(account_id) = account_id {
+                            let code = value.get("code").and_then(Value::as_i64);
+                            self.update_initialization_diagnostics(account_id, |diagnostics| {
+                                diagnostics.stage = "tdlib_error_response".to_owned();
+                                diagnostics.response_type = Some("error".to_owned());
+                                diagnostics.tdlib_error_code = code;
+                                diagnostics.error_category = Some(
+                                    sanitized_tdlib_error_category(
+                                        code,
+                                        value.get("message").and_then(Value::as_str),
+                                    )
+                                    .to_owned(),
+                                );
+                                diagnostics.elapsed_ms = started.elapsed().as_millis() as u64;
+                            });
+                        }
                         return Err(map_tdlib_error(&value));
+                    }
+                    if let Some(account_id) = account_id {
+                        self.update_initialization_diagnostics(account_id, |diagnostics| {
+                            diagnostics.stage = "tdlib_response_received".to_owned();
+                            diagnostics.response_type =
+                                value.get("@type").and_then(Value::as_str).map(ToOwned::to_owned);
+                            diagnostics.elapsed_ms = started.elapsed().as_millis() as u64;
+                        });
                     }
                     return Ok(value);
                 }
                 if value.get("@extra").is_some() {
+                    if let Some(account_id) = account_id {
+                        self.update_initialization_diagnostics(account_id, |diagnostics| {
+                            diagnostics.stage = "request_correlation_mismatch".to_owned();
+                            diagnostics.error_category = Some("correlation_mismatch".to_owned());
+                            diagnostics.elapsed_ms = started.elapsed().as_millis() as u64;
+                        });
+                    }
                     return Err(TelegramTransportError::NativeProtocol);
                 }
             }
             if Instant::now() >= deadline {
+                if let Some(account_id) = account_id {
+                    self.update_initialization_diagnostics(account_id, |diagnostics| {
+                        diagnostics.stage = "request_timeout".to_owned();
+                        diagnostics.error_category = Some("timeout".to_owned());
+                        diagnostics.elapsed_ms = started.elapsed().as_millis() as u64;
+                    });
+                }
                 return Err(TelegramTransportError::Timeout);
             }
             tokio::time::sleep(NATIVE_POLL_INTERVAL).await;
@@ -365,21 +538,76 @@ impl NativeTdJsonTransport {
         &self,
         session: &Arc<TdSession>,
     ) -> Result<TelegramAuthorizationSnapshot, TelegramTransportError> {
+        self.wait_for_auth_snapshot_filtered(session, false, None).await
+    }
+
+    async fn wait_for_auth_snapshot_after_parameters(
+        &self,
+        session: &Arc<TdSession>,
+        account_id: &AccountId,
+    ) -> Result<TelegramAuthorizationSnapshot, TelegramTransportError> {
+        self.wait_for_auth_snapshot_filtered(session, true, Some(account_id)).await
+    }
+
+    async fn wait_for_auth_snapshot_filtered(
+        &self,
+        session: &Arc<TdSession>,
+        skip_tdlib_parameters: bool,
+        account_id: Option<&AccountId>,
+    ) -> Result<TelegramAuthorizationSnapshot, TelegramTransportError> {
         let deadline = Instant::now() + self.config.request_timeout;
+        let started = Instant::now();
         loop {
-            if let Some(snapshot) = session.queued_auth_snapshot()? {
+            if let Some(mut snapshot) = session.queued_auth_snapshot()? {
+                if skip_tdlib_parameters && snapshot.state == TelegramAuthState::WaitTdlibParameters
+                {
+                    session.discard_auth_state(TelegramAuthState::WaitTdlibParameters)?;
+                    continue;
+                }
+                snapshot.connection_state = session.connection_state()?;
+                if let Some(account_id) = account_id {
+                    self.update_initialization_diagnostics(account_id, |diagnostics| {
+                        diagnostics.stage = "next_authorization_state_received".to_owned();
+                        diagnostics.next_authorization_state = Some(snapshot.state);
+                        diagnostics.connection_state = Some(snapshot.connection_state);
+                    });
+                }
                 return Ok(snapshot);
             }
             if let Some(value) = session.receive_now()? {
-                if let Some(snapshot) = auth_snapshot_from_update(&value) {
+                if let Some(snapshot) = parse_auth_snapshot(&value)? {
+                    if skip_tdlib_parameters
+                        && snapshot.state == TelegramAuthState::WaitTdlibParameters
+                    {
+                        continue;
+                    }
+                    let mut snapshot = snapshot;
+                    snapshot.connection_state = session.connection_state()?;
+                    if let Some(account_id) = account_id {
+                        self.update_initialization_diagnostics(account_id, |diagnostics| {
+                            diagnostics.stage = "next_authorization_state_received".to_owned();
+                            diagnostics.next_authorization_state = Some(snapshot.state);
+                            diagnostics.connection_state = Some(snapshot.connection_state);
+                        });
+                    }
                     session.push_update(value)?;
                     return Ok(snapshot);
+                }
+                if session.record_connection_update(&value)? {
+                    continue;
                 }
                 if value.get("@type") == Some(&Value::String("error".to_owned())) {
                     return Err(map_tdlib_error(&value));
                 }
             }
             if Instant::now() >= deadline {
+                if let Some(account_id) = account_id {
+                    self.update_initialization_diagnostics(account_id, |diagnostics| {
+                        diagnostics.stage = "authorization_state_timeout".to_owned();
+                        diagnostics.error_category = Some("timeout".to_owned());
+                        diagnostics.elapsed_ms = started.elapsed().as_millis() as u64;
+                    });
+                }
                 return Err(TelegramTransportError::Timeout);
             }
             tokio::time::sleep(NATIVE_POLL_INTERVAL).await;
@@ -388,6 +616,7 @@ impl NativeTdJsonTransport {
 
     async fn initialize_session(
         &self,
+        account_id: &AccountId,
         session: &Arc<TdSession>,
         settings: TelegramAccountSettings,
         api_hash: &SecretValue,
@@ -412,8 +641,29 @@ impl NativeTdJsonTransport {
             "system_version": format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH),
             "enable_storage_optimizer": true,
         });
-        self.request(session, params).await?;
-        let snapshot = self.wait_for_auth_snapshot(session).await?;
+        self.update_initialization_diagnostics(account_id, |diagnostics| {
+            diagnostics.stage = "set_tdlib_parameters_sent".to_owned();
+            diagnostics.client_registered = true;
+        });
+        let response = self.request_for_account(session, params, account_id).await?;
+        let response_type = response.get("@type").and_then(Value::as_str);
+        if response_type != Some("ok") {
+            self.update_initialization_diagnostics(account_id, |diagnostics| {
+                diagnostics.stage = "set_tdlib_parameters_invalid_response".to_owned();
+                diagnostics.error_category = Some("unexpected_response_type".to_owned());
+            });
+            return Err(TelegramTransportError::NativeProtocol);
+        }
+        self.update_initialization_diagnostics(account_id, |diagnostics| {
+            diagnostics.stage = "set_tdlib_parameters_response_received".to_owned();
+            diagnostics.response_type = Some("ok".to_owned());
+        });
+        // TDLib can emit the initial WaitTdlibParameters update before the
+        // setTdlibParameters response is observed. It is a precondition, not
+        // the post-parameter authorization state, so do not return it as if
+        // initialization had stopped there.
+        session.discard_auth_state(TelegramAuthState::WaitTdlibParameters)?;
+        let snapshot = self.wait_for_auth_snapshot_after_parameters(session, account_id).await?;
         if snapshot.state == TelegramAuthState::WaitEncryptionKey {
             // The current TDLib contract receives the database key as bytes
             // in setTdlibParameters. A second checkDatabaseEncryptionKey
@@ -445,17 +695,25 @@ impl NativeTdJsonTransport {
             let Some(value) = session.receive_now()? else {
                 break;
             };
-            if value
+            let kind = value
                 .get("@type")
                 .and_then(Value::as_str)
-                .is_some_and(|kind| kind.starts_with("update"))
-            {
-                session.push_update(value)?;
+                .ok_or(TelegramTransportError::MissingResponseType)?;
+            if kind.starts_with("update") {
+                if kind == "updateAuthorizationState" {
+                    parse_auth_snapshot(&value)?;
+                    session.push_update(value)?;
+                } else if !session.record_connection_update(&value)? {
+                    session.push_update(value)?;
+                }
             } else if value.get("@type") == Some(&Value::String("error".to_owned())) {
                 return Err(map_tdlib_error(&value));
             }
         }
-        session.queued_auth_snapshot()?.ok_or(TelegramTransportError::AuthRequired)
+        let mut snapshot =
+            session.queued_auth_snapshot()?.ok_or(TelegramTransportError::AuthRequired)?;
+        snapshot.connection_state = session.connection_state()?;
+        Ok(snapshot)
     }
 
     async fn close_session(&self, session: Arc<TdSession>) -> Result<(), TelegramTransportError> {
@@ -525,17 +783,20 @@ impl TelegramTransport for NativeTdJsonTransport {
         database_key: &SecretValue,
     ) -> Result<TelegramAuthorizationSnapshot, TelegramTransportError> {
         let settings = settings.validate()?;
-        let session = self.session(account_id)?.unwrap_or(self.create_session(account_id)?);
-        self.initialize_session(&session, settings, api_hash, database_key).await
+        let session = self.session_or_create(account_id)?;
+        self.initialize_session(account_id, &session, settings, api_hash, database_key).await
     }
 
     async fn disconnect(&self, account_id: &AccountId) -> Result<(), TelegramTransportError> {
         let Some(session) = self.session(account_id)? else {
             return Ok(());
         };
-        self.close_session(session).await?;
+        let close_result = self.close_session(session).await;
         self.sessions.lock().map_err(|_| TelegramTransportError::NativeClosed)?.remove(account_id);
-        Ok(())
+        self.update_initialization_diagnostics(account_id, |diagnostics| {
+            diagnostics.client_registered = false;
+        });
+        close_result
     }
 
     async fn set_authentication_phone_number(
@@ -576,6 +837,19 @@ impl TelegramTransport for NativeTdJsonTransport {
             json!({ "@type": "checkAuthenticationPassword", "password": password.expose() }),
         )
         .await
+    }
+
+    async fn get_account_info(
+        &self,
+        account_id: &AccountId,
+    ) -> Result<TelegramAccountInfo, TelegramTransportError> {
+        let session = self.session(account_id)?.ok_or(TelegramTransportError::AuthRequired)?;
+        let snapshot = self.authorization_snapshot(account_id).await?;
+        if snapshot.state != TelegramAuthState::Ready {
+            return Err(TelegramTransportError::AuthorizationState(snapshot.state));
+        }
+        let response = self.request(&session, json!({ "@type": "getMe" })).await?;
+        parse_account_info(&response)
     }
 
     async fn request_qr_code_authentication(
@@ -633,12 +907,17 @@ impl TelegramTransport for NativeTdJsonTransport {
             let Some(value) = session.receive_now()? else {
                 break;
             };
-            if value
+            let kind = value
                 .get("@type")
                 .and_then(Value::as_str)
-                .is_some_and(|kind| kind.starts_with("update"))
-            {
-                session.push_update(value)?;
+                .ok_or(TelegramTransportError::MissingResponseType)?;
+            if kind.starts_with("update") {
+                if kind == "updateAuthorizationState" {
+                    parse_auth_snapshot(&value)?;
+                    session.push_update(value)?;
+                } else if !session.record_connection_update(&value)? {
+                    session.push_update(value)?;
+                }
             }
         }
         let messages = session
@@ -819,11 +1098,23 @@ fn auth_state_from_update(value: &Value) -> Option<TelegramAuthState> {
 }
 
 fn auth_snapshot_from_update(value: &Value) -> Option<TelegramAuthorizationSnapshot> {
+    parse_auth_snapshot(value).ok().flatten()
+}
+
+fn parse_auth_snapshot(
+    value: &Value,
+) -> Result<Option<TelegramAuthorizationSnapshot>, TelegramTransportError> {
     if value.get("@type").and_then(Value::as_str) != Some("updateAuthorizationState") {
-        return None;
+        return Ok(None);
     }
-    let authorization_state = value.get("authorization_state")?;
-    let state = match authorization_state.get("@type").and_then(Value::as_str)? {
+    let authorization_state = value
+        .get("authorization_state")
+        .ok_or(TelegramTransportError::MissingAuthorizationField)?;
+    let state_kind = authorization_state
+        .get("@type")
+        .and_then(Value::as_str)
+        .ok_or(TelegramTransportError::MissingAuthorizationField)?;
+    let state = match state_kind {
         "authorizationStateWaitTdlibParameters" => TelegramAuthState::WaitTdlibParameters,
         "authorizationStateWaitEncryptionKey" => TelegramAuthState::WaitEncryptionKey,
         "authorizationStateWaitPhoneNumber" => TelegramAuthState::WaitPhoneNumber,
@@ -840,7 +1131,7 @@ fn auth_snapshot_from_update(value: &Value) -> Option<TelegramAuthorizationSnaps
         "authorizationStateLoggingOut" => TelegramAuthState::LoggingOut,
         "authorizationStateClosing" => TelegramAuthState::Closing,
         "authorizationStateClosed" => TelegramAuthState::Closed,
-        _ => TelegramAuthState::Failed,
+        _ => return Err(TelegramTransportError::UnknownAuthorizationState),
     };
     let qr_link = (state == TelegramAuthState::WaitOtherDeviceConfirmation)
         .then(|| authorization_state.get("link").and_then(Value::as_str))
@@ -851,7 +1142,69 @@ fn auth_snapshot_from_update(value: &Value) -> Option<TelegramAuthorizationSnaps
                 && !link.chars().any(char::is_control)
         })
         .map(ToOwned::to_owned);
-    Some(TelegramAuthorizationSnapshot { state, qr_link })
+    Ok(Some(TelegramAuthorizationSnapshot {
+        state,
+        qr_link,
+        connection_state: TelegramConnectionState::Disconnected,
+    }))
+}
+
+fn connection_state_from_update(
+    value: &Value,
+) -> Result<Option<TelegramConnectionState>, TelegramTransportError> {
+    if value.get("@type").and_then(Value::as_str) != Some("updateConnectionState") {
+        return Ok(None);
+    }
+    let state_kind = value
+        .pointer("/state/@type")
+        .and_then(Value::as_str)
+        .ok_or(TelegramTransportError::MissingAuthorizationField)?;
+    match state_kind {
+        "connectionStateWaitingForNetwork" => Ok(Some(TelegramConnectionState::WaitingForNetwork)),
+        "connectionStateConnectingToProxy" => Ok(Some(TelegramConnectionState::ConnectingToProxy)),
+        "connectionStateConnecting" => Ok(Some(TelegramConnectionState::Connecting)),
+        "connectionStateUpdating" => Ok(Some(TelegramConnectionState::Updating)),
+        "connectionStateReady" => Ok(Some(TelegramConnectionState::Ready)),
+        _ => Err(TelegramTransportError::UnknownConnectionState),
+    }
+}
+
+fn parse_account_info(value: &Value) -> Result<TelegramAccountInfo, TelegramTransportError> {
+    let user_id =
+        value.get("id").and_then(value_as_string).ok_or(TelegramTransportError::NativeProtocol)?;
+    let first_name = bounded_text(value.get("first_name"), 256)?;
+    let last_name = optional_bounded_text(value.get("last_name"), 256)?;
+    let username = optional_bounded_text(value.pointer("/usernames/active_usernames/0"), 64)?
+        .or(optional_bounded_text(value.get("username"), 64)?);
+    let phone_number = optional_bounded_text(value.get("phone_number"), 32)?;
+    Ok(TelegramAccountInfo {
+        user_id: wall_e_core::RemoteId::new(user_id)
+            .map_err(|_| TelegramTransportError::NativeProtocol)?,
+        first_name,
+        last_name,
+        username,
+        phone_number,
+        is_premium: value.get("is_premium").and_then(Value::as_bool).unwrap_or(false),
+    })
+}
+
+fn bounded_text(value: Option<&Value>, max_len: usize) -> Result<String, TelegramTransportError> {
+    let text = value.and_then(Value::as_str).ok_or(TelegramTransportError::NativeProtocol)?;
+    if text.is_empty() || text.chars().count() > max_len || text.chars().any(char::is_control) {
+        return Err(TelegramTransportError::NativeProtocol);
+    }
+    Ok(text.to_owned())
+}
+
+fn optional_bounded_text(
+    value: Option<&Value>,
+    max_len: usize,
+) -> Result<Option<String>, TelegramTransportError> {
+    let Some(value) = value else { return Ok(None) };
+    if value.is_null() || value.as_str() == Some("") {
+        return Ok(None);
+    }
+    bounded_text(Some(value), max_len).map(Some)
 }
 
 fn telegram_message_from_update(
@@ -998,7 +1351,20 @@ fn map_tdlib_error(value: &Value) -> TelegramTransportError {
     match code {
         401 => TelegramTransportError::AuthRequired,
         403 => TelegramTransportError::PermissionDenied,
-        _ => TelegramTransportError::InvalidResponse,
+        _ => TelegramTransportError::TdlibErrorResponse,
+    }
+}
+
+fn sanitized_tdlib_error_category(code: Option<i64>, message: Option<&str>) -> &'static str {
+    if message.is_some_and(|value| value.starts_with("FLOOD_WAIT_")) {
+        return "flood_wait";
+    }
+    match code {
+        Some(401) => "authorization_or_database_key_rejected",
+        Some(403) => "permission_denied",
+        Some(429) => "rate_limited",
+        Some(_) => "tdlib_error",
+        None => "tdlib_error_without_code",
     }
 }
 
@@ -1126,6 +1492,149 @@ mod tests {
     }
 
     #[test]
+    fn initialization_discards_only_the_stale_tdlib_parameters_state() {
+        let session = TdSession::new(
+            fake_library(fake_create),
+            PathBuf::from("/tmp/walle-native-parser-test"),
+            32,
+        )
+        .unwrap();
+        session
+            .push_update(json!({
+                "@type": "updateAuthorizationState",
+                "authorization_state": {
+                    "@type": "authorizationStateWaitTdlibParameters"
+                }
+            }))
+            .unwrap();
+        session
+            .push_update(json!({
+                "@type": "updateAuthorizationState",
+                "authorization_state": { "@type": "authorizationStateWaitPhoneNumber" }
+            }))
+            .unwrap();
+
+        session.discard_auth_state(TelegramAuthState::WaitTdlibParameters).unwrap();
+
+        assert_eq!(
+            session.queued_auth_snapshot().unwrap().map(|snapshot| snapshot.state),
+            Some(TelegramAuthState::WaitPhoneNumber)
+        );
+    }
+
+    #[test]
+    fn account_initialization_reuses_the_registered_client() {
+        let session_root =
+            std::env::temp_dir().join(format!("walle-native-session-reuse-{}", std::process::id()));
+        let transport = NativeTdJsonTransport {
+            library: fake_library(fake_create),
+            config: NativeTdJsonTransportConfig {
+                library_path: PathBuf::from("/tmp/synthetic-tdjson.so"),
+                session_root: session_root.clone(),
+                request_timeout: Duration::from_secs(1),
+                queue_capacity: 32,
+            },
+            sessions: Mutex::new(BTreeMap::new()),
+            initialization: Mutex::new(BTreeMap::new()),
+        };
+        let account_id = AccountId::new("telegram-reuse").unwrap();
+
+        let first = transport.session_or_create(&account_id).unwrap();
+        let second = transport.session_or_create(&account_id).unwrap();
+
+        assert!(Arc::ptr_eq(&first, &second));
+        let diagnostics = transport.initialization_diagnostics(&account_id).unwrap().unwrap();
+        assert_eq!(diagnostics.stage, "managed_client_registered");
+        assert!(diagnostics.client_registered);
+        let _ = std::fs::remove_dir_all(session_root);
+    }
+
+    #[test]
+    fn initialization_diagnostics_keep_only_safe_tdlib_error_categories() {
+        assert_eq!(
+            sanitized_tdlib_error_category(Some(401), Some("DATABASE_ENCRYPTION_KEY_INVALID")),
+            "authorization_or_database_key_rejected"
+        );
+        assert_eq!(sanitized_tdlib_error_category(Some(429), Some("FLOOD_WAIT_7")), "flood_wait");
+        assert_eq!(
+            sanitized_tdlib_error_category(None, Some("secret-looking payload")),
+            "tdlib_error_without_code"
+        );
+    }
+
+    #[tokio::test]
+    async fn disconnect_removes_registry_even_when_session_is_already_closed() {
+        let session_root =
+            std::env::temp_dir().join(format!("walle-native-disconnect-{}", std::process::id()));
+        let transport = NativeTdJsonTransport {
+            library: fake_library(fake_create),
+            config: NativeTdJsonTransportConfig {
+                library_path: PathBuf::from("/tmp/synthetic-tdjson.so"),
+                session_root: session_root.clone(),
+                request_timeout: Duration::from_secs(1),
+                queue_capacity: 32,
+            },
+            sessions: Mutex::new(BTreeMap::new()),
+            initialization: Mutex::new(BTreeMap::new()),
+        };
+        let account_id = AccountId::new("telegram-disconnect").unwrap();
+        let session = transport.session_or_create(&account_id).unwrap();
+        session.closed.store(true, Ordering::Release);
+
+        transport.disconnect(&account_id).await.unwrap();
+
+        assert!(!transport.has_session(&account_id).unwrap());
+        assert!(
+            !transport
+                .initialization_diagnostics(&account_id)
+                .unwrap()
+                .expect("diagnostics should remain available")
+                .client_registered
+        );
+        let _ = std::fs::remove_dir_all(session_root);
+    }
+
+    #[test]
+    fn invalid_authorization_updates_are_classified_without_exposing_payloads() {
+        let missing_state = json!({ "@type": "updateAuthorizationState" });
+        assert_eq!(
+            parse_auth_snapshot(&missing_state),
+            Err(TelegramTransportError::MissingAuthorizationField)
+        );
+
+        let unknown_state = json!({
+            "@type": "updateAuthorizationState",
+            "authorization_state": { "@type": "authorizationStateFuture" }
+        });
+        assert_eq!(
+            parse_auth_snapshot(&unknown_state),
+            Err(TelegramTransportError::UnknownAuthorizationState)
+        );
+    }
+
+    #[test]
+    fn connection_states_are_observed_without_becoming_authorized() {
+        let value = json!({
+            "@type": "updateConnectionState",
+            "state": { "@type": "connectionStateConnecting" }
+        });
+        assert_eq!(
+            connection_state_from_update(&value),
+            Ok(Some(TelegramConnectionState::Connecting))
+        );
+        assert_eq!(auth_state_from_update(&value), None);
+
+        let unknown = json!({
+            "@type": "updateConnectionState",
+            "state": { "@type": "connectionStateFuture" }
+        });
+        assert_eq!(
+            connection_state_from_update(&unknown),
+            Err(TelegramTransportError::UnknownConnectionState)
+        );
+    }
+
+    #[test]
     fn qr_links_are_extracted_only_from_verified_tdlib_states() {
         let first = json!({
             "@type": "updateAuthorizationState",
@@ -1164,6 +1673,33 @@ mod tests {
             map_tdlib_error(&json!({ "@type": "error", "code": 429, "message": "FLOOD_WAIT_7" })),
             TelegramTransportError::FloodWait { retry_after_seconds: 7 }
         );
+        assert_eq!(
+            map_tdlib_error(
+                &json!({ "@type": "error", "code": 400, "message": "PHONE_CODE_INVALID" })
+            ),
+            TelegramTransportError::TdlibErrorResponse
+        );
+    }
+
+    #[test]
+    fn account_info_parser_keeps_optional_fields_optional_and_bounds_text() {
+        let user = json!({
+            "id": 1001,
+            "first_name": "Synthetic",
+            "last_name": null,
+            "usernames": { "active_usernames": ["synthetic_user"] },
+            "phone_number": "",
+            "is_premium": true
+        });
+        let info = parse_account_info(&user).unwrap();
+        assert_eq!(info.user_id.as_str(), "1001");
+        assert_eq!(info.username.as_deref(), Some("synthetic_user"));
+        assert_eq!(info.last_name, None);
+        assert_eq!(info.phone_number, None);
+        assert!(info.is_premium);
+
+        let invalid = json!({ "id": 1001, "first_name": "bad\nname" });
+        assert_eq!(parse_account_info(&invalid), Err(TelegramTransportError::NativeProtocol));
     }
 
     #[test]

@@ -27,8 +27,8 @@ mod native;
 
 #[cfg(feature = "native-tdlib")]
 pub use native::{
-    NativeClientVerification, NativeTdJsonTransport, NativeTdJsonTransportConfig,
-    NativeTransportError,
+    NativeClientVerification, NativeInitializationDiagnostics, NativeTdJsonTransport,
+    NativeTdJsonTransportConfig, NativeTransportError,
 };
 
 const MAX_TELEGRAM_TEXT_CHARS: usize = 4_096;
@@ -55,6 +55,20 @@ pub enum TelegramAuthState {
     Failed,
 }
 
+/// Connection state reported by TDLib's `updateConnectionState` updates.
+/// TDLib remains responsible for the actual network connection and retry
+/// policy; WALL-E only observes this state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TelegramConnectionState {
+    Disconnected,
+    WaitingForNetwork,
+    ConnectingToProxy,
+    Connecting,
+    Updating,
+    Ready,
+}
+
 impl TelegramAuthState {
     pub fn requires_user_input(self) -> bool {
         matches!(
@@ -78,12 +92,25 @@ impl TelegramAuthState {
 pub struct TelegramAuthorizationSnapshot {
     pub state: TelegramAuthState,
     pub qr_link: Option<String>,
+    pub connection_state: TelegramConnectionState,
 }
 
 impl TelegramAuthorizationSnapshot {
     pub fn new(state: TelegramAuthState) -> Self {
-        Self { state, qr_link: None }
+        Self { state, qr_link: None, connection_state: TelegramConnectionState::Disconnected }
     }
+}
+
+/// Minimal normalized identity returned by TDLib `getMe`. This model is
+/// intentionally separate from TDLib JSON and contains no session material.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TelegramAccountInfo {
+    pub user_id: RemoteId,
+    pub first_name: String,
+    pub last_name: Option<String>,
+    pub username: Option<String>,
+    pub phone_number: Option<String>,
+    pub is_premium: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -152,6 +179,18 @@ pub enum TelegramTransportError {
     Network,
     #[error("Telegram response was invalid")]
     InvalidResponse,
+    #[error("TDLib returned invalid JSON")]
+    InvalidJsonResponse,
+    #[error("TDLib response is missing its type")]
+    MissingResponseType,
+    #[error("TDLib authorization response is missing a required field")]
+    MissingAuthorizationField,
+    #[error("TDLib returned an unknown authorization state")]
+    UnknownAuthorizationState,
+    #[error("TDLib returned an unknown connection state")]
+    UnknownConnectionState,
+    #[error("TDLib returned an error response")]
+    TdlibErrorResponse,
     #[error("Telegram delivery outcome is unknown")]
     UnknownDelivery,
     #[error("Telegram operation was cancelled")]
@@ -209,6 +248,13 @@ pub trait TelegramTransport: Send + Sync {
         &self,
         _account_id: &AccountId,
     ) -> Result<TelegramAuthorizationSnapshot, TelegramTransportError> {
+        Err(TelegramTransportError::Unsupported)
+    }
+
+    async fn get_account_info(
+        &self,
+        _account_id: &AccountId,
+    ) -> Result<TelegramAccountInfo, TelegramTransportError> {
         Err(TelegramTransportError::Unsupported)
     }
 
@@ -438,6 +484,14 @@ where
             .await
             .map_err(map_transport_error)
     }
+
+    pub async fn get_account_info(
+        &self,
+        account_id: &AccountId,
+    ) -> Result<TelegramAccountInfo, AdapterError> {
+        self.credentials(account_id)?;
+        self.transport.get_account_info(account_id).await.map_err(map_transport_error)
+    }
 }
 
 fn normalize_updates(
@@ -522,7 +576,13 @@ fn map_transport_error(error: TelegramTransportError) -> AdapterError {
         }
         TelegramTransportError::PermissionDenied => AdapterError::PermissionDenied,
         TelegramTransportError::Timeout | TelegramTransportError::Network => AdapterError::Network,
-        TelegramTransportError::InvalidResponse => AdapterError::InvalidResponse,
+        TelegramTransportError::InvalidResponse
+        | TelegramTransportError::InvalidJsonResponse
+        | TelegramTransportError::MissingResponseType
+        | TelegramTransportError::MissingAuthorizationField
+        | TelegramTransportError::UnknownAuthorizationState
+        | TelegramTransportError::UnknownConnectionState
+        | TelegramTransportError::TdlibErrorResponse => AdapterError::InvalidResponse,
         TelegramTransportError::UnknownDelivery => AdapterError::UnknownDelivery,
         TelegramTransportError::Cancelled => AdapterError::Cancelled,
         TelegramTransportError::AuthorizationState(_)
@@ -591,7 +651,11 @@ impl MockTelegramTransport {
         } else {
             None
         };
-        TelegramAuthorizationSnapshot { state, qr_link }
+        TelegramAuthorizationSnapshot {
+            state,
+            qr_link,
+            connection_state: TelegramConnectionState::Disconnected,
+        }
     }
 
     pub fn set_chats(&self, chats: Vec<TelegramChat>) {
@@ -668,6 +732,24 @@ impl TelegramTransport for MockTelegramTransport {
         }
         *state = TelegramAuthState::Ready;
         Ok(TelegramAuthorizationSnapshot::new(*state))
+    }
+
+    async fn get_account_info(
+        &self,
+        _account_id: &AccountId,
+    ) -> Result<TelegramAccountInfo, TelegramTransportError> {
+        let state = *self.auth_state.lock().expect("mock Telegram auth lock is not poisoned");
+        if state != TelegramAuthState::Ready {
+            return Err(TelegramTransportError::AuthorizationState(state));
+        }
+        Ok(TelegramAccountInfo {
+            user_id: RemoteId::new("1001").expect("synthetic user ID is valid"),
+            first_name: "Synthetic".to_owned(),
+            last_name: Some("Telegram User".to_owned()),
+            username: Some("synthetic_user".to_owned()),
+            phone_number: None,
+            is_premium: false,
+        })
     }
 
     async fn cancel_authorization(
@@ -1061,10 +1143,21 @@ mod tests {
                 .await,
             Ok(TelegramAuthorizationSnapshot::new(TelegramAuthState::Ready))
         );
+        assert_eq!(transport.get_account_info(&account_id).await.unwrap().first_name, "Synthetic");
         assert_eq!(
             transport.log_out(&account_id).await,
             Ok(TelegramAuthorizationSnapshot::new(TelegramAuthState::Closed))
         );
+    }
+
+    #[tokio::test]
+    async fn account_info_requires_ready_authorization() {
+        let transport = MockTelegramTransport::default();
+        let account_id = account("telegram-a");
+        assert!(matches!(
+            transport.get_account_info(&account_id).await,
+            Err(TelegramTransportError::AuthorizationState(TelegramAuthState::WaitPhoneNumber))
+        ));
     }
 
     #[tokio::test]

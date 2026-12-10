@@ -1,20 +1,35 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use tauri::async_runtime::TokioHandle;
+use tokio::sync::Mutex as AsyncMutex;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use wall_e_adapter_telegram::{
-    NativeTdJsonTransport, NativeTdJsonTransportConfig, TelegramAccountSettings, TelegramAuthState,
-    TelegramAuthorizationSnapshot, TelegramChat, TelegramMessage, TelegramTransport,
-    TelegramTransportError,
+    NativeInitializationDiagnostics, NativeTdJsonTransport, NativeTdJsonTransportConfig,
+    TelegramAccountInfo, TelegramAccountSettings, TelegramAuthState, TelegramAuthorizationSnapshot,
+    TelegramChat, TelegramMessage, TelegramTransport, TelegramTransportError,
 };
-use wall_e_core::{AccountId, RemoteId, RemoteTarget, SecretValue};
+use wall_e_core::ports::AccountRepository;
+use wall_e_core::{
+    AccountId, AccountState, CredentialKey, CredentialStore, Platform, RemoteId, RemoteTarget,
+    SecretValue,
+};
+use wall_e_platform::OsCredentialStore;
+use wall_e_runtime::RepositorySlot;
+use wall_e_storage::SqliteRepositories;
 
 use crate::storage::{ProtectedStorageStatus, ProtectedStorageStatusHandle};
+use crate::telegram::application_config::TelegramApplicationConfig;
 use crate::{TelegramClientState, TelegramConnectionState, TelegramNativeState};
+
+pub(crate) struct TelegramRecoveryConfig {
+    pub(crate) repositories: RepositorySlot<SqliteRepositories>,
+    pub(crate) application: TelegramApplicationConfig,
+}
 
 #[derive(Debug, Clone)]
 pub(crate) struct TelegramLifecycleSnapshot {
@@ -22,12 +37,38 @@ pub(crate) struct TelegramLifecycleSnapshot {
     pub(crate) native_client: TelegramClientState,
     pub(crate) tdlib_version: Option<String>,
     pub(crate) state: TelegramConnectionState,
+    pub(crate) supervisor_state: TelegramSupervisorState,
+    pub(crate) last_failure_category: Option<&'static str>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TelegramSupervisorState {
+    Disabled,
+    Starting,
+    Running,
+    Stopped,
+    Failed,
+}
+
+impl TelegramSupervisorState {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Disabled => "disabled",
+            Self::Starting => "starting",
+            Self::Running => "running",
+            Self::Stopped => "stopped",
+            Self::Failed => "failed",
+        }
+    }
 }
 
 #[derive(Clone)]
 pub(crate) struct TelegramAuthorizationHandle {
     transport: Arc<Mutex<Option<Arc<NativeTdJsonTransport>>>>,
     states: Arc<Mutex<BTreeMap<AccountId, TelegramAuthorizationSnapshot>>>,
+    messages: Arc<Mutex<BTreeMap<AccountId, String>>>,
+    initialization_lock: Arc<AsyncMutex<()>>,
+    recovery_started: Arc<AtomicBool>,
 }
 
 impl TelegramAuthorizationHandle {
@@ -35,6 +76,9 @@ impl TelegramAuthorizationHandle {
         Self {
             transport: Arc::new(Mutex::new(None)),
             states: Arc::new(Mutex::new(BTreeMap::new())),
+            messages: Arc::new(Mutex::new(BTreeMap::new())),
+            initialization_lock: Arc::new(AsyncMutex::new(())),
+            recovery_started: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -45,22 +89,28 @@ impl TelegramAuthorizationHandle {
         let transport =
             self.transport.lock().map_err(|_| TelegramTransportError::NativeClosed)?.clone();
         if let Some(transport) = transport {
+            let has_session = transport.has_session(account_id)?;
             match transport.authorization_snapshot(account_id).await {
                 Ok(snapshot) => {
                     self.set_snapshot(account_id, snapshot.clone())?;
                     return Ok(snapshot);
                 }
-                Err(TelegramTransportError::AuthRequired) => {}
+                Err(TelegramTransportError::AuthRequired) if has_session => {
+                    return self
+                        .states
+                        .lock()
+                        .map_err(|_| TelegramTransportError::NativeClosed)?
+                        .get(account_id)
+                        .cloned()
+                        .ok_or(TelegramTransportError::AuthRequired);
+                }
+                Err(TelegramTransportError::AuthRequired) => {
+                    return self.closed_snapshot(account_id);
+                }
                 Err(error) => return Err(error),
             }
         }
-        Ok(self
-            .states
-            .lock()
-            .map_err(|_| TelegramTransportError::NativeClosed)?
-            .get(account_id)
-            .cloned()
-            .unwrap_or_else(|| TelegramAuthorizationSnapshot::new(TelegramAuthState::Closed)))
+        self.closed_snapshot(account_id)
     }
 
     pub(crate) fn is_ready(&self) -> bool {
@@ -87,10 +137,39 @@ impl TelegramAuthorizationHandle {
         }
     }
 
+    pub(crate) fn client_registered(&self, account_id: &AccountId) -> bool {
+        self.transport
+            .lock()
+            .ok()
+            .and_then(|transport| {
+                transport.as_ref().map(|transport| transport.has_session(account_id))
+            })
+            .and_then(Result::ok)
+            .unwrap_or(false)
+    }
+
+    pub(crate) fn initialization_diagnostics(
+        &self,
+        account_id: &AccountId,
+    ) -> Option<NativeInitializationDiagnostics> {
+        self.transport
+            .lock()
+            .ok()
+            .and_then(|transport| transport.as_ref().cloned())
+            .and_then(|transport| transport.initialization_diagnostics(account_id).ok().flatten())
+    }
+
     pub(crate) fn forget_account(&self, account_id: &AccountId) {
         if let Ok(mut states) = self.states.lock() {
             states.remove(account_id);
         }
+        if let Ok(mut messages) = self.messages.lock() {
+            messages.remove(account_id);
+        }
+    }
+
+    pub(crate) fn message(&self, account_id: &AccountId) -> Option<String> {
+        self.messages.lock().ok().and_then(|messages| messages.get(account_id).cloned())
     }
 
     pub(crate) fn ready_account(&self) -> Option<AccountId> {
@@ -101,6 +180,30 @@ impl TelegramAuthorizationHandle {
         })
     }
 
+    async fn refresh_authorization_states(&self) {
+        let accounts = self
+            .states
+            .lock()
+            .map(|states| states.keys().cloned().collect::<Vec<_>>())
+            .unwrap_or_default();
+        for account_id in accounts {
+            let state = self
+                .states
+                .lock()
+                .ok()
+                .and_then(|states| states.get(&account_id).map(|snapshot| snapshot.state));
+            if matches!(
+                state,
+                None | Some(TelegramAuthState::Closed) | Some(TelegramAuthState::Ready)
+            ) {
+                continue;
+            }
+            if let Ok(snapshot) = self.snapshot(&account_id).await {
+                let _ = self.set_snapshot(&account_id, snapshot);
+            }
+        }
+    }
+
     pub(crate) async fn initialize(
         &self,
         account_id: &AccountId,
@@ -108,10 +211,105 @@ impl TelegramAuthorizationHandle {
         api_hash: &SecretValue,
         database_key: &SecretValue,
     ) -> Result<TelegramAuthorizationSnapshot, TelegramTransportError> {
+        let _initialization_guard = self.initialization_lock.lock().await;
         let transport = self.transport()?;
+        if let Ok(snapshot) = transport.authorization_snapshot(account_id).await
+            && can_reuse_initialized_state(snapshot.state)
+        {
+            self.set_snapshot(account_id, snapshot.clone())?;
+            return Ok(snapshot);
+        }
         let snapshot = transport.initialize(account_id, settings, api_hash, database_key).await?;
         self.set_snapshot(account_id, snapshot.clone())?;
         Ok(snapshot)
+    }
+
+    async fn recover_persisted_accounts(
+        &self,
+        config: &TelegramRecoveryConfig,
+    ) -> Result<(), TelegramTransportError> {
+        if self.recovery_started.swap(true, Ordering::AcqRel) {
+            return Ok(());
+        }
+        let repositories = config
+            .repositories
+            .lock()
+            .map_err(|_| TelegramTransportError::NativeClosed)?
+            .clone()
+            .ok_or(TelegramTransportError::AuthRequired)?;
+        let accounts = repositories
+            .list_accounts(Platform::Telegram)
+            .await
+            .map_err(|_| TelegramTransportError::InvalidResponse)?;
+        let store = OsCredentialStore;
+        for account in accounts {
+            self.ensure_account(account.id.clone());
+            if account.state != AccountState::Connected {
+                self.clear_recovery_message(&account.id);
+                let _ = self.set_snapshot(
+                    &account.id,
+                    TelegramAuthorizationSnapshot::new(TelegramAuthState::Closed),
+                );
+                continue;
+            }
+            let key = match CredentialKey::new(format!("telegram:account:{}:tdlib_key", account.id))
+            {
+                Ok(key) => key,
+                Err(_) => {
+                    self.record_recovery_message(
+                        &account.id,
+                        "Telegram session key reference is invalid.",
+                    );
+                    continue;
+                }
+            };
+            let database_key = match store.retrieve(&key) {
+                Ok(value) => value,
+                Err(_) => {
+                    self.record_recovery_message(
+                        &account.id,
+                        "Saved Telegram session key is unavailable; sign in again to recover this account.",
+                    );
+                    continue;
+                }
+            };
+            match self
+                .initialize(
+                    &account.id,
+                    TelegramAccountSettings { api_id: config.application.api_id },
+                    &config.application.api_hash,
+                    &database_key,
+                )
+                .await
+            {
+                Ok(_) => self.clear_recovery_message(&account.id),
+                Err(error) => self.record_recovery_failure(&account.id, error).await,
+            }
+        }
+        Ok(())
+    }
+
+    async fn record_recovery_failure(&self, account_id: &AccountId, error: TelegramTransportError) {
+        if let Ok(transport) = self.transport() {
+            let _ = transport.disconnect(account_id).await;
+        }
+        let _ = self.set_snapshot(
+            account_id,
+            TelegramAuthorizationSnapshot::new(TelegramAuthState::Closed),
+        );
+        self.record_recovery_message(account_id, recovery_failure_message(error));
+    }
+
+    fn record_recovery_message(&self, account_id: &AccountId, message: &str) {
+        if let Ok(mut messages) = self.messages.lock() {
+            messages.insert(account_id.clone(), message.to_owned());
+        }
+    }
+
+    fn clear_recovery_message(&self, account_id: &AccountId) {
+        if let Ok(mut messages) = self.messages.lock() {
+            messages.remove(account_id);
+        }
     }
 
     pub(crate) async fn set_phone_number(
@@ -228,6 +426,13 @@ impl TelegramAuthorizationHandle {
             .await
     }
 
+    pub(crate) async fn account_info(
+        &self,
+        account_id: &AccountId,
+    ) -> Result<TelegramAccountInfo, TelegramTransportError> {
+        self.authorized_transport(account_id).await?.get_account_info(account_id).await
+    }
+
     fn transport(&self) -> Result<Arc<NativeTdJsonTransport>, TelegramTransportError> {
         self.transport
             .lock()
@@ -248,6 +453,20 @@ impl TelegramAuthorizationHandle {
         Ok(())
     }
 
+    fn closed_snapshot(
+        &self,
+        account_id: &AccountId,
+    ) -> Result<TelegramAuthorizationSnapshot, TelegramTransportError> {
+        let mut states = self.states.lock().map_err(|_| TelegramTransportError::NativeClosed)?;
+        let snapshot = states
+            .entry(account_id.clone())
+            .or_insert_with(|| TelegramAuthorizationSnapshot::new(TelegramAuthState::Closed));
+        if snapshot.state != TelegramAuthState::Closed {
+            *snapshot = TelegramAuthorizationSnapshot::new(TelegramAuthState::Closed);
+        }
+        Ok(snapshot.clone())
+    }
+
     fn set_transport(&self, transport: Arc<NativeTdJsonTransport>) {
         if let Ok(mut current) = self.transport.lock() {
             *current = Some(transport);
@@ -257,6 +476,34 @@ impl TelegramAuthorizationHandle {
     fn clear_transport(&self) {
         if let Ok(mut current) = self.transport.lock() {
             *current = None;
+        }
+    }
+}
+
+fn can_reuse_initialized_state(state: TelegramAuthState) -> bool {
+    !matches!(
+        state,
+        TelegramAuthState::Closed
+            | TelegramAuthState::Failed
+            | TelegramAuthState::WaitTdlibParameters
+    )
+}
+
+fn recovery_failure_message(error: TelegramTransportError) -> &'static str {
+    match error {
+        TelegramTransportError::Timeout => {
+            "Telegram session recovery timed out; start authorization again for this account."
+        }
+        TelegramTransportError::AuthRequired
+        | TelegramTransportError::AuthorizationState(_)
+        | TelegramTransportError::Cancelled => {
+            "Saved Telegram session is not authorized; start authorization again for this account."
+        }
+        TelegramTransportError::NativeUnavailable | TelegramTransportError::NativeClosed => {
+            "The managed Telegram client is unavailable; restart WALL-E and try authorization again."
+        }
+        _ => {
+            "Telegram rejected the saved session initialization; start authorization again for this account."
         }
     }
 }
@@ -274,6 +521,7 @@ impl TelegramLifecycle {
         storage_status: ProtectedStorageStatusHandle,
         library_path: Option<PathBuf>,
         session_root: Option<PathBuf>,
+        recovery: Option<TelegramRecoveryConfig>,
     ) -> Self {
         let authorization = TelegramAuthorizationHandle::new();
         let Some((library_path, session_root)) = library_path.zip(session_root) else {
@@ -309,11 +557,12 @@ impl TelegramLifecycle {
                     | Err(_) => {
                         set_status(
                             &task_status,
-                            snapshot(
+                            failed_snapshot(
                                 TelegramNativeState::LibraryUnavailable,
                                 TelegramClientState::NotChecked,
                                 None,
                                 TelegramConnectionState::Blocked,
+                                "protected_storage_unavailable",
                             ),
                         );
                         return;
@@ -349,11 +598,12 @@ impl TelegramLifecycle {
                 Err(_) => {
                     set_status(
                         &task_status,
-                        snapshot(
+                        failed_snapshot(
                             TelegramNativeState::LibraryUnavailable,
                             TelegramClientState::VerificationFailed,
                             None,
                             TelegramConnectionState::Blocked,
+                            "native_library_unavailable",
                         ),
                     );
                     return;
@@ -369,11 +619,12 @@ impl TelegramLifecycle {
                 Err(_) => {
                     set_status(
                         &task_status,
-                        snapshot(
+                        failed_snapshot(
                             TelegramNativeState::LibraryAvailable,
                             TelegramClientState::VerificationFailed,
                             None,
                             TelegramConnectionState::Blocked,
+                            "native_client_verification_failed",
                         ),
                     );
                     return;
@@ -391,19 +642,29 @@ impl TelegramLifecycle {
                 ),
             );
 
-            tokio::select! {
-                _ = task_cancellation.cancelled() => {
-                    task_authorization.clear_transport();
-                    let _ = transport.shutdown().await;
-                    set_status(
-                        &task_status,
-                        snapshot(
-                            TelegramNativeState::LibraryAvailable,
-                            TelegramClientState::Verified,
-                            None,
-                            TelegramConnectionState::Stopped,
-                        ),
-                    );
+            if let Some(recovery) = recovery {
+                let _ = task_authorization.recover_persisted_accounts(&recovery).await;
+            }
+
+            loop {
+                tokio::select! {
+                    _ = task_cancellation.cancelled() => {
+                        task_authorization.clear_transport();
+                        let _ = transport.shutdown().await;
+                        set_status(
+                            &task_status,
+                            snapshot(
+                                TelegramNativeState::LibraryAvailable,
+                                TelegramClientState::Verified,
+                                None,
+                                TelegramConnectionState::Stopped,
+                            ),
+                        );
+                        break;
+                    }
+                    _ = tokio::time::sleep(Duration::from_millis(250)) => {
+                        task_authorization.refresh_authorization_states().await;
+                    }
                 }
             }
         });
@@ -441,7 +702,35 @@ fn snapshot(
     tdlib_version: Option<String>,
     state: TelegramConnectionState,
 ) -> TelegramLifecycleSnapshot {
-    TelegramLifecycleSnapshot { native_transport, native_client, tdlib_version, state }
+    let supervisor_state = match state {
+        TelegramConnectionState::Disabled => TelegramSupervisorState::Disabled,
+        TelegramConnectionState::WaitingForStorage => TelegramSupervisorState::Starting,
+        TelegramConnectionState::ReadyForAuthorization => TelegramSupervisorState::Running,
+        TelegramConnectionState::Blocked => TelegramSupervisorState::Failed,
+        TelegramConnectionState::Stopped => TelegramSupervisorState::Stopped,
+    };
+    TelegramLifecycleSnapshot {
+        native_transport,
+        native_client,
+        tdlib_version,
+        state,
+        supervisor_state,
+        last_failure_category: None,
+    }
+}
+
+fn failed_snapshot(
+    native_transport: TelegramNativeState,
+    native_client: TelegramClientState,
+    tdlib_version: Option<String>,
+    state: TelegramConnectionState,
+    failure_category: &'static str,
+) -> TelegramLifecycleSnapshot {
+    TelegramLifecycleSnapshot {
+        supervisor_state: TelegramSupervisorState::Failed,
+        last_failure_category: Some(failure_category),
+        ..snapshot(native_transport, native_client, tdlib_version, state)
+    }
 }
 
 fn set_status(status: &Arc<Mutex<TelegramLifecycleSnapshot>>, next: TelegramLifecycleSnapshot) {
@@ -454,4 +743,54 @@ fn read_storage_status(
     status: &ProtectedStorageStatusHandle,
 ) -> Result<ProtectedStorageStatus, ()> {
     status.lock().map(|status| status.clone()).map_err(|_| ())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn snapshot_does_not_report_cached_ready_without_a_registered_client() {
+        let handle = TelegramAuthorizationHandle::new();
+        let account_id = AccountId::new("telegram-synthetic").expect("synthetic account is valid");
+        handle
+            .set_snapshot(&account_id, TelegramAuthorizationSnapshot::new(TelegramAuthState::Ready))
+            .expect("in-memory snapshot should be writable");
+
+        let snapshot = handle.snapshot(&account_id).await.expect("closed fallback is safe");
+
+        assert_eq!(snapshot.state, TelegramAuthState::Closed);
+        assert!(!handle.client_registered(&account_id));
+    }
+
+    #[test]
+    fn lifecycle_snapshot_exposes_safe_supervisor_categories() {
+        let starting = snapshot(
+            TelegramNativeState::LibraryUnavailable,
+            TelegramClientState::NotChecked,
+            None,
+            TelegramConnectionState::WaitingForStorage,
+        );
+        assert_eq!(starting.supervisor_state, TelegramSupervisorState::Starting);
+        assert_eq!(starting.last_failure_category, None);
+
+        let failed = failed_snapshot(
+            TelegramNativeState::LibraryAvailable,
+            TelegramClientState::VerificationFailed,
+            None,
+            TelegramConnectionState::Blocked,
+            "native_client_verification_failed",
+        );
+        assert_eq!(failed.supervisor_state, TelegramSupervisorState::Failed);
+        assert_eq!(failed.last_failure_category, Some("native_client_verification_failed"));
+    }
+
+    #[test]
+    fn tdlib_parameters_state_is_not_reused_as_initialized() {
+        assert!(!can_reuse_initialized_state(TelegramAuthState::WaitTdlibParameters));
+        assert!(!can_reuse_initialized_state(TelegramAuthState::Closed));
+        assert!(!can_reuse_initialized_state(TelegramAuthState::Failed));
+        assert!(can_reuse_initialized_state(TelegramAuthState::WaitPhoneNumber));
+        assert!(can_reuse_initialized_state(TelegramAuthState::Ready));
+    }
 }

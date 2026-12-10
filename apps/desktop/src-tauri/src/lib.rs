@@ -14,16 +14,18 @@ use wall_e_adapter_ai::{
 };
 use wall_e_adapter_max::{MaxAdapter, ReqwestMaxTransport};
 use wall_e_adapter_telegram::{
-    TelegramAccountSettings, TelegramAuthState, TelegramAuthorizationSnapshot, TelegramChat,
-    TelegramMessage, TelegramMessageKind,
+    TelegramAccountInfo, TelegramAccountSettings, TelegramAuthState, TelegramAuthorizationSnapshot,
+    TelegramChat, TelegramConnectionState as TelegramTransportConnectionState, TelegramMessage,
+    TelegramMessageKind,
 };
 use wall_e_core::events::InboundEvent;
 use wall_e_core::ports::{AccountRepository, ChatRepository, EventRepository};
 use wall_e_core::{
     AccountId, AccountKind, AccountState, Capabilities, Chat, CredentialError, CredentialKey,
-    CredentialStore, DeliveryState, MessageDirection, MessageOrigin, Platform, ProviderId,
-    RemoteId, RuntimeStatus, ScheduledTask, ScheduledTaskState, SecretValue, TaskAction, TaskId,
-    TaskRepository, TaskRunRecord, TaskSchedule, TimeZoneId, UnifiedMessage, UtcTimestamp,
+    CredentialStore, DeliveryState, MessageDirection, MessageOrigin, Platform, PortError,
+    ProviderId, RemoteId, RuntimeStatus, ScheduledTask, ScheduledTaskState, SecretValue,
+    TaskAction, TaskId, TaskRepository, TaskRunRecord, TaskSchedule, TimeZoneId, UnifiedMessage,
+    UtcTimestamp,
 };
 use wall_e_platform::OsCredentialStore;
 use wall_e_runtime::{
@@ -44,7 +46,7 @@ use mvp_state::{
 use scheduler::DesktopTaskExecutor;
 use storage::{ProtectedStorageRuntime, ProtectedStorageStatus};
 use telegram::application_config::TelegramApplicationConfig;
-use telegram_lifecycle::{TelegramAuthorizationHandle, TelegramLifecycle};
+use telegram_lifecycle::{TelegramAuthorizationHandle, TelegramLifecycle, TelegramRecoveryConfig};
 
 struct AppRuntime {
     service: RuntimeService,
@@ -183,7 +185,7 @@ struct MaxAccountStatus {
     state: MaxConnectionState,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 enum TelegramConnectionState {
     Disabled,
@@ -191,6 +193,18 @@ enum TelegramConnectionState {
     ReadyForAuthorization,
     Blocked,
     Stopped,
+}
+
+impl TelegramConnectionState {
+    fn as_str(&self) -> &'static str {
+        match self {
+            Self::Disabled => "disabled",
+            Self::WaitingForStorage => "waiting_for_storage",
+            Self::ReadyForAuthorization => "ready_for_authorization",
+            Self::Blocked => "blocked",
+            Self::Stopped => "stopped",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -259,11 +273,15 @@ struct TelegramStatus {
     security_ready: bool,
     state: TelegramConnectionState,
     authorization: TelegramAuthorizationState,
+    debug_build: bool,
+    authorization_opt_in_present: bool,
     authorization_enabled: bool,
     authorization_ready: bool,
     authorization_blocked_reason: Option<String>,
     authenticated: bool,
     account: Option<String>,
+    supervisor_state: String,
+    last_initialization_failure_category: Option<String>,
     capabilities: [&'static str; 4],
     message: String,
 }
@@ -273,7 +291,21 @@ struct TelegramAuthorizationStatus {
     account_id: String,
     state: TelegramAuthState,
     qr_link: Option<String>,
+    connection_state: TelegramTransportConnectionState,
     message: String,
+    runtime_initialized: bool,
+    client_registered: bool,
+    update_receiver_active: bool,
+    supervisor_state: String,
+    last_initialization_failure_category: Option<String>,
+    initialization_stage: Option<String>,
+    initialization_correlation_id: Option<String>,
+    initialization_response_type: Option<String>,
+    initialization_tdlib_error_code: Option<i64>,
+    initialization_error_category: Option<String>,
+    initialization_first_authorization_state: Option<TelegramAuthState>,
+    initialization_next_authorization_state: Option<TelegramAuthState>,
+    initialization_elapsed_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -281,7 +313,9 @@ struct TelegramAccountSummary {
     account_id: String,
     label: String,
     state: TelegramAuthState,
+    connection_state: TelegramTransportConnectionState,
     authenticated: bool,
+    message: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -428,7 +462,7 @@ async fn ensure_telegram_account(
     if repositories
         .load_account(account_id)
         .await
-        .map_err(|error| format!("Telegram account could not be loaded: {error}"))?
+        .map_err(|error| telegram_storage_failure("load", "load_account", error))?
         .is_some()
     {
         return Ok(());
@@ -451,7 +485,26 @@ async fn ensure_telegram_account(
             created_at: telegram_now()?,
         })
         .await
-        .map_err(|error| format!("Telegram account could not be stored: {error}"))
+        .map_err(|error| telegram_storage_failure("store", "insert_account", error))
+}
+
+fn telegram_storage_failure(operation: &str, stage: &str, error: PortError) -> String {
+    let category = match error {
+        PortError::Internal => "TELEGRAM_ACCOUNT_PERSISTENCE_FAILED",
+        PortError::Transient => "TELEGRAM_STORAGE_UNAVAILABLE",
+        PortError::Conflict => "TELEGRAM_ACCOUNT_PERSISTENCE_CONFLICT",
+        PortError::NotFound => "TELEGRAM_ACCOUNT_NOT_FOUND",
+        PortError::Domain(_) => "TELEGRAM_ACCOUNT_MAPPING_FAILED",
+    };
+    let mut bytes = [0_u8; 8];
+    let diagnostic_id = if getrandom::fill(&mut bytes).is_ok() {
+        hex::encode(bytes)
+    } else {
+        "unavailable".to_owned()
+    };
+    format!(
+        "Telegram account {operation} failed: {category} (stage={stage}, diagnostic_id={diagnostic_id})"
+    )
 }
 
 async fn persist_telegram_chats(
@@ -478,6 +531,22 @@ async fn persist_telegram_chats(
         }
     }
     Ok(())
+}
+
+async fn persist_telegram_account_state(
+    repositories: &wall_e_storage::SqliteRepositories,
+    account_id: &AccountId,
+    authorization_state: TelegramAuthState,
+) -> Result<(), String> {
+    let account_state = if authorization_state == TelegramAuthState::Ready {
+        AccountState::Connected
+    } else {
+        AccountState::AuthRequired
+    };
+    repositories
+        .update_account_state(account_id, account_state)
+        .await
+        .map_err(|error| telegram_storage_failure("update", "account_state", error))
 }
 
 async fn persist_telegram_messages(
@@ -609,6 +678,8 @@ fn get_telegram_status(state: tauri::State<'_, Mutex<AppRuntime>>) -> TelegramSt
                 native_client: TelegramClientState::NotChecked,
                 tdlib_version: None,
                 state: TelegramConnectionState::Stopped,
+                supervisor_state: telegram_lifecycle::TelegramSupervisorState::Stopped,
+                last_failure_category: Some("runtime_not_initialized"),
             }
         });
     let storage = runtime
@@ -633,7 +704,8 @@ fn get_telegram_status(state: tauri::State<'_, Mutex<AppRuntime>>) -> TelegramSt
             TelegramStorageState::Unavailable
         }
     };
-    let authorization_enabled = telegram_authorization_enabled();
+    let gate = telegram_authorization_gate_diagnostics();
+    let authorization_enabled = gate.open;
     let application_config = runtime.telegram_application_config_state.clone();
     let authorization_blocked_reason = telegram_authorization_blocked_reason(
         &snapshot,
@@ -671,11 +743,15 @@ fn get_telegram_status(state: tauri::State<'_, Mutex<AppRuntime>>) -> TelegramSt
         security_ready,
         state: snapshot.state,
         authorization,
+        debug_build: gate.debug_build,
+        authorization_opt_in_present: gate.opt_in_present,
         authorization_enabled,
         authorization_ready,
         authorization_blocked_reason,
         authenticated: ready_account.is_some(),
         account: ready_account,
+        supervisor_state: snapshot.supervisor_state.as_str().to_owned(),
+        last_initialization_failure_category: snapshot.last_failure_category.map(ToOwned::to_owned),
         capabilities: [
             "user_authorization",
             "chat_discovery",
@@ -699,15 +775,38 @@ fn get_protected_storage_status(
         .unwrap_or(ProtectedStorageStatus::Stopped)
 }
 
-fn telegram_authorization_enabled() -> bool {
-    telegram_authorization_enabled_for(
-        cfg!(debug_assertions),
-        std::env::var("WALLE_ENABLE_TELEGRAM_AUTHORIZATION").ok().as_deref(),
-    )
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct TelegramAuthorizationGateDiagnostics {
+    debug_build: bool,
+    opt_in_present: bool,
+    open: bool,
 }
 
+fn telegram_authorization_gate_diagnostics() -> TelegramAuthorizationGateDiagnostics {
+    telegram::application_config::load_local_development_env();
+    let debug_build = cfg!(debug_assertions);
+    let gate_value = std::env::var("WALLE_ENABLE_TELEGRAM_AUTHORIZATION").ok();
+    telegram_authorization_gate_diagnostics_for(debug_build, gate_value.as_deref())
+}
+
+fn telegram_authorization_gate_diagnostics_for(
+    debug_build: bool,
+    gate_value: Option<&str>,
+) -> TelegramAuthorizationGateDiagnostics {
+    TelegramAuthorizationGateDiagnostics {
+        debug_build,
+        opt_in_present: gate_value.is_some(),
+        open: debug_build && gate_value == Some("1"),
+    }
+}
+
+fn telegram_authorization_enabled() -> bool {
+    telegram_authorization_gate_diagnostics().open
+}
+
+#[cfg(test)]
 fn telegram_authorization_enabled_for(debug_build: bool, gate_value: Option<&str>) -> bool {
-    debug_build && gate_value == Some("1")
+    telegram_authorization_gate_diagnostics_for(debug_build, gate_value).open
 }
 
 fn telegram_authorization_blocked_reason(
@@ -821,20 +920,26 @@ fn map_telegram_credential_error(error: CredentialError) -> String {
 
 fn map_telegram_transport_error(error: wall_e_adapter_telegram::TelegramTransportError) -> String {
     match error {
-        wall_e_adapter_telegram::TelegramTransportError::AuthRequired
-        | wall_e_adapter_telegram::TelegramTransportError::AuthorizationState(_) => {
+        wall_e_adapter_telegram::TelegramTransportError::AuthorizationState(_) => {
             "Telegram authorization is not ready for this action"
         }
-        wall_e_adapter_telegram::TelegramTransportError::Timeout
-        | wall_e_adapter_telegram::TelegramTransportError::Network => {
-            "Telegram authorization could not reach Telegram"
+        wall_e_adapter_telegram::TelegramTransportError::AuthRequired => {
+            "TELEGRAM_CLIENT_NOT_REGISTERED: this Telegram account has no managed TDLib client; start authorization again"
+        }
+        wall_e_adapter_telegram::TelegramTransportError::Timeout => {
+            "TELEGRAM_CONNECTION_TIMEOUT: Telegram did not respond within the configured timeout"
+        }
+        wall_e_adapter_telegram::TelegramTransportError::Network => {
+            "TELEGRAM_NETWORK_UNAVAILABLE: Telegram network access failed"
         }
         wall_e_adapter_telegram::TelegramTransportError::PermissionDenied => {
             "Telegram denied this authorization action"
         }
-        wall_e_adapter_telegram::TelegramTransportError::NativeUnavailable
-        | wall_e_adapter_telegram::TelegramTransportError::NativeClosed => {
-            "native Telegram runtime is unavailable"
+        wall_e_adapter_telegram::TelegramTransportError::NativeUnavailable => {
+            "TELEGRAM_RUNTIME_NOT_INITIALIZED: native Telegram runtime is unavailable"
+        }
+        wall_e_adapter_telegram::TelegramTransportError::NativeClosed => {
+            "TELEGRAM_RUNTIME_CLOSED: native Telegram runtime is closed"
         }
         wall_e_adapter_telegram::TelegramTransportError::Unsupported => {
             "this Telegram authorization action is not supported"
@@ -845,6 +950,24 @@ fn map_telegram_transport_error(error: wall_e_adapter_telegram::TelegramTranspor
         wall_e_adapter_telegram::TelegramTransportError::InvalidResponse
         | wall_e_adapter_telegram::TelegramTransportError::NativeProtocol => {
             "Telegram returned an invalid authorization response"
+        }
+        wall_e_adapter_telegram::TelegramTransportError::InvalidJsonResponse => {
+            "TELEGRAM_INVALID_JSON_RESPONSE: TDLib returned data that was not valid JSON"
+        }
+        wall_e_adapter_telegram::TelegramTransportError::MissingResponseType => {
+            "TELEGRAM_MISSING_TDLIB_TYPE: TDLib response did not include an object type"
+        }
+        wall_e_adapter_telegram::TelegramTransportError::MissingAuthorizationField => {
+            "TELEGRAM_MISSING_AUTHORIZATION_FIELD: TDLib authorization response was incomplete"
+        }
+        wall_e_adapter_telegram::TelegramTransportError::UnknownAuthorizationState => {
+            "TELEGRAM_UNKNOWN_AUTHORIZATION_STATE: this TDLib authorization state is unsupported"
+        }
+        wall_e_adapter_telegram::TelegramTransportError::UnknownConnectionState => {
+            "TELEGRAM_UNKNOWN_CONNECTION_STATE: TDLib reported an unsupported connection state"
+        }
+        wall_e_adapter_telegram::TelegramTransportError::TdlibErrorResponse => {
+            "TELEGRAM_TDLIB_ERROR_RESPONSE: Telegram rejected the authorization request"
         }
         wall_e_adapter_telegram::TelegramTransportError::Cancelled => {
             "Telegram authorization was cancelled"
@@ -892,7 +1015,21 @@ fn authorization_status(
         account_id: account_id.as_str().to_owned(),
         state: snapshot.state,
         qr_link: snapshot.qr_link,
+        connection_state: snapshot.connection_state,
         message: authorization_message(snapshot.state).to_owned(),
+        runtime_initialized: false,
+        client_registered: false,
+        update_receiver_active: false,
+        supervisor_state: "unknown".to_owned(),
+        last_initialization_failure_category: None,
+        initialization_stage: None,
+        initialization_correlation_id: None,
+        initialization_response_type: None,
+        initialization_tdlib_error_code: None,
+        initialization_error_category: None,
+        initialization_first_authorization_state: None,
+        initialization_next_authorization_state: None,
+        initialization_elapsed_ms: None,
     }
 }
 
@@ -931,9 +1068,59 @@ async fn get_telegram_authorization_status(
     account_id: String,
 ) -> Result<TelegramAuthorizationStatus, String> {
     let account_id = telegram_account_id(account_id)?;
-    let handle = telegram_authorization_handle(&state)?;
+    let (handle, lifecycle) = {
+        let runtime = state.lock().map_err(|_| "runtime state is unavailable".to_owned())?;
+        let lifecycle = runtime.telegram.as_ref().ok_or_else(|| {
+            "TELEGRAM_RUNTIME_UNAVAILABLE: the managed Telegram runtime is unavailable; restart WALL-E and try again"
+                .to_owned()
+        })?;
+        (lifecycle.authorization(), lifecycle.snapshot())
+    };
+    if lifecycle.state != TelegramConnectionState::ReadyForAuthorization {
+        return Err(format!(
+            "TELEGRAM_RUNTIME_NOT_READY: managed Telegram runtime is {} (supervisor={})",
+            lifecycle.state.as_str(),
+            lifecycle.supervisor_state.as_str()
+        ));
+    }
     let current = handle.snapshot(&account_id).await.map_err(map_telegram_transport_error)?;
-    Ok(authorization_status(&account_id, current))
+    let mut status = authorization_status(&account_id, current);
+    status.runtime_initialized = handle.is_ready();
+    status.client_registered = handle.client_registered(&account_id);
+    status.update_receiver_active = status.client_registered
+        && lifecycle.supervisor_state == telegram_lifecycle::TelegramSupervisorState::Running;
+    status.supervisor_state = lifecycle.supervisor_state.as_str().to_owned();
+    status.last_initialization_failure_category =
+        lifecycle.last_failure_category.map(ToOwned::to_owned);
+    if let Some(diagnostics) = handle.initialization_diagnostics(&account_id) {
+        status.initialization_stage = Some(diagnostics.stage);
+        status.initialization_correlation_id = diagnostics.correlation_id;
+        status.initialization_response_type = diagnostics.response_type;
+        status.initialization_tdlib_error_code = diagnostics.tdlib_error_code;
+        status.initialization_error_category = diagnostics.error_category;
+        status.initialization_first_authorization_state = diagnostics.first_authorization_state;
+        status.initialization_next_authorization_state = diagnostics.next_authorization_state;
+        status.initialization_elapsed_ms = Some(diagnostics.elapsed_ms);
+    }
+    if !status.client_registered && status.state == TelegramAuthState::Closed {
+        status.message =
+            "No account-scoped Telegram client is registered. Start authorization to create one."
+                .to_owned();
+    }
+    if let Some(message) = handle.message(&account_id) {
+        status.message = message;
+    }
+    Ok(status)
+}
+
+#[tauri::command]
+async fn get_telegram_account_info(
+    state: tauri::State<'_, Mutex<AppRuntime>>,
+    account_id: String,
+) -> Result<TelegramAccountInfo, String> {
+    let account_id = telegram_account_id(account_id)?;
+    let handle = telegram_client_gate(&state)?;
+    handle.account_info(&account_id).await.map_err(map_telegram_transport_error)
 }
 
 #[tauri::command]
@@ -973,6 +1160,9 @@ async fn start_telegram_authorization(
         .initialize(&account_id, settings, &application_config.api_hash, &database_key)
         .await
         .map_err(map_telegram_transport_error)?;
+    if next.state == TelegramAuthState::Ready {
+        persist_telegram_account_state(&repositories, &account_id, next.state).await?;
+    }
     Ok(authorization_status(&account_id, next))
 }
 
@@ -1012,6 +1202,10 @@ async fn submit_telegram_phone(
         .set_phone_number(&account_id, phone_number)
         .await
         .map_err(map_telegram_transport_error)?;
+    if next.state == TelegramAuthState::Ready {
+        let repositories = telegram_repositories(&state)?;
+        persist_telegram_account_state(&repositories, &account_id, next.state).await?;
+    }
     Ok(authorization_status(&account_id, next))
 }
 
@@ -1031,6 +1225,10 @@ async fn submit_telegram_code(
     let code = validate_auth_code(&code)?;
     let handle = telegram_authorization_handle(&state)?;
     let next = handle.check_code(&account_id, code).await.map_err(map_telegram_transport_error)?;
+    if next.state == TelegramAuthState::Ready {
+        let repositories = telegram_repositories(&state)?;
+        persist_telegram_account_state(&repositories, &account_id, next.state).await?;
+    }
     Ok(authorization_status(&account_id, next))
 }
 
@@ -1053,6 +1251,10 @@ async fn submit_telegram_password(
         .check_password(&account_id, &password)
         .await
         .map_err(map_telegram_transport_error)?;
+    if next.state == TelegramAuthState::Ready {
+        let repositories = telegram_repositories(&state)?;
+        persist_telegram_account_state(&repositories, &account_id, next.state).await?;
+    }
     Ok(authorization_status(&account_id, next))
 }
 
@@ -1070,6 +1272,8 @@ async fn cancel_telegram_authorization(
     let account_id = telegram_account_id(account_id)?;
     let handle = telegram_authorization_handle(&state)?;
     handle.cancel(&account_id).await.map_err(map_telegram_transport_error)?;
+    let repositories = telegram_repositories(&state)?;
+    persist_telegram_account_state(&repositories, &account_id, TelegramAuthState::Closed).await?;
     Ok(authorization_status(
         &account_id,
         TelegramAuthorizationSnapshot::new(TelegramAuthState::Closed),
@@ -1094,6 +1298,8 @@ async fn logout_telegram_account(
         let key = telegram_credential_key(&account_id, "tdlib_key")?;
         OsCredentialStore.delete(&key).map_err(map_telegram_credential_error)?;
     }
+    let repositories = telegram_repositories(&state)?;
+    persist_telegram_account_state(&repositories, &account_id, next.state).await?;
     Ok(authorization_status(&account_id, next))
 }
 
@@ -1132,20 +1338,26 @@ async fn get_telegram_accounts(
     for account in persisted {
         handle.ensure_account(account.id);
     }
-    Ok(handle
-        .known_accounts()
-        .into_iter()
-        .map(|(account_id, account_state)| TelegramAccountSummary {
+    let mut summaries = Vec::new();
+    for (account_id, _account_state) in handle.known_accounts() {
+        let snapshot = handle
+            .snapshot(&account_id)
+            .await
+            .unwrap_or_else(|_| TelegramAuthorizationSnapshot::new(TelegramAuthState::Closed));
+        summaries.push(TelegramAccountSummary {
             label: if account_id.as_str() == "telegram-primary" {
                 "Telegram account".to_owned()
             } else {
                 format!("Telegram account {}", account_id.as_str())
             },
             account_id: account_id.as_str().to_owned(),
-            authenticated: account_state == TelegramAuthState::Ready,
-            state: account_state,
-        })
-        .collect())
+            authenticated: snapshot.state == TelegramAuthState::Ready,
+            state: snapshot.state,
+            connection_state: snapshot.connection_state,
+            message: handle.message(&account_id),
+        });
+    }
+    Ok(summaries)
 }
 
 #[tauri::command]
@@ -1170,7 +1382,9 @@ async fn create_telegram_account(
         account_id: account_id.as_str().to_owned(),
         label: label.to_owned(),
         state: TelegramAuthState::Closed,
+        connection_state: TelegramTransportConnectionState::Disconnected,
         authenticated: false,
+        message: None,
     })
 }
 
@@ -1643,11 +1857,19 @@ impl AppRuntime {
             let _ = service.pause();
         }
         let storage = ProtectedStorageRuntime::start(runtime_handle, storage_path, "primary");
+        let recovery = telegram_application_config
+            .clone()
+            .filter(|_| telegram_authorization_enabled())
+            .map(|application| TelegramRecoveryConfig {
+                repositories: storage.repositories(),
+                application,
+            });
         let telegram = TelegramLifecycle::start(
             runtime_handle,
             storage.status_handle(),
             library_path,
             session_root,
+            recovery,
         );
         let mvp = Arc::new(Mutex::new(MvpState::default()));
         let ai = Arc::new(Mutex::new(AiRuntime::new()));
@@ -2064,6 +2286,7 @@ pub fn run() {
             delete_max_credential,
             get_telegram_status,
             get_telegram_authorization_status,
+            get_telegram_account_info,
             start_telegram_authorization,
             request_telegram_qr,
             submit_telegram_phone,
@@ -2215,6 +2438,56 @@ mod tests {
     }
 
     #[test]
+    fn telegram_authorization_gate_diagnostics_are_boolean_and_fail_closed() {
+        assert_eq!(
+            telegram_authorization_gate_diagnostics_for(false, Some("1")),
+            TelegramAuthorizationGateDiagnostics {
+                debug_build: false,
+                opt_in_present: true,
+                open: false,
+            }
+        );
+        assert_eq!(
+            telegram_authorization_gate_diagnostics_for(true, Some("0")),
+            TelegramAuthorizationGateDiagnostics {
+                debug_build: true,
+                opt_in_present: true,
+                open: false,
+            }
+        );
+        assert_eq!(
+            telegram_authorization_gate_diagnostics_for(true, Some("1")),
+            TelegramAuthorizationGateDiagnostics {
+                debug_build: true,
+                opt_in_present: true,
+                open: true,
+            }
+        );
+    }
+
+    #[test]
+    fn telegram_runtime_errors_keep_actionable_categories() {
+        assert!(
+            map_telegram_transport_error(
+                wall_e_adapter_telegram::TelegramTransportError::AuthRequired
+            )
+            .starts_with("TELEGRAM_CLIENT_NOT_REGISTERED:")
+        );
+        assert!(
+            map_telegram_transport_error(
+                wall_e_adapter_telegram::TelegramTransportError::NativeClosed
+            )
+            .starts_with("TELEGRAM_RUNTIME_CLOSED:")
+        );
+        assert!(
+            map_telegram_transport_error(
+                wall_e_adapter_telegram::TelegramTransportError::NativeUnavailable
+            )
+            .starts_with("TELEGRAM_RUNTIME_NOT_INITIALIZED:")
+        );
+    }
+
+    #[test]
     fn telegram_application_config_validates_synthetic_values_without_exposure() {
         let config = TelegramApplicationConfig::from_values("12345", "synthetic-api-hash")
             .expect("synthetic application configuration is valid");
@@ -2249,6 +2522,8 @@ mod tests {
             native_client: TelegramClientState::Verified,
             tdlib_version: Some("1.8.71".to_owned()),
             state: TelegramConnectionState::ReadyForAuthorization,
+            supervisor_state: telegram_lifecycle::TelegramSupervisorState::Running,
+            last_failure_category: None,
         };
         let ready_storage = TelegramStorageState::Available;
         let ready_vault = TelegramVaultState::Available;
@@ -2327,6 +2602,15 @@ mod tests {
             .unwrap()
             .contains("native TDLib client")
         );
+    }
+
+    #[test]
+    fn telegram_storage_failure_is_sanitized_and_stage_specific() {
+        let message = telegram_storage_failure("load", "load_account", PortError::Internal);
+        assert!(message.contains("TELEGRAM_ACCOUNT_PERSISTENCE_FAILED"));
+        assert!(message.contains("stage=load_account"));
+        assert!(message.contains("diagnostic_id="));
+        assert!(!message.contains("synthetic-api-hash"));
     }
 
     #[test]
