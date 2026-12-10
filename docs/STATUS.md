@@ -111,6 +111,62 @@ Acceptance verification:
 | Tauri debug build | PASS |
 | `bun run tauri dev` startup | PARTIAL — desktop process remained alive until bounded timeout with no panic, port error or secret-pattern output; GUI interaction was unavailable |
 
+## Telegram media display: metadata slice (2026-12-11)
+
+This is a scope change. The MVP excluded media. See ADR-0025, which is
+proposed.
+
+**Implemented:**
+- The adapter maps photo, voice, audio, video, video-note, GIF, sticker and
+  document messages to typed, bounded `TelegramMedia` metadata: file ID, size,
+  dimensions, duration, MIME type, audio title and performer, TDLib inline
+  minithumbnail, decoded 5-bit waveform, and `has_caption`.
+- Malformed media degrades to a labeled placeholder. It never fails a message
+  or its history page.
+- The IPC payload gains `media`, which never contains a local path.
+- Chats renders:
+  - a blurred, aspect-correct photo preview from the minithumbnail (a `data:`
+    URL; no CSP change)
+  - a compact voice/audio player with the TDLib waveform, duration and size;
+    play is disabled
+  - labeled placeholders for video, stickers and the other out-of-scope kinds
+
+**Not implemented (owner decision pending):** `downloadFile`, full-size photos
+and audio playback.
+- TDLib writes downloaded files **unencrypted** to `files_directory`; its
+  database key does not cover them. ADR-0025 lists the options and recommends
+  copying into SQLCipher and deleting TDLib's copy.
+- The storage migration for media metadata is held for the same decision,
+  because the schema depends on it.
+- A live download test needs explicit owner approval.
+
+TDLib schema facts were verified against `.native/tdlib-src` `td_api.tl` at
+`d18edaa`. The UI was checked in headless Chrome against Vite with a stubbed
+IPC and synthetic media (generated gradient JPEG thumbnail, synthetic waveform);
+no console errors.
+
+**Checks:**
+
+| Command | Result |
+|---|---|
+| `cargo fmt --all --check` | exit 0 |
+| `cargo clippy --workspace --all-targets --locked -- -D warnings` | exit 0 |
+| `cargo clippy -p wall-e-adapter-telegram --features native-tdlib --all-targets --locked -- -D warnings` | exit 0 |
+| `cargo test --workspace --locked --quiet` | 127 passed, 2 ignored |
+| `cargo test -p wall-e-adapter-telegram --features native-tdlib --locked` | 46 passed, 1 ignored |
+| `cargo test -p wall-e-desktop --locked` | 24 passed |
+| `bun run lint` / `typecheck` / `build` | exit 0 |
+| `bun run test` | 70 passed |
+| `scripts/check-no-secrets.sh`, `git diff --check` | exit 0 |
+
+**Startup smoke test** (the IPC payload changed):
+- Command: `dbus-run-session -- env WALLE_ENABLE_TELEGRAM_AUTHORIZATION=0` with
+  empty API variables and scratch `XDG_*` directories, then
+  `timeout 45 target/debug/wall-e-desktop`.
+- Result: exit 124 (alive at timeout), no panic.
+- Protected storage failed closed (no Secret Service in the isolated D-Bus
+  session), as before.
+
 ## Telegram message delivery fix (2026-12-10)
 
 Symptom (owner report): accounts and chats listed, but chat history never
