@@ -290,7 +290,17 @@ impl TdSession {
         }
         let mut updates = self.updates.lock().map_err(|_| TelegramTransportError::NativeClosed)?;
         if updates.len() >= self.queue_capacity {
-            return Err(TelegramTransportError::NativeProtocol);
+            // A full queue must never fail the request that happened to read
+            // this update: doing so abandoned that request's response and
+            // broke every later request. Evict the oldest new-message update
+            // (history refresh recovers it); authorization states are kept.
+            let evict = updates
+                .iter()
+                .position(|queued| {
+                    queued.get("@type").and_then(Value::as_str) == Some("updateNewMessage")
+                })
+                .unwrap_or(0);
+            updates.remove(evict);
         }
         updates.push_back(update);
         Ok(())
@@ -303,9 +313,24 @@ impl TdSession {
         Ok(updates.iter().rev().find_map(auth_snapshot_from_update))
     }
 
+    #[cfg(test)]
     fn drain_updates(&self) -> Result<Vec<Value>, TelegramTransportError> {
         let mut updates = self.updates.lock().map_err(|_| TelegramTransportError::NativeClosed)?;
         Ok(updates.drain(..).collect())
+    }
+
+    fn drain_message_updates(&self) -> Result<Vec<Value>, TelegramTransportError> {
+        let mut updates = self.updates.lock().map_err(|_| TelegramTransportError::NativeClosed)?;
+        let mut messages = Vec::new();
+        updates.retain(|update| {
+            if update.get("@type").and_then(Value::as_str) == Some("updateNewMessage") {
+                messages.push(update.clone());
+                false
+            } else {
+                true
+            }
+        });
+        Ok(messages)
     }
 
     fn clear_auth_states(&self) -> Result<(), TelegramTransportError> {
@@ -516,6 +541,12 @@ impl NativeTdJsonTransport {
                         });
                     }
                     return Ok(value);
+                }
+                if is_stale_response(&value, &extra) {
+                    // The reply to an earlier request that already gave up
+                    // (for example on timeout). Requests are serialized by
+                    // `request_lock`, so it belongs to no one: skip it.
+                    continue;
                 }
                 if value.get("@extra").is_some() {
                     if let Some(account_id) = account_id {
@@ -911,6 +942,9 @@ impl TelegramTransport for NativeTdJsonTransport {
         let Some(session) = self.session(account_id)? else {
             return Err(TelegramTransportError::AuthRequired);
         };
+        // Hold the request lock while reading TDLib's single receive stream so
+        // a concurrent request's response is never consumed and dropped here.
+        let request_guard = session.request_lock.lock().await;
         for _ in 0..MAX_DRAIN_PER_POLL {
             let Some(value) = session.receive_now()? else {
                 break;
@@ -928,14 +962,15 @@ impl TelegramTransport for NativeTdJsonTransport {
                 }
             }
         }
+        drop(request_guard);
+        // Only message updates are taken; authorization states stay queued for
+        // the authorization flow. A message that cannot be parsed is skipped
+        // rather than discarding the rest of the batch.
         let messages = session
-            .drain_updates()?
-            .into_iter()
-            .filter_map(|value| match telegram_message_from_update(&value) {
-                Ok(message) => message.map(Ok),
-                Err(error) => Some(Err(error)),
-            })
-            .collect::<Result<Vec<_>, _>>()?;
+            .drain_message_updates()?
+            .iter()
+            .filter_map(|value| telegram_message_from_update(value).ok().flatten())
+            .collect();
         Ok(TelegramUpdatePage { messages, cursor: None })
     }
 
@@ -1222,6 +1257,17 @@ fn optional_bounded_text(
         return Ok(None);
     }
     bounded_text(Some(value), max_len).map(Some)
+}
+
+/// True for a response correlated to an earlier `walle-N` request than the
+/// one currently waiting.
+fn is_stale_response(value: &Value, current_extra: &str) -> bool {
+    let sequence = |extra: &str| extra.strip_prefix("walle-")?.parse::<u64>().ok();
+    match (value.get("@extra").and_then(Value::as_str).and_then(sequence), sequence(current_extra))
+    {
+        (Some(received), Some(current)) => received < current,
+        _ => false,
+    }
 }
 
 fn telegram_message_from_update(
@@ -1573,6 +1619,56 @@ mod tests {
             .map(|update| update["@type"].as_str().unwrap().to_owned())
             .collect();
         assert_eq!(kinds, vec!["updateAuthorizationState", "updateNewMessage"]);
+    }
+
+    #[test]
+    fn full_queue_evicts_oldest_message_update_instead_of_failing() {
+        // Regression: with no consumer draining updateNewMessage, the 33rd
+        // incoming message failed whichever request read it (NativeProtocol)
+        // and every later request then failed on its abandoned response.
+        let session = TdSession::new(
+            fake_library(fake_create),
+            PathBuf::from("/tmp/walle-native-queue-evict-test"),
+            4,
+        )
+        .unwrap();
+        session
+            .push_update(json!({
+                "@type": "updateAuthorizationState",
+                "authorization_state": { "@type": "authorizationStateReady" }
+            }))
+            .unwrap();
+        for index in 0..10 {
+            session
+                .push_update(json!({ "@type": "updateNewMessage", "message": { "id": index } }))
+                .unwrap();
+        }
+
+        assert_eq!(
+            session.queued_auth_snapshot().unwrap().map(|snapshot| snapshot.state),
+            Some(TelegramAuthState::Ready)
+        );
+        let ids: Vec<_> = session
+            .drain_message_updates()
+            .unwrap()
+            .into_iter()
+            .map(|update| update["message"]["id"].as_i64().unwrap())
+            .collect();
+        assert_eq!(ids, vec![7, 8, 9]);
+        // The authorization state was left in place for the auth flow.
+        assert_eq!(
+            session.queued_auth_snapshot().unwrap().map(|snapshot| snapshot.state),
+            Some(TelegramAuthState::Ready)
+        );
+    }
+
+    #[test]
+    fn responses_to_abandoned_requests_are_recognized_as_stale() {
+        assert!(is_stale_response(&json!({ "@type": "ok", "@extra": "walle-3" }), "walle-4"));
+        assert!(!is_stale_response(&json!({ "@type": "ok", "@extra": "walle-4" }), "walle-4"));
+        assert!(!is_stale_response(&json!({ "@type": "ok", "@extra": "walle-9" }), "walle-4"));
+        assert!(!is_stale_response(&json!({ "@type": "ok", "@extra": "other-1" }), "walle-4"));
+        assert!(!is_stale_response(&json!({ "@type": "ok" }), "walle-4"));
     }
 
     #[test]
