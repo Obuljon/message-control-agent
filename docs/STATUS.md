@@ -111,6 +111,47 @@ Acceptance verification:
 | Tauri debug build | PASS |
 | `bun run tauri dev` startup | PARTIAL — desktop process remained alive until bounded timeout with no panic, port error or secret-pattern output; GUI interaction was unavailable |
 
+## Telegram sign-in offline coverage (2026-12-10)
+
+Synthetic, network-free tests for both sign-in methods. TDLib remains the only
+runtime (ADR-0023); no live sign-in was performed.
+
+- Mock transport now behaves like TDLib where it matters: optional expected
+  code (wrong code → `TdlibErrorResponse`, state stays at code entry),
+  optional two-step password (wrong password likewise), registration-required
+  accounts move to `WaitRegistration`, QR confirmation via the other device,
+  and `list_chats` before sign-in returns `AuthRequired` (TDLib 401). Defaults
+  are unchanged.
+- Adapter tests: phone → code → 2FA → signed in → chats; phone → code without
+  2FA; wrong code and wrong password do not advance; registration state is
+  never completed or treated as signed in; a source guard fails if the native
+  boundary ever sends `registerUser` (verified by mutation); QR → confirm →
+  signed in → chats.
+- Native test: `parse_chat` maps private/secret/basic group/supergroup/
+  channel/unknown, numeric and string IDs, unread counts, and rejects
+  malformed chats.
+- Desktop test: after phone and QR sign-in on two accounts, chats map to the
+  IPC chat shape and to account-scoped stored `Chat` rows
+  (`telegram:<account>:<remote>`), account state becomes `connected` and
+  `credential_ref` is set.
+- Live verification is owner-run: see
+  [TELEGRAM_LIVE_SIGNIN_CHECKLIST.md](TELEGRAM_LIVE_SIGNIN_CHECKLIST.md).
+  Results: PENDING.
+
+| Check | Result |
+|---|---|
+| `cargo fmt --all -- --check` | PASS (exit 0) |
+| `cargo check --workspace --locked` | PASS (exit 0) |
+| `cargo clippy --workspace --all-targets --locked -- -D warnings` | PASS (exit 0) |
+| `cargo test --workspace --locked` | PASS (exit 0) — 113 passed, 0 failed, 2 ignored |
+| `cargo clippy -p wall-e-adapter-telegram --features native-tdlib --all-targets --locked -- -D warnings` | PASS (exit 0) |
+| `cargo test -p wall-e-adapter-telegram --features native-tdlib --locked` | PASS (exit 0) — 37 passed, 1 ignored |
+| `bun install --frozen-lockfile`, `bun run lint`, `bun run typecheck`, `bun run build` | PASS (exit 0 each) |
+| `bun run test` | PASS (exit 0) — 7 tests |
+| `bash scripts/check-no-secrets.sh`, `git diff --check` | PASS (exit 0) |
+| Linux `bun run tauri dev` startup smoke (150 s bound, gate closed, API values blanked) | PASS at process level — running at timeout (exit 124), no panic, no connection activity, processes cleaned up |
+| Live phone / QR sign-in | NOT RUN — owner-run per checklist |
+
 ## Authentication lifecycle pre-commit review (2026-12-10)
 
 Owner-directed cleanup and verification before committing the lifecycle work:
