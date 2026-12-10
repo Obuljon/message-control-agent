@@ -1,10 +1,10 @@
 # Implementation status
 
-- State: `TELEGRAM_NATIVE_CLIENT_CONFIGURATION_REVIEW`
+- State: `TELEGRAM_AUTH_SESSION_LIFECYCLE_IMPLEMENTATION`
 - Date: 2026-12-10
-- Branch: `feat/telegram-client-mvp`
+- Branch: `feat/telegram-auth-session-lifecycle`
 - Native verification baseline: `801723a`
-- Working tree: implementation changes and an uncommitted audit document are present
+- Working tree: lifecycle implementation committed on the feature branch; `learning/` is git-ignored local experimentation
 - Local `main`: `cb53c9b` — reviewed AI provider foundation fast-forward
 - Protected runtime: integrated and Linux-verified
 
@@ -34,6 +34,14 @@ Verification for this work:
 | `cargo test --workspace --locked --quiet` | PASS — 87 passed, 2 environment tests intentionally ignored |
 | `bun run lint` | PASS |
 | `bun run typecheck` | PASS |
+| `cargo fmt --all -- --check` | PASS |
+| `cargo check --workspace --locked` | PASS |
+| `cargo clippy --workspace --all-targets --locked -- -D warnings` | PASS |
+| `cargo test --workspace --locked --quiet` | PASS — 91 passed, 2 environment-dependent tests intentionally ignored |
+| `bun run build` | PASS |
+| `bun run tauri build --debug` | PASS |
+| Linux `bun run tauri dev` startup | PASS at process level — Vite bound port 1420, desktop binary launched and remained alive until bounded timeout; no panic observed |
+| Linux GUI click-level verification | NOT RUN — no GUI automation/display evidence available |
 | `bun run test` | PASS — 5 frontend tests |
 | `bun run build` | PASS |
 | `bun run tauri build --debug` | PASS |
@@ -54,6 +62,35 @@ The login page now exposes an explicit `Open Chats` action after the backend
 reports `authorizationStateReady`, completing the UI transition without
 assuming authorization from an intermediate state.
 
+## Telegram authentication and session lifecycle
+
+The authentication/session implementation now includes typed `getMe` account
+information, TDLib connection-state observation, idempotent account
+initialization, explicit-gate-only persisted-session recovery, and a bounded
+Rust lifecycle supervisor. TDLib 1.8.71 remains the single authoritative
+runtime. No real account login or real-message exchange was performed.
+
+The default-deny gate remains closed during ordinary startup. Recovery is only
+constructed when the separately controlled debug gate is explicitly enabled;
+missing vault keys or failed recovery are reported as sanitized recoverable
+account states. Remaining gaps are media/client operations, durable update
+cursors, interactive GUI acceptance, live authorization, and Windows/macOS
+native evidence. See [the architecture](TELEGRAM_CLIENT_ARCHITECTURE.md) and
+[the login flow](TELEGRAM_LOGIN_FLOW.md).
+
+Implementation verification so far:
+
+| Check | Result |
+|---|---|
+| `git diff --check` | PASS |
+| `bash scripts/check-no-secrets.sh` | PASS |
+| `cargo test --workspace --locked --quiet` | PASS; one Linux Secret Service environment test intentionally ignored |
+| `bun run test` | PASS — 5 frontend tests |
+| `cargo test -p wall-e-adapter-telegram --features native-tdlib --locked` | PASS — 25 tests; 1 source-built TDLib test intentionally ignored |
+| `cargo test -p wall-e-desktop --locked` | PASS — 13 tests |
+| `bun run lint` | PASS |
+| `bun run typecheck` | PASS |
+
 The credential incident remains contained but not fully remediated: the secret
 guard passes, the current tree and scanned build artifacts/logs contain no
 matching assignments, and the only matching historical file is the known
@@ -73,6 +110,49 @@ Acceptance verification:
 | Frontend lint, typecheck, tests and build | PASS — 5 frontend tests |
 | Tauri debug build | PASS |
 | `bun run tauri dev` startup | PARTIAL — desktop process remained alive until bounded timeout with no panic, port error or secret-pattern output; GUI interaction was unavailable |
+
+## Authentication lifecycle pre-commit review (2026-12-10)
+
+Owner-directed cleanup and verification before committing the lifecycle work:
+
+- A local grammers prototype under `learning/` held a live session file. The
+  owner terminated the session in Telegram (Settings → Devices); the file was
+  then deleted. `learning/` is now git-ignored and is not part of WALL-E
+  (ADR-0023 keeps TDLib as the only runtime).
+- `WALLE_ENABLE_TELEGRAM_AUTHORIZATION` was removed from the local root `.env`,
+  so the debug authorization gate needs an explicit per-launch process
+  variable; the `.env` file can no longer open it.
+- `format_enum` now persists serde `snake_case` values. Audit of all 11
+  persisted enums: only `AccountState::AuthRequired` and
+  `AutomationMode::BoundedAuto` are multi-word; both keep legacy aliases.
+  New storage tests load rows written with the legacy spellings
+  (`authrequired`, `boundedauto`); both fail when the alias is removed.
+
+Known limitations of ADR-0021 debug `.env` loading (accepted, not blocking):
+
+- Debug binaries embed the absolute `CARGO_MANIFEST_DIR` path used to locate
+  `.env`, exposing the build machine's username and directory layout, and load
+  any `.env` found at that path on another machine. `tauri build --debug`
+  (used in CI) produces such binaries; they must not be distributed.
+- The loader is compiled only under `debug_assertions`. Enabling
+  `debug-assertions` in a release profile or via `RUSTFLAGS` would silently
+  re-enable it. No profile or `.cargo` config currently does so.
+- The `.env` file is never bundled or embedded; values are read at runtime only.
+
+Verification on this tree:
+
+| Check | Result |
+|---|---|
+| `cargo fmt --all -- --check` | PASS (exit 0) |
+| `cargo check --workspace --locked` | PASS (exit 0) |
+| `cargo clippy --workspace --all-targets --locked -- -D warnings` | PASS (exit 0) |
+| `cargo test --workspace --locked` | PASS (exit 0) — 105 passed, 0 failed, 2 ignored |
+| `cargo test -p wall-e-adapter-telegram --features native-tdlib --locked` | PASS (exit 0) — 30 passed, 1 ignored |
+| `bun install --frozen-lockfile`, `bun run lint`, `bun run typecheck`, `bun run build` | PASS (exit 0 each) |
+| `bun run test` | PASS (exit 0) — 7 tests in 3 files |
+| `bash scripts/check-no-secrets.sh`, `git diff --check` | PASS (exit 0) |
+| Linux `bun run tauri dev` startup smoke (150 s bound; gate forced closed, API values blanked) | PASS at process level — still running at timeout (exit 124), TDLib client created locally without parameters, no panic, no connection activity in log, all processes cleaned up |
+| GUI click-level verification | NOT RUN — no GUI automation available |
 
 ## Telegram credential security incident
 
@@ -186,6 +266,112 @@ Live authentication remains disabled and no account credentials, messages or
 real authorization token were used. An eligible, separately approved live
 test still requires the owner to set the debug gate explicitly and confirm
 API configuration, Secret Service/vault availability and protected storage.
+
+## Telegram debug-flow diagnosis
+
+The “Authorization is unavailable” page was not caused by missing React or
+Tauri handlers. The QR and phone method controls already invoke the shared
+authorization start path; the Rust gate correctly returned unavailable because
+the launch did not set `WALLE_ENABLE_TELEGRAM_AUTHORIZATION=1`. The disposable
+TDLib readiness probe is intentionally separate from the managed account login
+gate.
+
+The local root `.env` is ignored and contains `TG_API_ID`/`TG_API_HASH` names,
+while the current build-time application configuration expects
+`WALLE_TELEGRAM_API_ID`/`WALLE_TELEGRAM_API_HASH`. Rust does not automatically
+load that file. The documented debug command maps values only in the process
+environment and requires freshly rotated application credentials; no credential
+value is committed, returned through IPC, or logged.
+
+The frontend now shows the exact backend blocking reason when either method is
+selected while unavailable, maps QR and phone controls to distinct start
+actions, and renders sanitized IPC failures. It still renders QR data only
+after TDLib returns a validated link and only treats `authorizationStateReady`
+as success.
+
+Current debug-flow status: `PARTIALLY_READY`. Automated synthetic transitions,
+default-deny tests, secret guard, frontend checks and process-level Linux
+startup passed. No live login or personal-message access was performed. A
+manual owner-approved GUI login remains required; GUI click automation is not
+available in this environment.
+
+## Telegram authorization gate propagation audit
+
+The Rust gate reads `WALLE_ENABLE_TELEGRAM_AUTHORIZATION` at runtime with
+`std::env::var` whenever status or authorization commands are evaluated. It is
+not a compile-time `option_env!` value and is not loaded from `.env` by Tauri.
+The API ID/hash remain separate build-time `option_env!` values named
+`WALLE_TELEGRAM_API_ID` and `WALLE_TELEGRAM_API_HASH`.
+
+The running stale development tree was identified as:
+
+- PID 64061: `bun run tauri dev` root;
+- PID 64063: Tauri CLI child;
+- PID 64179: `wall-e-desktop` backend;
+- associated Vite child on port 1420.
+
+The backend process had none of the gate or application configuration variable
+names in its environment, so its closed-gate response was correct. The tree
+was handled only through a graceful WALL-E-specific restart attempt; no
+unrelated process was terminated. A fresh launch must be performed from the
+same shell that exports the mapped variables, before opening the UI.
+
+The status IPC now reports only `debug_build`,
+`authorization_opt_in_present`, `authorization_enabled`, and the existing
+sanitized prerequisite states. The Developer Tools page presents these as
+debug/release, present/absent, open/closed, and available/unavailable. No
+credential value is serialized or logged.
+
+The duplicate blocker message came from the frontend showing the gate notice
+and then repeating the same locally selected blocker in the authorization
+status paragraph. The status paragraph is now omitted while the gate is
+closed, leaving one actionable error without hiding distinct operation errors.
+
+Latest verification:
+
+| Check | Result |
+|---|---|
+| Rust format/check/clippy | PASS |
+| `cargo test -p wall-e-desktop --locked` | PASS — 14 tests |
+| Frontend lint/typecheck/tests/build | PASS — 7 tests |
+| `bash scripts/check-no-secrets.sh` | PASS |
+| Environment gate matrix | PASS — absent/`0`/release rejected; debug `1` accepted; diagnostics expose booleans only |
+| Linux Tauri debug startup with explicit mapped environment | PASS at process level — isolated `wall-e-desktop` process inherited the three `WALLE_*` names, initialized TDLib, and was stopped before any login; no interactive GUI or live authorization performed |
+
+## Telegram account-loading storage failure
+
+Exact failing operation: `start_telegram_authorization` called
+`ensure_telegram_account`, whose `load_account(account_id)` returned
+`PortError::Internal` while converting a persisted account row. The root cause
+was the storage helper serializing `AccountState::AuthRequired` as
+`authrequired` from its Rust debug name, while the reader expected
+`auth_required`. This happened before TDLib `getMe`; it was not a TDLib, vault,
+session-key or network error.
+
+The fix uses Serde serialization for all persisted enum values and accepts the
+legacy multiword spellings during reads. Existing database and TDLib session
+files were not deleted, recreated, migrated destructively or re-keyed. The
+actual Linux data directory was inspected read-only: the protected database,
+WAL/SHM files and account-scoped TDLib files exist with the owner account. A
+standard `sqlite3` CLI is unavailable in the environment, and the encrypted
+database was not opened with an untrusted/plaintext fallback; no integrity
+claim beyond application-level repository tests is made. Available free disk
+was approximately 4.8 GB (96% used), recorded as an operational warning rather
+than evidence for this failure.
+
+Account persistence errors now report safe categories such as
+`TELEGRAM_ACCOUNT_PERSISTENCE_FAILED`, a stage, and a random diagnostic ID.
+The frontend also surfaces sanitized `getMe` failures and does not silently
+claim account information was loaded.
+
+Verification:
+
+| Check | Result |
+|---|---|
+| Storage account `AuthRequired` round-trip regression | PASS |
+| Desktop storage error category/redaction regression | PASS — 15 desktop tests |
+| Existing encrypted database/session data | PRESERVED — no writes or destructive operations performed |
+| Live Telegram account retest | NOT RUN — requires owner-controlled interactive retest |
 
 ## Telegram native authorization UX
 
@@ -712,21 +898,22 @@ runtime. `grammers-client`/`grammers-session` were evaluated but not added; a
 second MTProto runtime would duplicate session ownership, authorization,
 updates and security review. See [ADR-0023](adr/0023-telegram-runtime-tdlib-over-grammers.md).
 
-The repository-root `.env` configuration mode was removed. The Rust desktop
-composition layer now reads application-owned build-time values named
-`WALLE_TELEGRAM_API_ID` and `WALLE_TELEGRAM_API_HASH` through an internal
-provider. Missing values produce the explicit `configuration_unavailable`
-state. The frontend receives only availability and sanitized blocker text; the
-values are never logged, persisted in account rows or sent through IPC. See
-[ADR-0021](adr/0021-telegram-application-configuration.md).
+In debug development, the Rust desktop composition layer now loads the
+repository-root `.env` using the same local-development convention as the
+reviewed `tg-login` reference. `WALLE_TELEGRAM_API_ID` and
+`WALLE_TELEGRAM_API_HASH` are preferred; `TG_API_ID` and `TG_API_HASH` are
+accepted only as development fallbacks. The authorization gate also reads
+`WALLE_ENABLE_TELEGRAM_AUTHORIZATION` from that environment. Release builds do
+not load a local `.env`. Missing values produce the explicit
+`configuration_unavailable` state. The frontend receives only availability and
+sanitized blocker text; values are never logged, persisted in account rows or
+sent through IPC. See [ADR-0021](adr/0021-telegram-application-configuration.md).
 
 Normal users do not configure Telegram API credentials. Development and release
-owners must provision the build environment through a protected secret
-mechanism. Application credentials embedded in a distributed desktop binary
-are not confidential from its user. The old `.env.example` template was
-removed from the current tree; the historical credential incident remains in
-local Git history and still requires owner-controlled rotation and any approved
-history cleanup.
+owners must provision them through a protected secret mechanism. Application
+credentials embedded in a distributed desktop binary are not confidential from
+its user. The historical credential incident remains in local Git history and
+still requires owner-controlled rotation and any approved history cleanup.
 
 Verification for this change:
 
@@ -736,9 +923,191 @@ Verification for this change:
 | `cargo check --workspace --locked` | PASS |
 | `cargo clippy --workspace --all-targets --locked -- -D warnings` | PASS |
 | `cargo test --workspace --locked --quiet` | PASS — 88 passed, 2 environment/native tests intentionally ignored |
-| Synthetic build-time Telegram configuration compile check | PASS — `WALLE_TELEGRAM_API_ID/HASH` were synthetic and not logged |
+| Synthetic Telegram configuration validation | PASS — values were synthetic and not logged |
 | `bash scripts/check-no-secrets.sh` | PASS |
 | `bun run lint`, `bun run typecheck`, `bun run test`, `bun run build` | PASS — 5 frontend tests |
 | `bun run tauri build --debug` | PASS |
 | Linux bounded `bun run tauri dev` without authorization gate | INCOMPLETE — exit code 1; no panic, port-conflict or secret-pattern evidence; GUI unavailable |
 | Live Telegram authorization/message exchange | NOT RUN |
+
+## Telegram status-loading regression fix
+
+The current working-tree fix addresses the reported status failure without
+changing the default-deny gate or performing live authentication. The frontend
+now preserves sanitized IPC error categories, clears stale authorization
+snapshots, and offers a manual status retry. Rust status handling rejects a
+stopped lifecycle, reports safe supervisor/client diagnostics, and never reuses
+a cached `Ready` state when the account-scoped TDLib client is no longer
+registered. Missing clients are represented as closed, actionable state; they
+are not treated as connected or authorized.
+
+The earlier storage enum-mapping fix remains intact and existing protected data
+was not deleted, recreated, or reset. No real Telegram account, message, token
+or authorization code was used. Interactive GUI click evidence remains
+separate from process-startup evidence.
+
+Verification for the current working tree:
+
+| Check | Result |
+|---|---|
+| `cargo fmt --all -- --check` | PASS |
+| `cargo check --workspace --locked` | PASS |
+| `cargo clippy --workspace --all-targets --locked -- -D warnings` | PASS |
+| `cargo test --workspace --locked --quiet` | PASS — 97 passed; 2 environment-dependent tests intentionally ignored |
+| `cargo test -p wall-e-desktop --locked` | PASS — 18 passed |
+| `cargo test -p wall-e-adapter-telegram --features native-tdlib --locked` | PASS — 25 passed; 1 source-built TDLib test intentionally ignored |
+| `bun run lint` | PASS |
+| `bun run typecheck` | PASS |
+| `bun run test` | PASS — 7 tests |
+| `bun run build` | PASS |
+| `bun run tauri build --debug` | PASS |
+| `bash scripts/check-no-secrets.sh` | PASS |
+| `git diff --check` | PASS |
+| Linux desktop startup with available display | BLOCKED — GTK could not initialize in this execution environment; no GUI/IPC click evidence |
+| Live Telegram authorization or messages | NOT RUN |
+
+## Telegram connectivity and invalid-response investigation
+
+The current execution environment could not resolve `api.telegram.org` or
+`example.com`; both DNS checks failed before any TLS request. This is a
+runner-level network limitation, not evidence that the owner's desktop cannot
+reach Telegram. No Telegram data-center address or custom network transport was
+introduced. TDLib connection updates remain the only application-level source
+of connection state.
+
+The source-built native library was inspected without exposing secrets and is
+the expected x86_64 ELF `libtdjson.so.1.8.71`; its non-authenticating
+`verify_native_client` test passed. The previous Rust boundary collapsed
+malformed JSON, missing fields, unknown authorization states and non-401/403
+TDLib errors (including ordinary code-400 authorization failures) into the
+generic `Telegram returned an invalid authorization response`. That was a
+response-classification defect, not confirmed proof of a Telegram network
+failure.
+
+The native parser now preserves safe categories for invalid JSON, missing
+TDLib type, missing authorization fields, unknown authorization/connection
+states and TDLib error responses. The existing default-deny gate, account
+client mapping, encrypted session storage and vault boundary are unchanged.
+No raw TDLib payload, error message, QR link, phone number or credential is
+logged or returned.
+
+Current investigation verification:
+
+| Check | Result |
+|---|---|
+| Source-built TDLib readiness test with `.native/tdlib-build/libtdjson.so.1.8.71` | PASS — 1 passed; no authentication |
+| Synthetic native parser/error classification tests | PASS |
+| Owner desktop Telegram connectivity | NOT VERIFIED — current runner DNS unavailable |
+| Rebuilt Linux desktop startup smoke | BLOCKED — GTK backend failed to initialize before Tauri IPC; no status request was executed |
+| Real authorization or message exchange | NOT RUN |
+
+## Telegram client registration and TDLib parameter fix
+
+The reported `TDLib parameters are required` state had a concrete lifecycle
+cause. During `NativeTdJsonTransport::initialize_session`, the initial
+`authorizationStateWaitTdlibParameters` update could be queued while
+`setTdlibParameters` was in flight. `wait_for_auth_snapshot` then returned that
+precondition instead of waiting for the next authorization state.
+
+A second concrete defect was eager evaluation of
+`unwrap_or(self.create_session(account_id)?)` in native initialization. Rust
+evaluated `create_session` even when a session already existed, allowing a
+repeated initialization to replace the account-scoped registry entry and leave
+callers with an inconsistent client lifecycle. Initialization now reuses the
+existing session or creates exactly one missing session.
+
+The fix discards only the stale `WaitTdlibParameters` update after the
+parameter request and also ignores a duplicate precondition arriving during
+the subsequent receive wait. It preserves all later authorization updates and
+keeps the existing serialized initialization lock. It does not suppress
+`TELEGRAM_CLIENT_NOT_REGISTERED`; a missing client still fails closed.
+
+Verification for this fix:
+
+| Check | Result |
+|---|---|
+| Native Telegram tests | PASS — 28 passed; 1 source-built test ignored in the normal suite |
+| Repeated client registration regression | PASS |
+| Stale TDLib parameter-state regression | PASS |
+| Workspace check/clippy/tests | PASS — 100 passed; 2 environment tests ignored |
+| Frontend lint/typecheck/tests/build | PASS — 7 tests |
+| Tauri debug build | PASS |
+| Secret guard and diff check | PASS |
+| Real desktop IPC/status retrieval | NOT VERIFIED — GTK initialization failed in the current runner |
+| Real Telegram authorization | NOT RUN |
+
+The latest native change was rebuilt after the owner reproduced the same UI
+state. The owner must fully restart the current `tauri dev` process so its
+webview and Rust binary both use this receive-loop fix before retesting.
+
+## Telegram readiness refresh and repeated initialization follow-up
+
+Source review found two additional concrete stale-state paths. The lifecycle
+initializer previously treated `WaitTdlibParameters` as an already initialized
+account client; it now reruns the parameter initialization for that state and
+has a regression test. The React shell also read Telegram readiness only once
+while the Rust lifecycle starts asynchronously; it now refreshes that status
+at a one-second interval and stops the timer on unmount.
+
+Verification after these changes:
+
+| Check | Result |
+|---|---|
+| Lifecycle regression test for `WaitTdlibParameters` reuse | PASS |
+| Workspace tests | PASS — all executed tests passed; 2 environment tests ignored |
+| Frontend lint/typecheck/tests/build | PASS — 7 tests |
+| Workspace check/clippy | PASS |
+| Tauri debug build | PASS |
+| Xvfb Linux desktop startup in this runner | BLOCKED — GTK backend initialization failed before IPC |
+| Owner desktop retest after this follow-up | PENDING |
+
+## Telegram recovery/login correction
+
+The owner-provided `learning/tg-login` reference checks whether the session is
+already authorized before attempting recovery; an unauthorized session enters
+the normal phone or QR login flow. WALL-E recovery was incorrectly attempting
+to initialize every persisted Telegram account, including accounts still in
+`AuthRequired`, and then leaving a recovery error attached to the login page.
+
+WALL-E now skips recovery for non-connected accounts, clears stale authorization
+state on recovery failure, closes the failed account-scoped client, and stores
+`Connected` after TDLib confirms `Ready`. Recovery messages remain sanitized and
+do not include TDLib payloads, credentials, phone numbers, codes or session
+data.
+
+| Check | Result |
+|---|---|
+| Workspace check, tests and clippy | PASS |
+| Tauri debug build | PASS |
+| Secret guard and diff check | PASS |
+| Live Telegram authorization | NOT RUN |
+| Owner GUI retest with existing account data | PENDING |
+
+## TDLib initialization diagnostics
+
+The native TDLib boundary now keeps a secret-free, account-scoped in-memory
+initialization diagnostic. It records the client-created and managed-registry
+stages, request correlation ID, `setTdlibParameters` response `@type`, safe
+TDLib error code/category, first and next authorization states, connection
+state, and elapsed time. It never stores raw JSON, API values, phone numbers,
+codes, passwords, session keys or filesystem contents. The values are returned
+only through the typed authorization-status IPC response and are not persisted.
+
+The diagnostic also verifies that `td_json_client_send` and
+`td_json_client_receive` are used on the same account-scoped client handle;
+request responses are matched by the generated `@extra` correlation value.
+Authorization updates are queued while waiting for the request response and
+are not treated as the direct `setTdlibParameters` response.
+
+Verification:
+
+| Check | Result |
+|---|---|
+| Native Telegram tests | PASS — 29 passed; 1 source-built test ignored |
+| Desktop Rust tests | PASS — 19 passed |
+| Workspace tests | PASS — 2 environment/native tests ignored |
+| Workspace clippy | PASS |
+| Frontend lint/typecheck/tests/build | PASS — 7 tests |
+| Tauri debug build | PASS |
+| Secret guard and diff check | PASS |
+| Owner desktop TDLib initialization evidence | PENDING — requires new binary run |
