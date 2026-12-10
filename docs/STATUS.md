@@ -111,6 +111,44 @@ Acceptance verification:
 | Tauri debug build | PASS |
 | `bun run tauri dev` startup | PARTIAL — desktop process remained alive until bounded timeout with no panic, port error or secret-pattern output; GUI interaction was unavailable |
 
+## Chats screen structure and token refinement (2026-12-10)
+
+Presentation-only pass on top of `a9377ef`: no Tauri command, IPC payload,
+storage or runtime code changed.
+
+- `@theme` tokens now match the owner-supplied set exactly (background,
+  chrome, surface, avatar, border/hairline, three text levels, accent and its
+  translucent fills/borders, status colours, Inter/JetBrains Mono stacks).
+  Font weights are normalized to 400/500/600/700.
+- Chats screen: the page heading has been removed, and the explanatory text
+  now appears as the header info button's tooltip. The screen has a 56px
+  breadcrumb top bar, a 34px account avatar strip with a dashed "+", a
+  340px chat-list column with search and status-bar rows, and a conversation
+  pane with a 56px header and incoming/manual/AI bubble variants. It also has
+  an AI-suggestion panel and a composer.
+- The AI-sent bubble always renders the "WALL-E AI" disclosure label.
+- Data gaps: the IPC does not expose these fields, and no wiring was added
+  to provide them. Every row shows automation "off", because policy is
+  default-deny and the per-chat state is not exposed. The kind label stands in
+  for the last-message preview and the unread count for the timestamp.
+  Outgoing messages render as manual, because authorship is not exposed. The
+  AI suggestion panel and "Suggest AI reply" are inert, because AI is disabled
+  for Telegram data.
+- Inter and JetBrains Mono are not bundled (CSP `default-src 'self'`; adding
+  `@fontsource` packages is a pending dependency decision), so system fallbacks
+  render.
+
+| Check | Result |
+|---|---|
+| `bun run lint` | PASS — exit 0 |
+| `bun run typecheck` | PASS — exit 0 |
+| `bun run test` | PASS — 49 passed |
+| `bun run build` | PASS — exit 0 |
+| `scripts/check-no-secrets.sh` | PASS — exit 0 |
+| `git diff --check` | PASS — exit 0 |
+| Visual check | PASS — headless Chrome against the Vite dev server with a synthetic in-page IPC stub (no backend, no Telegram); dark and light themes at 1440×900 and 1024×760; AI bubble and suggestion panel checked via injected replica markup |
+| Desktop startup smoke test | NOT RUN — no initialization, lifecycle, IPC or background-runtime code changed |
+
 ## Telegram initialization queue-overflow fix (2026-12-10)
 
 Owner live attempt failed at the phone step with "TDLib parameters are

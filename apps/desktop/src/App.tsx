@@ -2,11 +2,13 @@ import { useEffect, useRef, useState, type ReactNode } from "react";
 import {
   ArrowRight,
   Activity,
+  Bot,
   Check,
   ChevronDown,
   CircleHelp,
   Cloud,
   ExternalLink,
+  Info,
   EyeOff,
   KeyRound,
   Laptop,
@@ -18,6 +20,7 @@ import {
   Network,
   Pause,
   Play,
+  Plus,
   Power,
   RefreshCw,
   Send,
@@ -283,12 +286,20 @@ function App() {
         </div>
       </aside>
       <div className="app-main">
-        <header className="topbar">
-          <div className="breadcrumb">
-            <span>Workspace</span>
-            <ChevronDown size={14} />
-            <strong>{pageTitle(activePage)}</strong>
-          </div>
+        <header className={`topbar${activePage === "chats" ? " is-compact" : ""}`}>
+          {activePage === "chats" ? (
+            <div className="breadcrumb">
+              <span>WALL-E</span>
+              <span aria-hidden="true">/</span>
+              <strong>{pageTitle(activePage)}</strong>
+            </div>
+          ) : (
+            <div className="breadcrumb">
+              <span>Workspace</span>
+              <ChevronDown size={14} />
+              <strong>{pageTitle(activePage)}</strong>
+            </div>
+          )}
           <div className="topbar-actions">
             <span
               className={`runtime-pill ${status.emergency_stop ? "is-danger" : status.automation_paused ? "is-warning" : "is-ready"}`}
@@ -310,7 +321,9 @@ function App() {
             </button>
           </div>
         </header>
-        <main className="page-content">{renderPage()}</main>
+        <main className={`page-content${activePage === "chats" ? " is-flush" : ""}`}>
+          {renderPage()}
+        </main>
       </div>
     </div>
   );
@@ -624,6 +637,9 @@ function ChatsPage({
   const [replyTo, setReplyTo] = useState<TelegramClientMessage | null>(null);
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(false);
+  // Suggestions awaiting approval. Nothing produces one today because AI is
+  // disabled for Telegram; the panel renders only when a suggestion exists.
+  const [aiSuggestion, setAiSuggestion] = useState<string | null>(null);
 
   useEffect(() => {
     if (!telegramStatus?.authorization_ready) {
@@ -708,56 +724,69 @@ function ChatsPage({
   };
 
   return (
-    <>
-      <PageHeader
-        eyebrow="Chats"
-        title="Telegram conversations"
-        description="A native Telegram client workspace backed by the authorized TDLib account. WALL-E does not send message content to AI providers."
-      />
+    <div className="chats-screen">
       {!telegramStatus?.authorization_ready && (
-        <div className="notice-banner">
-          <ShieldCheck size={18} />
-          <span>
-            {telegramStatus?.authorization_blocked_reason ??
-              "Telegram client readiness is unavailable."}{" "}
-            <button className="link-button" onClick={() => onNavigate("accounts")}>
-              Open Accounts
-            </button>
-          </span>
+        <div className="chats-notices">
+          <div className="notice-banner">
+            <ShieldCheck size={18} />
+            <span>
+              {telegramStatus?.authorization_blocked_reason ??
+                "Telegram client readiness is unavailable."}{" "}
+              <button className="link-button" onClick={() => onNavigate("accounts")}>
+                Open Accounts
+              </button>
+            </span>
+          </div>
         </div>
       )}
-      {error && <div className="notice-banner danger"><TriangleAlert size={18} /><span>{error}</span></div>}
+      {error && (
+        <div className="chats-notices">
+          <div className="notice-banner danger">
+            <TriangleAlert size={18} />
+            <span>
+              <TechnicalText text={error} />
+            </span>
+          </div>
+        </div>
+      )}
       {telegramStatus?.authorization_ready && accounts.length === 0 && !error && (
-        <EmptyState
-          icon={<MessageSquare size={24} />}
-          title="No authorized Telegram accounts"
-          body="Connect an account in Accounts before opening its chats. Synthetic fixtures are available only in Developer Tools."
-          action="Open Accounts"
-          onAction={() => onNavigate("accounts")}
-        />
+        <div className="chats-notices">
+          <EmptyState
+            icon={<MessageSquare size={24} />}
+            title="No authorized Telegram accounts"
+            body="Connect an account in Accounts before opening its chats. Synthetic fixtures are available only in Developer Tools."
+            action="Open Accounts"
+            onAction={() => onNavigate("accounts")}
+          />
+        </div>
       )}
       {telegramStatus?.authorization_ready && accounts.length > 0 && (
         <div className="chat-layout">
-          <section className="chat-column">
-            <h3>Connected accounts</h3>
-            {accounts.map((account) => (
+          <section className="chat-list-pane" aria-label="Telegram chats">
+            <div className="account-strip" role="tablist" aria-label="Telegram accounts">
+              {accounts.map((account) => (
+                <button
+                  role="tab"
+                  aria-selected={account.account_id === accountId}
+                  aria-label={`${account.label} · Telegram · connected`}
+                  title={account.label}
+                  className={`account-avatar${account.account_id === accountId ? " is-selected" : ""}`}
+                  key={account.account_id}
+                  onClick={() => setAccountId(account.account_id)}
+                >
+                  {account.label.slice(0, 1).toUpperCase()}
+                </button>
+              ))}
               <button
-                className={`list-item ${account.account_id === accountId ? "is-selected" : ""}`}
-                data-status="connected"
-                key={account.account_id}
-                onClick={() => setAccountId(account.account_id)}
+                className="account-avatar is-add"
+                title="Add Telegram account"
+                aria-label="Add Telegram account"
+                onClick={() => onNavigate("accounts")}
               >
-                <span className="list-avatar">T</span>
-                <span>
-                  <strong>{account.label}</strong>
-                  <small>Telegram · connected</small>
-                </span>
+                <Plus size={15} />
               </button>
-            ))}
-          </section>
-          <section className="chat-column">
-            <div className="chat-column-heading">
-              <h3>Chats</h3>
+            </div>
+            <div className="chat-search">
               <input
                 className="ui-input"
                 value={query}
@@ -766,45 +795,66 @@ function ChatsPage({
                 aria-label="Search Telegram chats"
               />
             </div>
-            {loading && chats.length === 0 && <p className="empty-copy">Loading chats…</p>}
-            {!loading && chats.length === 0 && <p className="empty-copy">No chats found.</p>}
-            {chats.map((chat) => (
-              <button
-                className={`list-item ${chat.chat_id === chatId ? "is-selected" : ""}`}
-                key={chat.chat_id}
-                onClick={() => setChatId(chat.chat_id)}
-              >
-                <span className="list-avatar">{chat.title.slice(0, 1).toUpperCase()}</span>
-                <span>
-                  <strong>{chat.title}</strong>
-                  <small>
-                    {chat.kind}{chat.unread_count > 0 ? ` · ${chat.unread_count} unread` : ""}
-                  </small>
-                </span>
-              </button>
-            ))}
+            <div className="chat-rows">
+              {loading && chats.length === 0 && <p className="empty-copy">Loading chats…</p>}
+              {!loading && chats.length === 0 && <p className="empty-copy">No chats found.</p>}
+              {chats.map((chat) => (
+                <button
+                  className={`chat-row${chat.chat_id === chatId ? " is-selected" : ""}`}
+                  // Chat automation is default-deny and no per-chat policy is
+                  // exposed to the UI yet, so every conversation shows "muted".
+                  data-status="disconnected"
+                  title="Automation off for this chat"
+                  key={chat.chat_id}
+                  onClick={() => setChatId(chat.chat_id)}
+                >
+                  <ChatAvatar title={chat.title} kind={chat.kind} />
+                  <span className="chat-row-text">
+                    <span className="chat-row-top">
+                      <strong>{chat.title}</strong>
+                      {chat.unread_count > 0 && (
+                        <span className="chat-row-unread" aria-label={`${chat.unread_count} unread`}>
+                          {chat.unread_count}
+                        </span>
+                      )}
+                    </span>
+                    <small>{chatKindLabel(chat.kind)}</small>
+                  </span>
+                </button>
+              ))}
+            </div>
           </section>
-          <section className="conversation-column">
+          <section className="conversation-pane">
             {selectedChat ? (
               <>
-                <div className="conversation-header">
-                  <div>
+                <header className="conversation-header">
+                  <ChatAvatar title={selectedChat.title} kind={selectedChat.kind} />
+                  <div className="conversation-title">
                     <h3>{selectedChat.title}</h3>
-                    <span>{selectedChat.kind} · live Telegram data</span>
+                    <span>
+                      {chatKindLabel(selectedChat.kind)}
+                      {selectedChat.unread_count > 0
+                        ? ` · ${selectedChat.unread_count} unread`
+                        : " · live Telegram data"}
+                    </span>
                   </div>
-                  <span className="status-pill">{selectedChat.unread_count} unread</span>
-                </div>
+                  <button
+                    className="icon-button"
+                    title={CHATS_ABOUT}
+                    aria-label="About this chat workspace"
+                  >
+                    <Info size={16} />
+                  </button>
+                </header>
                 <div className="message-list">
                   {messages.length === 0 && <p className="empty-copy">No messages in this chat.</p>}
                   {messages.map((message) => (
-                    <article className={`message-bubble ${message.outgoing ? "outbound" : ""}`} key={message.message_id}>
-                      <small><span className="mono">{message.sender_id}</span> · {message.kind}</small>
-                      <p>{message.text}</p>
-                      {message.media_name && <small>{message.media_name}</small>}
-                      <button className="message-reply" onClick={() => setReplyTo(message)}>
-                        Reply
-                      </button>
-                    </article>
+                    <MessageBubble
+                      key={message.message_id}
+                      message={message}
+                      variant={bubbleVariant(message)}
+                      onReply={() => setReplyTo(message)}
+                    />
                   ))}
                 </div>
                 {replyTo && (
@@ -812,6 +862,16 @@ function ChatsPage({
                     Replying to <strong>{replyTo.text.slice(0, 80)}</strong>
                     <button className="icon-button" onClick={() => setReplyTo(null)} aria-label="Cancel reply"><X size={14} /></button>
                   </div>
+                )}
+                {aiSuggestion && (
+                  <AiSuggestionPanel
+                    suggestion={aiSuggestion}
+                    onEdit={() => {
+                      setDraft(aiSuggestion);
+                      setAiSuggestion(null);
+                    }}
+                    onReject={() => setAiSuggestion(null)}
+                  />
                 )}
                 <div className="message-compose">
                   <input
@@ -828,6 +888,14 @@ function ChatsPage({
                     aria-label="Telegram message"
                     disabled={loading}
                   />
+                  <Button
+                    variant="accent-outline"
+                    icon={<Sparkles size={15} />}
+                    disabled
+                    title={AI_TELEGRAM_DISABLED}
+                  >
+                    Suggest AI reply
+                  </Button>
                   <Button onClick={send} disabled={loading || !draft.trim()} icon={<Send size={15} />}>
                     Send
                   </Button>
@@ -839,7 +907,103 @@ function ChatsPage({
           </section>
         </div>
       )}
-    </>
+    </div>
+  );
+}
+
+const CHATS_ABOUT =
+  "A native Telegram client workspace backed by the authorized TDLib account. WALL-E does not send message content to AI providers.";
+const AI_TELEGRAM_DISABLED =
+  "AI is disabled for Telegram chats: Telegram data is never sent to an AI provider until platform permission is documented.";
+
+function chatKindLabel(kind: TelegramClientChat["kind"]): string {
+  switch (kind) {
+    case "direct":
+      return "Direct chat";
+    case "group":
+      return "Group";
+    case "channel":
+      return "Channel";
+    default:
+      return "Chat";
+  }
+}
+
+function ChatAvatar({ title, kind }: { title: string; kind: TelegramClientChat["kind"] }) {
+  return (
+    <span className={`chat-avatar${kind === "direct" ? " is-round" : " is-squircle"}`} aria-hidden="true">
+      {title.slice(0, 1).toUpperCase()}
+    </span>
+  );
+}
+
+type BubbleVariant = "incoming" | "manual" | "ai";
+
+// The IPC message shape does not record who authored an outgoing message, and
+// AI is disabled for Telegram, so outgoing messages render as manual. The "ai"
+// variant carries the mandatory disclosure label for when origin is exposed.
+function bubbleVariant(message: TelegramClientMessage): BubbleVariant {
+  return message.outgoing ? "manual" : "incoming";
+}
+
+function MessageBubble({
+  message,
+  variant,
+  onReply,
+}: {
+  message: TelegramClientMessage;
+  variant: BubbleVariant;
+  onReply: () => void;
+}) {
+  return (
+    <article className={`message-bubble is-${variant}`}>
+      {variant === "ai" && (
+        <span className="ai-disclosure">
+          <Bot size={12} aria-hidden="true" /> WALL-E AI
+        </span>
+      )}
+      {variant === "incoming" && (
+        <small className="message-sender">
+          <span className="mono">{message.sender_id}</span>
+          {message.kind !== "text" ? ` · ${message.kind}` : ""}
+        </small>
+      )}
+      <p>{message.text}</p>
+      {message.media_name && <small>{message.media_name}</small>}
+      <button className="message-reply" onClick={onReply}>
+        Reply
+      </button>
+    </article>
+  );
+}
+
+function AiSuggestionPanel({
+  suggestion,
+  onEdit,
+  onReject,
+}: {
+  suggestion: string;
+  onEdit: () => void;
+  onReject: () => void;
+}) {
+  return (
+    <section className="ai-suggestion" aria-label="AI suggested reply awaiting approval">
+      <span className="ai-disclosure">
+        <Sparkles size={12} aria-hidden="true" /> AI suggested reply
+      </span>
+      <p>{suggestion}</p>
+      <div className="ai-suggestion-actions">
+        <Button disabled title={AI_TELEGRAM_DISABLED}>
+          Send
+        </Button>
+        <Button variant="accent-outline" onClick={onEdit}>
+          Edit
+        </Button>
+        <Button variant="ghost" onClick={onReject}>
+          Reject
+        </Button>
+      </div>
+    </section>
   );
 }
 
@@ -3283,6 +3447,7 @@ function Button({
   icon,
   disabled,
   onClick,
+  title,
 }: {
   children: ReactNode;
   variant?:
@@ -3292,16 +3457,20 @@ function Button({
     | "danger"
     | "warning"
     | "link"
-    | "link-danger";
+    | "link-danger"
+    | "accent-outline";
   icon?: ReactNode;
   disabled?: boolean;
   onClick?: () => void;
+  /** Tooltip; also explains why a disabled action is unavailable. */
+  title?: string;
 }) {
   return (
     <button
       className={`button ${variant}`}
       disabled={disabled}
       onClick={onClick}
+      title={title}
     >
       {icon}
       {children}
