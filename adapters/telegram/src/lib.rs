@@ -612,6 +612,18 @@ pub struct MockTelegramTransport {
     send_error: Mutex<Option<TelegramTransportError>>,
     sent: Mutex<Vec<(AccountId, RemoteTarget, String)>>,
     sent_replies: Mutex<Vec<Option<RemoteId>>>,
+    expected_code: Mutex<Option<String>>,
+    two_step: Mutex<MockTwoStep>,
+    registration_required: Mutex<bool>,
+}
+
+/// Synthetic two-step verification behaviour. The default accepts any
+/// password so existing fixtures keep their meaning.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum MockTwoStep {
+    AnyPassword,
+    Disabled,
+    Password(String),
 }
 
 impl Default for MockTelegramTransport {
@@ -624,6 +636,9 @@ impl Default for MockTelegramTransport {
             send_error: Mutex::new(None),
             sent: Mutex::new(Vec::new()),
             sent_replies: Mutex::new(Vec::new()),
+            expected_code: Mutex::new(None),
+            two_step: Mutex::new(MockTwoStep::AnyPassword),
+            registration_required: Mutex::new(false),
         }
     }
 }
@@ -638,6 +653,48 @@ impl MockTelegramTransport {
         if state != TelegramAuthState::WaitOtherDeviceConfirmation {
             *self.qr_link.lock().expect("mock Telegram QR lock is not poisoned") = None;
         }
+    }
+
+    /// Only this code is accepted; any other code is rejected the way TDLib
+    /// rejects `PHONE_CODE_INVALID`, leaving the state at code entry.
+    pub fn set_expected_code(&self, code: &str) {
+        *self.expected_code.lock().expect("mock Telegram code lock is not poisoned") =
+            Some(code.to_owned());
+    }
+
+    /// The account has no two-step verification: a valid code signs in.
+    pub fn disable_two_step(&self) {
+        *self.two_step.lock().expect("mock Telegram 2FA lock is not poisoned") =
+            MockTwoStep::Disabled;
+    }
+
+    /// Only this two-step password is accepted; others are rejected the way
+    /// TDLib rejects `PASSWORD_HASH_INVALID`, leaving the state unchanged.
+    pub fn set_two_step_password(&self, password: &str) {
+        *self.two_step.lock().expect("mock Telegram 2FA lock is not poisoned") =
+            MockTwoStep::Password(password.to_owned());
+    }
+
+    /// The phone number has no Telegram account: a valid code moves TDLib to
+    /// `authorizationStateWaitRegistration`, which WALL-E never completes.
+    pub fn set_registration_required(&self, required: bool) {
+        *self
+            .registration_required
+            .lock()
+            .expect("mock Telegram registration lock is not poisoned") = required;
+    }
+
+    /// Simulates the other device confirming a QR login, which TDLib reports
+    /// as an `updateAuthorizationState` to Ready.
+    pub fn confirm_qr_login(&self) -> Result<(), TelegramTransportError> {
+        let mut state = self.auth_state.lock().expect("mock Telegram auth lock is not poisoned");
+        if *state != TelegramAuthState::WaitOtherDeviceConfirmation {
+            return Err(TelegramTransportError::AuthorizationState(*state));
+        }
+        *state = TelegramAuthState::Ready;
+        drop(state);
+        *self.qr_link.lock().expect("mock Telegram QR lock is not poisoned") = None;
+        Ok(())
     }
 
     pub fn set_qr_link(&self, link: Option<String>) {
@@ -711,24 +768,47 @@ impl TelegramTransport for MockTelegramTransport {
     async fn check_authentication_code(
         &self,
         _account_id: &AccountId,
-        _code: &str,
+        code: &str,
     ) -> Result<TelegramAuthorizationSnapshot, TelegramTransportError> {
         let mut state = self.auth_state.lock().expect("mock Telegram auth lock is not poisoned");
         if *state != TelegramAuthState::WaitCode {
             return Err(TelegramTransportError::AuthorizationState(*state));
         }
-        *state = TelegramAuthState::WaitPassword;
+        let expected =
+            self.expected_code.lock().expect("mock Telegram code lock is not poisoned").clone();
+        if expected.is_some_and(|expected| expected != code) {
+            return Err(TelegramTransportError::TdlibErrorResponse);
+        }
+        let registration_required = *self
+            .registration_required
+            .lock()
+            .expect("mock Telegram registration lock is not poisoned");
+        let two_step =
+            self.two_step.lock().expect("mock Telegram 2FA lock is not poisoned").clone();
+        *state = if registration_required {
+            TelegramAuthState::WaitRegistration
+        } else if two_step == MockTwoStep::Disabled {
+            TelegramAuthState::Ready
+        } else {
+            TelegramAuthState::WaitPassword
+        };
         Ok(TelegramAuthorizationSnapshot::new(*state))
     }
 
     async fn check_authentication_password(
         &self,
         _account_id: &AccountId,
-        _password: &SecretValue,
+        password: &SecretValue,
     ) -> Result<TelegramAuthorizationSnapshot, TelegramTransportError> {
         let mut state = self.auth_state.lock().expect("mock Telegram auth lock is not poisoned");
         if *state != TelegramAuthState::WaitPassword {
             return Err(TelegramTransportError::AuthorizationState(*state));
+        }
+        if let MockTwoStep::Password(expected) =
+            &*self.two_step.lock().expect("mock Telegram 2FA lock is not poisoned")
+            && password.expose() != expected
+        {
+            return Err(TelegramTransportError::TdlibErrorResponse);
         }
         *state = TelegramAuthState::Ready;
         Ok(TelegramAuthorizationSnapshot::new(*state))
@@ -795,6 +875,13 @@ impl TelegramTransport for MockTelegramTransport {
         &self,
         _account_id: &AccountId,
     ) -> Result<Vec<TelegramChat>, TelegramTransportError> {
+        // TDLib answers chat requests before authorization with error 401,
+        // which the native transport maps to `AuthRequired`.
+        if *self.auth_state.lock().expect("mock Telegram auth lock is not poisoned")
+            != TelegramAuthState::Ready
+        {
+            return Err(TelegramTransportError::AuthRequired);
+        }
         Ok(self.chats.lock().expect("mock Telegram chat lock is not poisoned").clone())
     }
 
@@ -1189,6 +1276,181 @@ mod tests {
                 .qr_link,
             None
         );
+    }
+
+    fn synthetic_chats() -> Vec<TelegramChat> {
+        vec![
+            TelegramChat {
+                remote_chat_id: RemoteId::new("1001").unwrap(),
+                title: DisplayName::new("Synthetic contact").unwrap(),
+                kind: ChatKind::Direct,
+                unread_count: 2,
+            },
+            TelegramChat {
+                remote_chat_id: RemoteId::new("-100200").unwrap(),
+                title: DisplayName::new("Synthetic group").unwrap(),
+                kind: ChatKind::Group,
+                unread_count: 0,
+            },
+            TelegramChat {
+                remote_chat_id: RemoteId::new("-100300").unwrap(),
+                title: DisplayName::new("Synthetic channel").unwrap(),
+                kind: ChatKind::Channel,
+                unread_count: 7,
+            },
+        ]
+    }
+
+    /// Adapter wired to a mock transport with stored credentials and chats.
+    fn signed_out_adapter(
+        account_id: &AccountId,
+    ) -> (Arc<MockTelegramTransport>, TelegramAdapter<MockCredentialStore, MockTelegramTransport>)
+    {
+        let store = Arc::new(MockCredentialStore::new());
+        store_credentials(&store, account_id);
+        let transport = Arc::new(MockTelegramTransport::default());
+        transport.set_chats(synthetic_chats());
+        let adapter = adapter(store, Arc::clone(&transport));
+        (transport, adapter)
+    }
+
+    #[tokio::test]
+    async fn phone_code_and_two_step_password_sign_in_then_lists_chats() {
+        let account_id = account("telegram-a");
+        let (transport, adapter) = signed_out_adapter(&account_id);
+        transport.set_expected_code("24680");
+        transport.set_two_step_password("synthetic-2fa");
+
+        assert_eq!(adapter.connect(&account_id).await, Ok(ConnectionState::AuthRequired));
+        assert_eq!(adapter.list_chats(&account_id).await, Err(AdapterError::AuthRequired));
+
+        let phone = transport.set_authentication_phone_number(&account_id, "+15550001111").await;
+        assert_eq!(phone.unwrap().state, TelegramAuthState::WaitCode);
+        let code = transport.check_authentication_code(&account_id, "24680").await;
+        assert_eq!(code.unwrap().state, TelegramAuthState::WaitPassword);
+        assert_eq!(adapter.list_chats(&account_id).await, Err(AdapterError::AuthRequired));
+        let password = transport
+            .check_authentication_password(&account_id, &SecretValue::new("synthetic-2fa").unwrap())
+            .await;
+        assert_eq!(password.unwrap().state, TelegramAuthState::Ready);
+
+        assert_eq!(adapter.connect(&account_id).await, Ok(ConnectionState::Connected));
+        assert_eq!(adapter.list_chats(&account_id).await, Ok(synthetic_chats()));
+        assert_eq!(adapter.get_account_info(&account_id).await.unwrap().first_name, "Synthetic");
+    }
+
+    #[tokio::test]
+    async fn phone_code_without_two_step_signs_in_directly() {
+        let account_id = account("telegram-a");
+        let (transport, adapter) = signed_out_adapter(&account_id);
+        transport.set_expected_code("24680");
+        transport.disable_two_step();
+
+        transport.set_authentication_phone_number(&account_id, "+15550001111").await.unwrap();
+        let code = transport.check_authentication_code(&account_id, "24680").await;
+        assert_eq!(code.unwrap().state, TelegramAuthState::Ready);
+        assert_eq!(adapter.list_chats(&account_id).await, Ok(synthetic_chats()));
+    }
+
+    #[tokio::test]
+    async fn wrong_code_and_wrong_password_are_rejected_without_advancing() {
+        let account_id = account("telegram-a");
+        let (transport, adapter) = signed_out_adapter(&account_id);
+        transport.set_expected_code("24680");
+        transport.set_two_step_password("synthetic-2fa");
+        transport.set_authentication_phone_number(&account_id, "+15550001111").await.unwrap();
+
+        assert_eq!(
+            transport.check_authentication_code(&account_id, "11111").await,
+            Err(TelegramTransportError::TdlibErrorResponse)
+        );
+        // The adapter surfaces the rejection as a typed error, not a sign-in.
+        assert_eq!(
+            map_transport_error(TelegramTransportError::TdlibErrorResponse),
+            AdapterError::InvalidResponse
+        );
+        assert_eq!(adapter.connect(&account_id).await, Ok(ConnectionState::AuthRequired));
+        assert_eq!(adapter.list_chats(&account_id).await, Err(AdapterError::AuthRequired));
+
+        // The user can retry at code entry; the password step is not skipped.
+        let code = transport.check_authentication_code(&account_id, "24680").await;
+        assert_eq!(code.unwrap().state, TelegramAuthState::WaitPassword);
+        assert_eq!(
+            transport
+                .check_authentication_password(&account_id, &SecretValue::new("wrong").unwrap())
+                .await,
+            Err(TelegramTransportError::TdlibErrorResponse)
+        );
+        assert_eq!(adapter.list_chats(&account_id).await, Err(AdapterError::AuthRequired));
+        let password = transport
+            .check_authentication_password(&account_id, &SecretValue::new("synthetic-2fa").unwrap())
+            .await;
+        assert_eq!(password.unwrap().state, TelegramAuthState::Ready);
+    }
+
+    #[tokio::test]
+    async fn registration_state_is_never_completed_or_treated_as_signed_in() {
+        let account_id = account("telegram-a");
+        let (transport, adapter) = signed_out_adapter(&account_id);
+        transport.set_registration_required(true);
+        transport.set_authentication_phone_number(&account_id, "+15550001111").await.unwrap();
+
+        let code = transport.check_authentication_code(&account_id, "24680").await;
+        assert_eq!(code.unwrap().state, TelegramAuthState::WaitRegistration);
+
+        assert_eq!(adapter.connect(&account_id).await, Ok(ConnectionState::AuthRequired));
+        assert_eq!(adapter.list_chats(&account_id).await, Err(AdapterError::AuthRequired));
+        assert!(adapter.get_account_info(&account_id).await.is_err());
+        // No other authorization input can move past registration.
+        assert_eq!(
+            transport
+                .check_authentication_password(&account_id, &SecretValue::new("any").unwrap())
+                .await,
+            Err(TelegramTransportError::AuthorizationState(TelegramAuthState::WaitRegistration))
+        );
+        assert_eq!(
+            transport.check_authentication_code(&account_id, "24680").await,
+            Err(TelegramTransportError::AuthorizationState(TelegramAuthState::WaitRegistration))
+        );
+        assert!(transport.confirm_qr_login().is_err());
+    }
+
+    #[test]
+    fn native_transport_never_sends_a_registration_request() {
+        // WALL-E signs in to existing accounts only. The TDLib request that
+        // creates an account must not appear in the native boundary.
+        let native_source = include_str!("native.rs");
+        let register_request = concat!("\"", "register", "User", "\"");
+        assert!(!native_source.contains(register_request));
+    }
+
+    #[tokio::test]
+    async fn qr_sign_in_then_lists_chats() {
+        let account_id = account("telegram-a");
+        let (transport, adapter) = signed_out_adapter(&account_id);
+        transport.set_qr_link(Some("tg://login?token=synthetic".to_owned()));
+
+        let qr = transport.request_qr_code_authentication(&account_id).await.unwrap();
+        assert_eq!(qr.state, TelegramAuthState::WaitOtherDeviceConfirmation);
+        assert!(qr.qr_link.is_some());
+        assert_eq!(adapter.connect(&account_id).await, Ok(ConnectionState::AuthRequired));
+        assert_eq!(adapter.list_chats(&account_id).await, Err(AdapterError::AuthRequired));
+
+        transport.confirm_qr_login().unwrap();
+
+        let snapshot = transport
+            .initialize(
+                &account_id,
+                TelegramAccountSettings { api_id: 12345 },
+                &SecretValue::new("synthetic-api-hash").unwrap(),
+                &SecretValue::new("synthetic-db-key").unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(snapshot.state, TelegramAuthState::Ready);
+        assert_eq!(snapshot.qr_link, None);
+        assert_eq!(adapter.connect(&account_id).await, Ok(ConnectionState::Connected));
+        assert_eq!(adapter.list_chats(&account_id).await, Ok(synthetic_chats()));
     }
 
     #[test]

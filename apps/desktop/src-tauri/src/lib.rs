@@ -2387,6 +2387,108 @@ mod tests {
         assert_eq!(result.unwrap_err(), "Telegram chat is not part of the selected account");
     }
 
+    fn synthetic_telegram_chats() -> Vec<TelegramChat> {
+        vec![
+            TelegramChat {
+                remote_chat_id: RemoteId::new("1001").unwrap(),
+                title: wall_e_core::value_objects::DisplayName::new("Synthetic contact").unwrap(),
+                kind: wall_e_core::models::ChatKind::Direct,
+                unread_count: 2,
+            },
+            TelegramChat {
+                remote_chat_id: RemoteId::new("-100300").unwrap(),
+                title: wall_e_core::value_objects::DisplayName::new("Synthetic channel").unwrap(),
+                kind: wall_e_core::models::ChatKind::Channel,
+                unread_count: 7,
+            },
+        ]
+    }
+
+    /// Signs in through the synthetic transport by phone (code + 2FA) or QR
+    /// and returns the chats TDLib would list afterwards.
+    async fn synthetic_sign_in_and_list(account_id: &AccountId, by_qr: bool) -> Vec<TelegramChat> {
+        use wall_e_adapter_telegram::{MockTelegramTransport, TelegramTransport};
+        let transport = MockTelegramTransport::default();
+        transport.set_chats(synthetic_telegram_chats());
+        assert_eq!(
+            transport.list_chats(account_id).await,
+            Err(wall_e_adapter_telegram::TelegramTransportError::AuthRequired)
+        );
+        if by_qr {
+            transport.set_qr_link(Some("tg://login?token=synthetic".to_owned()));
+            transport.request_qr_code_authentication(account_id).await.unwrap();
+            transport.confirm_qr_login().unwrap();
+        } else {
+            transport.set_expected_code("24680");
+            transport.set_two_step_password("synthetic-2fa");
+            transport.set_authentication_phone_number(account_id, "+15550001111").await.unwrap();
+            transport.check_authentication_code(account_id, "24680").await.unwrap();
+            let ready = transport
+                .check_authentication_password(
+                    account_id,
+                    &wall_e_core::SecretValue::new("synthetic-2fa").unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(ready.state, TelegramAuthState::Ready);
+        }
+        transport.list_chats(account_id).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn chats_listed_after_phone_and_qr_sign_in_map_to_ipc_and_storage() {
+        let store = wall_e_storage::SqliteStore::connect_in_memory().await.unwrap();
+        let repositories = store.repositories();
+        let phone_account = AccountId::new("telegram-phone").unwrap();
+        let qr_account = AccountId::new("telegram-qr").unwrap();
+
+        for (account_id, by_qr) in [(&phone_account, false), (&qr_account, true)] {
+            let chats = synthetic_sign_in_and_list(account_id, by_qr).await;
+
+            let client: Vec<_> =
+                chats.iter().cloned().map(|chat| telegram_client_chat(account_id, chat)).collect();
+            assert_eq!(client.len(), 2);
+            assert!(client.iter().all(|chat| chat.account_id == account_id.as_str()));
+            assert_eq!(client[0].chat_id, "1001");
+            assert_eq!(client[0].title, "Synthetic contact");
+            assert_eq!(client[0].kind, wall_e_core::models::ChatKind::Direct);
+            assert_eq!(client[0].unread_count, 2);
+            assert_eq!(client[1].kind, wall_e_core::models::ChatKind::Channel);
+            assert_eq!(client[1].unread_count, 7);
+
+            persist_telegram_chats(&repositories, account_id, &chats).await.unwrap();
+            persist_telegram_account_state(&repositories, account_id, TelegramAuthState::Ready)
+                .await
+                .unwrap();
+
+            let account = repositories.load_account(account_id).await.unwrap().unwrap();
+            assert_eq!(account.platform, Platform::Telegram);
+            assert_eq!(account.state, AccountState::Connected);
+            assert_eq!(
+                account.credential_ref.as_deref(),
+                Some(format!("telegram:account:{}:tdlib_key", account_id.as_str()).as_str())
+            );
+        }
+
+        // Both accounts list the same remote IDs; stored chats stay account-scoped.
+        for account_id in [&phone_account, &qr_account] {
+            let mut stored = repositories.list_chats(account_id).await.unwrap();
+            stored.sort_by(|left, right| left.id.as_str().cmp(right.id.as_str()));
+            assert_eq!(stored.len(), 2);
+            assert!(stored.iter().all(|chat| &chat.account_id == account_id));
+            let ids: Vec<_> = stored.iter().map(|chat| chat.id.as_str().to_owned()).collect();
+            assert_eq!(
+                ids,
+                vec![
+                    format!("telegram:{}:-100300", account_id.as_str()),
+                    format!("telegram:{}:1001", account_id.as_str()),
+                ]
+            );
+            assert_eq!(stored[0].kind, wall_e_core::models::ChatKind::Channel);
+            assert_eq!(stored[1].title.as_str(), "Synthetic contact");
+        }
+    }
+
     #[test]
     fn persisted_state_is_backward_compatible_with_settings_only_files() {
         let state: PersistedRuntimeState = serde_json::from_str(

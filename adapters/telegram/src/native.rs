@@ -1682,6 +1682,53 @@ mod tests {
     }
 
     #[test]
+    fn chat_parser_maps_every_tdlib_chat_type_to_a_normalized_kind() {
+        let chat = |id: Value, chat_type: Value| {
+            json!({ "@type": "chat", "id": id, "title": "Synthetic", "type": chat_type,
+                    "unread_count": 4 })
+        };
+        let cases = [
+            (json!({ "@type": "chatTypePrivate", "user_id": 1 }), ChatKind::Direct),
+            (json!({ "@type": "chatTypeSecret", "secret_chat_id": 2 }), ChatKind::Direct),
+            (json!({ "@type": "chatTypeBasicGroup", "basic_group_id": 3 }), ChatKind::Group),
+            (
+                json!({ "@type": "chatTypeSupergroup", "supergroup_id": 4, "is_channel": false }),
+                ChatKind::Group,
+            ),
+            (
+                json!({ "@type": "chatTypeSupergroup", "supergroup_id": 5, "is_channel": true }),
+                ChatKind::Channel,
+            ),
+            (json!({ "@type": "chatTypeFutureUnknown" }), ChatKind::Unknown),
+        ];
+        for (chat_type, expected) in cases {
+            let parsed = parse_chat(&chat(json!(-1_001_234_567_890_i64), chat_type)).unwrap();
+            assert_eq!(parsed.kind, expected);
+            assert_eq!(parsed.remote_chat_id.as_str(), "-1001234567890");
+            assert_eq!(parsed.title.as_str(), "Synthetic");
+            assert_eq!(parsed.unread_count, 4);
+        }
+
+        let string_id =
+            parse_chat(&chat(json!("777"), json!({ "@type": "chatTypePrivate" }))).unwrap();
+        assert_eq!(string_id.remote_chat_id.as_str(), "777");
+
+        let no_unread = parse_chat(&json!({ "id": 8, "title": "Synthetic",
+                                            "type": { "@type": "chatTypePrivate" } }))
+        .unwrap();
+        assert_eq!(no_unread.unread_count, 0);
+
+        assert_eq!(
+            parse_chat(&json!({ "id": 9, "type": { "@type": "chatTypePrivate" } })),
+            Err(TelegramTransportError::NativeProtocol)
+        );
+        assert_eq!(
+            parse_chat(&json!({ "title": "No id", "type": { "@type": "chatTypePrivate" } })),
+            Err(TelegramTransportError::NativeProtocol)
+        );
+    }
+
+    #[test]
     fn account_info_parser_keeps_optional_fields_optional_and_bounds_text() {
         let user = json!({
             "id": 1001,
