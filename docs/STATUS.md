@@ -111,6 +111,52 @@ Acceptance verification:
 | Tauri debug build | PASS |
 | `bun run tauri dev` startup | PARTIAL — desktop process remained alive until bounded timeout with no panic, port error or secret-pattern output; GUI interaction was unavailable |
 
+## Telegram message delivery fix (2026-12-10)
+
+Symptom (owner report): accounts and chats listed, but chat history never
+loaded, sent messages did not appear, and incoming messages never showed.
+
+Root cause: nothing in the desktop app drained TDLib `updateNewMessage`,
+contrary to ADR-0024. After 32 new messages on the account (any chat,
+including the owner's own sends), `push_update` failed whichever request
+read the 33rd. That request's response was left unread, so the next request
+failed on the correlation mismatch. Every history load and send then
+failed, all reported with the misleading text "Telegram returned an invalid
+authorization response". Separately, `MessageBody` rejected `\n`, so any
+multi-line message failed its whole history page.
+
+| Commit | Change |
+|---|---|
+| `0e483fe` | A full queue evicts the oldest message update instead of failing; responses to abandoned requests are skipped as stale; `poll_updates` holds the request lock, drains only message updates, and skips unparseable messages |
+| `2e521e0` | `MessageBody` accepts `\n`, `\r` and `\t` and still rejects other control characters; incoming Telegram text replaces any other control character with U+FFFD; bubbles preserve line breaks |
+| `c4f5f71` | Transport errors shared with chat commands carry `TELEGRAM_*` codes and no longer say "authorization" |
+| `875e850` | The lifecycle's 250 ms tick drains message updates for Ready accounts. A desktop consumer persists them through the history path and emits `telegram:messages`. ChatsPage merges them, keeps a 10 s history poll as fallback, and shows messages oldest-first |
+| `6288c42` | Sent messages show at once as "Sending…" until Telegram's echo replaces them; failed sends show "Not sent"; the list sticks to the newest message |
+
+Boundary (owner reviewed): the native transport is still not registered with
+the runtime `ConnectionManager` or `Supervisor`. Incoming messages go to
+protected storage and the UI only, never automation, AI or an outbound path.
+`incoming_telegram_messages_stay_out_of_automation_and_outbound_paths`
+guards this. AGENTS.md's "the live transport remains unregistered and has no
+live authentication" sentence predates the owner-approved debug sign-in; the
+"no live authentication" half is out of date. That wording is left for the
+owner to update.
+
+| Check | Result |
+|---|---|
+| `cargo fmt --all --check` | PASS — exit 0 |
+| `cargo clippy --workspace --all-targets --locked -- -D warnings` | PASS — exit 0 |
+| `cargo test --workspace --locked --quiet` | PASS — 121 passed, 2 environment-dependent tests ignored |
+| `cargo test -p wall-e-adapter-telegram --features native-tdlib --locked` | PASS — 41 passed; 1 source-built TDLib test ignored |
+| Mutation check | Restoring the old error-on-full `push_update` fails `full_queue_evicts_oldest_message_update_instead_of_failing` |
+| `bun run lint` / `typecheck` / `build` | PASS — exit 0 |
+| `bun run test` | PASS — 63 passed |
+| `scripts/check-no-secrets.sh`, `git diff --check` | PASS — exit 0 |
+| UI check | PASS — headless Chrome with a synthetic IPC stub that records listeners and fires `telegram:messages`. A live message appears in the open chat and another chat's is ignored. "Sending…" is replaced by the echo; a failed send shows "Not sent" and the error banner. The list stays at the bottom, and stays put after scrolling up |
+| Startup smoke (owner instance) | PASS at process level — the owner's `tauri dev` rebuilt on the fix-1 source and its desktop process (started 22:11:26, after the last Rust edit at 22:09:53) stayed running |
+| Startup smoke (isolated, by agent) | PASS at process level — same binary in a fresh D-Bus session with scratch XDG dirs, gate closed and API values blanked. Running at the 45 s timeout (exit 124), no panic; protected storage failed closed (no Secret Service), so the drain path did not execute in this run |
+| Live verification | PENDING — owner to open a chat with history, send a message and receive one in the live session |
+
 ## Collapsible workspace sidebar (2026-12-10)
 
 Presentation-only: navigation logic, routes and IPC are unchanged.
@@ -194,9 +240,9 @@ test `startup_update_burst_does_not_fill_the_session_queue` (fails without
 the fix). The temporary probe was removed.
 
 Known follow-ups (not changed here):
-- `updateNewMessage` can still overflow the 32-slot queue if more than 32 new
-  messages arrive between polls; overflow fails the in-flight request with
-  `NativeProtocol`. Needs an explicit overflow policy.
+- RESOLVED in `0e483fe`/`875e850` (see "Telegram message delivery fix"):
+  `updateNewMessage` overflowing the 32-slot queue failed the in-flight
+  request with `NativeProtocol`.
 - A failed `initialize` leaves its TDLib session registered; a retry reuses
   it and repeats `setTdlibParameters` on an already-parameterized client.
   Until disposed-on-failure is implemented, restart WALL-E after an
