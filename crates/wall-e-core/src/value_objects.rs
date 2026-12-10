@@ -21,13 +21,19 @@ impl MessageBody {
                 reason: "exceeds the 8192 character limit",
             });
         }
-        if value.chars().any(char::is_control) {
+        if value.chars().any(|character| !Self::is_allowed_character(character)) {
             return Err(DomainError::InvalidValue {
                 kind: "message body",
-                reason: "must not contain control characters",
+                reason: "must not contain control characters other than line breaks and tabs",
             });
         }
         Ok(Self(value))
+    }
+
+    /// Message text is multi-line: line feeds, carriage returns and tabs are
+    /// content. Every other control character (NUL, ESC, …) is rejected.
+    pub fn is_allowed_character(character: char) -> bool {
+        !character.is_control() || matches!(character, '\n' | '\r' | '\t')
     }
 
     pub fn as_str(&self) -> &str {
@@ -162,5 +168,12 @@ mod tests {
     #[test]
     fn message_body_rejects_control_characters() {
         assert!(MessageBody::new("hello\0world").is_err());
+        assert!(MessageBody::new("hello\u{1b}[31mworld").is_err());
+    }
+
+    #[test]
+    fn message_body_accepts_line_breaks_and_tabs() {
+        let body = MessageBody::new("first line\nsecond\r\nthird\tcolumn").unwrap();
+        assert_eq!(body.as_str(), "first line\nsecond\r\nthird\tcolumn");
     }
 }

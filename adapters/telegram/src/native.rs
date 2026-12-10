@@ -1324,6 +1324,18 @@ fn parse_telegram_message(message: &Value) -> Result<TelegramMessage, TelegramTr
     })
 }
 
+/// Incoming text is untrusted: keep line breaks and tabs, and replace any
+/// other control character so one message cannot fail a whole history page.
+fn sanitize_message_text(text: &str) -> String {
+    text.chars()
+        .map(
+            |character| {
+                if MessageBody::is_allowed_character(character) { character } else { '\u{FFFD}' }
+            },
+        )
+        .collect()
+}
+
 fn parse_message_content(
     content: Option<&Value>,
 ) -> Result<(TelegramMessageKind, String, Option<String>), TelegramTransportError> {
@@ -1337,7 +1349,7 @@ fn parse_message_content(
             .pointer("/caption/text")
             .and_then(Value::as_str)
             .filter(|value| !value.is_empty())
-            .map(ToOwned::to_owned)
+            .map(sanitize_message_text)
     };
     let result = match content_type {
         "messageText" => (
@@ -1345,8 +1357,8 @@ fn parse_message_content(
             content
                 .pointer("/text/text")
                 .and_then(Value::as_str)
-                .ok_or(TelegramTransportError::NativeProtocol)?
-                .to_owned(),
+                .map(sanitize_message_text)
+                .ok_or(TelegramTransportError::NativeProtocol)?,
             None,
         ),
         "messagePhoto" => (
@@ -1619,6 +1631,23 @@ mod tests {
             .map(|update| update["@type"].as_str().unwrap().to_owned())
             .collect();
         assert_eq!(kinds, vec!["updateAuthorizationState", "updateNewMessage"]);
+    }
+
+    #[test]
+    fn multi_line_and_control_character_messages_parse() {
+        // Regression: MessageBody rejected '\n', so one multi-line message
+        // failed the entire getChatHistory page.
+        let message = |text: &str| {
+            json!({
+                "id": 7, "chat_id": 42, "date": 1_700_000_000, "is_outgoing": false,
+                "sender_id": { "@type": "messageSenderUser", "user_id": 9 },
+                "content": { "@type": "messageText", "text": { "text": text } },
+            })
+        };
+        let parsed = parse_telegram_message(&message("line one\nline two\tend")).unwrap();
+        assert_eq!(parsed.text.as_str(), "line one\nline two\tend");
+        let parsed = parse_telegram_message(&message("bell\u{7}esc\u{1b}")).unwrap();
+        assert_eq!(parsed.text.as_str(), "bell\u{FFFD}esc\u{FFFD}");
     }
 
     #[test]

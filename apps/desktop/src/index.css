@@ -2102,6 +2102,8 @@ code.mono {
   font-size: 13px;
   line-height: 1.5;
   overflow-wrap: anywhere;
+  /* Telegram text is multi-line; keep its line breaks. */
+  white-space: pre-wrap;
 }
 .message-sender {
   display: block;
