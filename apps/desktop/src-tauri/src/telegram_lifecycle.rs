@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use tauri::async_runtime::TokioHandle;
 use tokio::sync::Mutex as AsyncMutex;
+use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use wall_e_adapter_telegram::{
@@ -25,6 +26,18 @@ use wall_e_storage::SqliteRepositories;
 use crate::storage::{ProtectedStorageStatus, ProtectedStorageStatusHandle};
 use crate::telegram::application_config::TelegramApplicationConfig;
 use crate::{TelegramClientState, TelegramConnectionState, TelegramNativeState};
+
+/// New messages read from TDLib for one signed-in account. Delivered only to
+/// the desktop shell (storage + UI event); never to the runtime adapter
+/// registry, supervisor, automation, AI or any outbound path.
+pub(crate) struct TelegramIncomingMessages {
+    pub(crate) account_id: AccountId,
+    pub(crate) messages: Vec<TelegramMessage>,
+}
+
+/// Bounded hand-off from the lifecycle tick to the desktop consumer. When the
+/// consumer falls behind, batches are dropped: history refresh recovers them.
+pub(crate) const TELEGRAM_INCOMING_CHANNEL_CAPACITY: usize = 64;
 
 pub(crate) struct TelegramRecoveryConfig {
     pub(crate) repositories: RepositorySlot<SqliteRepositories>,
@@ -202,6 +215,38 @@ impl TelegramAuthorizationHandle {
                 let _ = self.set_snapshot(&account_id, snapshot);
             }
         }
+    }
+
+    /// Drain queued new-message updates for every signed-in account. Accounts
+    /// that are not Ready, or have no registered client, are skipped; a
+    /// failed read is skipped and retried on the next tick.
+    async fn drain_incoming_messages(&self) -> Vec<TelegramIncomingMessages> {
+        let Ok(transport) = self.transport() else {
+            return Vec::new();
+        };
+        let ready = self
+            .states
+            .lock()
+            .map(|states| {
+                states
+                    .iter()
+                    .filter(|(_, snapshot)| snapshot.state == TelegramAuthState::Ready)
+                    .map(|(account_id, _)| account_id.clone())
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        let mut batches = Vec::new();
+        for account_id in ready {
+            if !transport.has_session(&account_id).unwrap_or(false) {
+                continue;
+            }
+            if let Ok(page) = transport.poll_updates(&account_id, None).await
+                && !page.messages.is_empty()
+            {
+                batches.push(TelegramIncomingMessages { account_id, messages: page.messages });
+            }
+        }
+        batches
     }
 
     pub(crate) async fn initialize(
@@ -522,6 +567,7 @@ impl TelegramLifecycle {
         library_path: Option<PathBuf>,
         session_root: Option<PathBuf>,
         recovery: Option<TelegramRecoveryConfig>,
+        incoming: Option<mpsc::Sender<TelegramIncomingMessages>>,
     ) -> Self {
         let authorization = TelegramAuthorizationHandle::new();
         let Some((library_path, session_root)) = library_path.zip(session_root) else {
@@ -664,6 +710,15 @@ impl TelegramLifecycle {
                     }
                     _ = tokio::time::sleep(Duration::from_millis(250)) => {
                         task_authorization.refresh_authorization_states().await;
+                        // Without this drain TDLib's bounded update queue
+                        // fills (ADR-0024: consumers must keep draining).
+                        // The batch is dropped when there is no consumer.
+                        let batches = task_authorization.drain_incoming_messages().await;
+                        if let Some(incoming) = incoming.as_ref() {
+                            for batch in batches {
+                                let _ = incoming.try_send(batch);
+                            }
+                        }
                     }
                 }
             }

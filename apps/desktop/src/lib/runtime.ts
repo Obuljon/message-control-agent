@@ -1,4 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
+import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import type { RuntimeSettings, RuntimeStatus } from "./status";
 
 export type MaxAccountStatus = {
@@ -406,6 +407,22 @@ export function getTelegramMessages(
     chatId,
     fromMessageId: fromMessageId ?? null,
   });
+}
+
+/** Emitted by the desktop shell when TDLib reports new messages. */
+export const TELEGRAM_MESSAGES_EVENT = "telegram:messages";
+
+export type TelegramMessagesEvent = {
+  account_id: string;
+  messages: TelegramClientMessage[];
+};
+
+export function onTelegramMessages(
+  handler: (event: TelegramMessagesEvent) => void,
+): Promise<UnlistenFn> {
+  return listen<TelegramMessagesEvent>(TELEGRAM_MESSAGES_EVENT, (event) =>
+    handler(event.payload),
+  );
 }
 
 export function sendTelegramMessage(

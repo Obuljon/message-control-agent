@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 use serde::{Deserialize, Serialize};
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::TrayIconBuilder;
-use tauri::{AppHandle, Manager, WindowEvent};
+use tauri::{AppHandle, Emitter, Manager, WindowEvent};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use tokio_util::sync::CancellationToken;
 use wall_e_adapter_ai::{
@@ -46,7 +46,10 @@ use mvp_state::{
 use scheduler::DesktopTaskExecutor;
 use storage::{ProtectedStorageRuntime, ProtectedStorageStatus};
 use telegram::application_config::TelegramApplicationConfig;
-use telegram_lifecycle::{TelegramAuthorizationHandle, TelegramLifecycle, TelegramRecoveryConfig};
+use telegram_lifecycle::{
+    TELEGRAM_INCOMING_CHANNEL_CAPACITY, TelegramAuthorizationHandle, TelegramIncomingMessages,
+    TelegramLifecycle, TelegramRecoveryConfig,
+};
 
 struct AppRuntime {
     service: RuntimeService,
@@ -338,6 +341,48 @@ struct TelegramClientMessage {
     kind: TelegramMessageKind,
     media_name: Option<String>,
     reply_to_message_id: Option<String>,
+}
+
+/// Tauri event carrying new messages for one signed-in Telegram account.
+const TELEGRAM_MESSAGES_EVENT: &str = "telegram:messages";
+
+#[derive(Debug, Clone, Serialize)]
+struct TelegramMessagesEvent {
+    account_id: String,
+    messages: Vec<TelegramClientMessage>,
+}
+
+/// Persist each incoming batch through the same path as history loads, then
+/// notify the UI. Display-only: nothing here reaches automation, AI or any
+/// outbound path. Ends when the lifecycle drops its sender at shutdown.
+async fn forward_incoming_telegram_messages(
+    app: AppHandle,
+    repositories: wall_e_runtime::RepositorySlot<wall_e_storage::SqliteRepositories>,
+    mut incoming: tokio::sync::mpsc::Receiver<TelegramIncomingMessages>,
+) {
+    while let Some(batch) = incoming.recv().await {
+        let repositories = repositories.lock().ok().and_then(|slot| slot.clone());
+        if let Some(repositories) = repositories {
+            for message in &batch.messages {
+                // A message for a chat not yet persisted fails its foreign
+                // key; it is still shown and is stored on the next history load.
+                let _ = persist_telegram_messages(
+                    &repositories,
+                    &batch.account_id,
+                    std::slice::from_ref(message),
+                )
+                .await;
+            }
+        }
+        let _ = app.emit(TELEGRAM_MESSAGES_EVENT, telegram_messages_event(batch));
+    }
+}
+
+fn telegram_messages_event(batch: TelegramIncomingMessages) -> TelegramMessagesEvent {
+    TelegramMessagesEvent {
+        account_id: batch.account_id.as_str().to_owned(),
+        messages: batch.messages.into_iter().map(telegram_client_message).collect(),
+    }
 }
 
 fn telegram_client_gate(
@@ -1866,12 +1911,22 @@ impl AppRuntime {
                 repositories: storage.repositories(),
                 application,
             });
+        let incoming = app.as_ref().map(|app| {
+            let (sender, receiver) = tokio::sync::mpsc::channel(TELEGRAM_INCOMING_CHANNEL_CAPACITY);
+            runtime_handle.spawn(forward_incoming_telegram_messages(
+                app.clone(),
+                storage.repositories(),
+                receiver,
+            ));
+            sender
+        });
         let telegram = TelegramLifecycle::start(
             runtime_handle,
             storage.status_handle(),
             library_path,
             session_root,
             recovery,
+            incoming,
         );
         let mvp = Arc::new(Mutex::new(MvpState::default()));
         let ai = Arc::new(Mutex::new(AiRuntime::new()));
@@ -2346,6 +2401,52 @@ pub fn run() {
 mod tests {
     use super::*;
     use crate::telegram::application_config::TelegramApplicationConfigError;
+
+    #[test]
+    fn incoming_telegram_batch_maps_to_the_ui_event_payload() {
+        let batch = TelegramIncomingMessages {
+            account_id: AccountId::new("telegram-primary").unwrap(),
+            messages: vec![TelegramMessage {
+                message_id: RemoteId::new("501").unwrap(),
+                chat_id: RemoteId::new("42").unwrap(),
+                sender_id: RemoteId::new("9").unwrap(),
+                text: wall_e_core::MessageBody::new("synthetic\nreply").unwrap(),
+                timestamp_ms: 1_700_000_000_000,
+                outgoing: false,
+                kind: TelegramMessageKind::Text,
+                media_name: None,
+                reply_to_message_id: None,
+            }],
+        };
+        let event = serde_json::to_value(telegram_messages_event(batch)).unwrap();
+        assert_eq!(event["account_id"], "telegram-primary");
+        assert_eq!(event["messages"][0]["chat_id"], "42");
+        assert_eq!(event["messages"][0]["message_id"], "501");
+        assert_eq!(event["messages"][0]["text"], "synthetic\nreply");
+    }
+
+    #[test]
+    fn incoming_telegram_messages_stay_out_of_automation_and_outbound_paths() {
+        // Boundary guard (AGENTS.md: the live transport remains unregistered).
+        // Incoming messages go to storage and the UI only.
+        let lifecycle = include_str!("telegram_lifecycle.rs");
+        let source = include_str!("lib.rs");
+        let start = source.find("async fn forward_incoming_telegram_messages(").unwrap();
+        let end = start + source[start..].find("\nfn telegram_messages_event(").unwrap();
+        let forward = &source[start..end];
+        for forbidden in [
+            "ConnectionManager",
+            "Supervisor::",
+            "spawn_poll_loop",
+            "send_authorized",
+            "AuthorizedSend",
+            "AiProviderEngine",
+            "scheduler",
+        ] {
+            assert!(!forward.contains(forbidden), "forwarder references {forbidden}");
+            assert!(!lifecycle.contains(forbidden), "lifecycle references {forbidden}");
+        }
+    }
 
     #[test]
     fn errors_shared_with_chat_commands_do_not_claim_an_authorization_step() {

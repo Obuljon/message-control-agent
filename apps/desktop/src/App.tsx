@@ -34,6 +34,7 @@ import {
 } from "lucide-react";
 import { NAV_ITEMS, type PageId, pageTitle } from "./lib/navigation";
 import { statusTone, taskRunTone, type StatusTone } from "./lib/statusTone";
+import { mergeIncomingMessages, orderMessages } from "./lib/telegramMessages";
 import {
   readSidebarCollapsed,
   writeSidebarCollapsed,
@@ -71,6 +72,7 @@ import {
   getTelegramAccounts,
   getTelegramChats,
   getTelegramMessages,
+  onTelegramMessages,
   getTelegramStatus,
   logoutTelegramAccount,
   removeAiProviderKey,
@@ -720,7 +722,7 @@ function ChatsPage({
     const refresh = () => {
       void getTelegramMessages(accountId, chatId)
         .then((next) => {
-          if (active) setMessages(next);
+          if (active) setMessages(orderMessages(next));
         })
         .catch((next: unknown) => {
           if (active) {
@@ -729,12 +731,28 @@ function ChatsPage({
         });
     };
     refresh();
-    const interval = window.setInterval(refresh, 2_000);
+    // Live messages arrive as events; this slower poll is only a fallback
+    // that also picks up anything an event missed.
+    const interval = window.setInterval(refresh, 10_000);
+    const unlisten = onTelegramMessages((event) => {
+      if (active && event.account_id === accountId) {
+        setMessages((current) => mergeIncomingMessages(current, event.messages, chatId));
+      }
+    }).catch(() => undefined);
     return () => {
       active = false;
       window.clearInterval(interval);
+      void unlisten.then((stop) => stop?.());
     };
   }, [accountId, chatId]);
+
+  const messageListRef = useRef<HTMLDivElement>(null);
+  const lastMessageId = messages[messages.length - 1]?.message_id;
+  useEffect(() => {
+    // Keep the newest message in view when one arrives or the chat changes.
+    const list = messageListRef.current;
+    if (list) list.scrollTop = list.scrollHeight;
+  }, [chatId, lastMessageId]);
 
   const selectedChat = chats.find((chat) => chat.chat_id === chatId) ?? null;
   const send = () => {
@@ -748,7 +766,7 @@ function ChatsPage({
         setReplyTo(null);
         return getTelegramMessages(accountId, chatId);
       })
-      .then(setMessages)
+      .then((next) => setMessages(orderMessages(next)))
       .catch((next: unknown) =>
         setError(typeof next === "string" ? next : "Telegram message was not sent."),
       )
@@ -878,7 +896,7 @@ function ChatsPage({
                     <Info size={16} />
                   </button>
                 </header>
-                <div className="message-list">
+                <div className="message-list" ref={messageListRef}>
                   {messages.length === 0 && <p className="empty-copy">No messages in this chat.</p>}
                   {messages.map((message) => (
                     <MessageBubble
