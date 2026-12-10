@@ -1,9 +1,10 @@
 use async_trait::async_trait;
+use serde::Serialize;
 use sqlx::{FromRow, Sqlite, SqlitePool, Transaction};
 
 use wall_e_core::events::{EventDisposition, InboundEvent, SyncCursor};
 use wall_e_core::ids::{AccountId, ChatId, TaskId, TaskRunId};
-use wall_e_core::models::{Account, AuditEvent, Chat, OutboxItem, UnifiedMessage};
+use wall_e_core::models::{Account, AccountState, AuditEvent, Chat, OutboxItem, UnifiedMessage};
 use wall_e_core::policy::{ChatPolicy, TargetScope};
 use wall_e_core::ports::{
     AccountRepository, AuditRepository, ChatRepository, EventRepository, MessageRepository,
@@ -136,6 +137,23 @@ impl AccountRepository for SqliteRepositories {
         .await
         .map_err(Self::map_db_error)?;
         rows.into_iter().map(TryInto::try_into).collect()
+    }
+
+    async fn update_account_state(
+        &self,
+        account_id: &AccountId,
+        state: AccountState,
+    ) -> PortResult<()> {
+        let result = sqlx::query("UPDATE accounts SET state = ? WHERE id = ?")
+            .bind(format_enum(state))
+            .bind(account_id.as_str())
+            .execute(&self.pool)
+            .await
+            .map_err(Self::map_db_error)?;
+        if result.rows_affected() == 0 {
+            return Err(PortError::NotFound);
+        }
+        Ok(())
     }
 
     async fn delete_account(&self, account_id: &AccountId) -> PortResult<()> {
@@ -683,8 +701,12 @@ fn is_constraint(error: &sqlx::Error) -> bool {
     matches!(error, sqlx::Error::Database(database_error) if database_error.is_unique_violation() || database_error.is_foreign_key_violation())
 }
 
-fn format_enum<T: std::fmt::Debug>(value: T) -> String {
-    format!("{value:?}").to_ascii_lowercase()
+fn format_enum<T: Serialize>(value: T) -> String {
+    serde_json::to_value(value)
+        .expect("serializing a persisted enum cannot fail")
+        .as_str()
+        .expect("persisted enums must serialize as strings")
+        .to_owned()
 }
 
 #[derive(Debug, FromRow)]
@@ -824,4 +846,99 @@ where
 {
     serde_json::from_value(serde_json::Value::String(value.to_owned()))
         .map_err(|_| PortError::Internal)
+}
+
+#[cfg(test)]
+mod legacy_enum_spelling_tests {
+    //! Rows written before `format_enum` switched from lowercased `Debug`
+    //! output to serde `snake_case` store multi-word variants without an
+    //! underscore. They must still load through the normal read path.
+
+    use wall_e_core::models::{
+        Account, AccountKind, AccountState, Capabilities, Chat, ChatKind, Platform,
+    };
+    use wall_e_core::policy::{AutomationMode, ChatPolicy, TargetScope};
+    use wall_e_core::ports::{AccountRepository, ChatRepository, PolicyRepository};
+    use wall_e_core::value_objects::{DisplayName, UtcTimestamp};
+    use wall_e_core::{AccountId, ChatId, IdentityId, RemoteId};
+
+    use crate::SqliteStore;
+
+    fn timestamp() -> UtcTimestamp {
+        UtcTimestamp::parse("2026-12-06T00:00:00Z").expect("synthetic timestamp is valid")
+    }
+
+    fn account() -> Account {
+        Account {
+            id: AccountId::new("legacy-account").unwrap(),
+            platform: Platform::Mock,
+            account_kind: AccountKind::Bot,
+            remote_id: RemoteId::new("remote-legacy-account").unwrap(),
+            credential_ref: None,
+            state: AccountState::Connected,
+            capabilities: Capabilities::default(),
+            created_at: timestamp(),
+        }
+    }
+
+    fn target() -> TargetScope {
+        TargetScope {
+            account_id: AccountId::new("legacy-account").unwrap(),
+            chat_id: ChatId::new("legacy-chat").unwrap(),
+            recipient_id: IdentityId::new("legacy-recipient").unwrap(),
+        }
+    }
+
+    #[tokio::test]
+    async fn legacy_authrequired_account_state_still_loads() {
+        let store = SqliteStore::connect_in_memory().await.unwrap();
+        let repositories = store.repositories();
+        repositories.insert_account(&account()).await.unwrap();
+        sqlx::query("UPDATE accounts SET state = 'authrequired' WHERE id = 'legacy-account'")
+            .execute(&repositories.pool)
+            .await
+            .unwrap();
+
+        let loaded = repositories
+            .load_account(&AccountId::new("legacy-account").unwrap())
+            .await
+            .unwrap()
+            .expect("legacy account row is readable");
+        assert_eq!(loaded.state, AccountState::AuthRequired);
+    }
+
+    #[tokio::test]
+    async fn legacy_boundedauto_policy_mode_still_loads() {
+        let store = SqliteStore::connect_in_memory().await.unwrap();
+        let repositories = store.repositories();
+        repositories.insert_account(&account()).await.unwrap();
+        repositories
+            .insert_chat(&Chat {
+                id: ChatId::new("legacy-chat").unwrap(),
+                account_id: AccountId::new("legacy-account").unwrap(),
+                remote_chat_id: RemoteId::new("remote-legacy-chat").unwrap(),
+                title: DisplayName::new("Synthetic legacy chat").unwrap(),
+                kind: ChatKind::Direct,
+                updated_at: timestamp(),
+            })
+            .await
+            .unwrap();
+        repositories
+            .upsert_policy(&ChatPolicy::default_denied(target(), timestamp()))
+            .await
+            .unwrap();
+        sqlx::query(
+            "UPDATE chat_policies SET mode = 'boundedauto' WHERE account_id = 'legacy-account'",
+        )
+        .execute(&repositories.pool)
+        .await
+        .unwrap();
+
+        let loaded = repositories
+            .load_policy(&target())
+            .await
+            .unwrap()
+            .expect("legacy policy row is readable");
+        assert_eq!(loaded.mode, AutomationMode::BoundedAuto);
+    }
 }
