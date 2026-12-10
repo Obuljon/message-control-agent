@@ -2105,6 +2105,19 @@ code.mono {
   /* Telegram text is multi-line; keep its line breaks. */
   white-space: pre-wrap;
 }
+.chats-screen .message-bubble.is-sending {
+  opacity: 0.7;
+}
+.chats-screen .message-bubble.is-failed {
+  border-color: var(--danger);
+}
+.message-local-state {
+  color: var(--text-muted);
+  font-size: 11px;
+}
+.message-local-state[data-status="error"] {
+  color: var(--danger);
+}
 .message-sender {
   display: block;
   margin-bottom: 4px;
@@ -2130,6 +2143,12 @@ code.mono {
 }
 .chats-screen .message-reply:hover {
   color: var(--accent-text);
+}
+.chats-screen .message-local-state .message-reply {
+  display: inline;
+  margin: 0;
+  padding: 0;
+  font-size: inherit;
 }
 .chats-screen .reply-banner {
   margin: 0 24px 10px;

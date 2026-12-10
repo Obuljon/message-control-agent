@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import {
   ArrowRight,
   Activity,
@@ -34,7 +34,14 @@ import {
 } from "lucide-react";
 import { NAV_ITEMS, type PageId, pageTitle } from "./lib/navigation";
 import { statusTone, taskRunTone, type StatusTone } from "./lib/statusTone";
-import { mergeIncomingMessages, orderMessages } from "./lib/telegramMessages";
+import {
+  confirmPending,
+  displayMessages,
+  mergeIncomingMessages,
+  orderMessages,
+  type DisplayTelegramMessage,
+  type PendingTelegramMessage,
+} from "./lib/telegramMessages";
 import {
   readSidebarCollapsed,
   writeSidebarCollapsed,
@@ -666,6 +673,7 @@ function ChatsPage({
   const [chats, setChats] = useState<TelegramClientChat[]>([]);
   const [chatId, setChatId] = useState("");
   const [messages, setMessages] = useState<TelegramClientMessage[]>([]);
+  const [pending, setPending] = useState<PendingTelegramMessage[]>([]);
   const [query, setQuery] = useState("");
   const [draft, setDraft] = useState("");
   const [replyTo, setReplyTo] = useState<TelegramClientMessage | null>(null);
@@ -714,6 +722,12 @@ function ChatsPage({
       .finally(() => setLoading(false));
   }, [accountId, query]);
 
+  // Pending copies are dropped as soon as Telegram's own copy arrives.
+  const showServerMessages = (next: TelegramClientMessage[]) => {
+    setMessages(orderMessages(next));
+    setPending((current) => confirmPending(current, next));
+  };
+
   useEffect(() => {
     if (!accountId || !chatId) {
       return;
@@ -722,7 +736,7 @@ function ChatsPage({
     const refresh = () => {
       void getTelegramMessages(accountId, chatId)
         .then((next) => {
-          if (active) setMessages(orderMessages(next));
+          if (active) showServerMessages(next);
         })
         .catch((next: unknown) => {
           if (active) {
@@ -737,6 +751,7 @@ function ChatsPage({
     const unlisten = onTelegramMessages((event) => {
       if (active && event.account_id === accountId) {
         setMessages((current) => mergeIncomingMessages(current, event.messages, chatId));
+        setPending((current) => confirmPending(current, event.messages));
       }
     }).catch(() => undefined);
     return () => {
@@ -746,32 +761,58 @@ function ChatsPage({
     };
   }, [accountId, chatId]);
 
+  const shownMessages = displayMessages(messages, pending, chatId);
+
+  // Stick to the newest message while the reader is at the bottom; leave the
+  // position alone once they scroll up to read history.
   const messageListRef = useRef<HTMLDivElement>(null);
-  const lastMessageId = messages[messages.length - 1]?.message_id;
+  const pinnedToBottom = useRef(true);
   useEffect(() => {
-    // Keep the newest message in view when one arrives or the chat changes.
+    pinnedToBottom.current = true;
+  }, [chatId]);
+  useLayoutEffect(() => {
     const list = messageListRef.current;
-    if (list) list.scrollTop = list.scrollHeight;
-  }, [chatId, lastMessageId]);
+    if (list && pinnedToBottom.current) list.scrollTop = list.scrollHeight;
+  });
+  const trackPinned = () => {
+    const list = messageListRef.current;
+    if (list) {
+      pinnedToBottom.current = list.scrollHeight - list.clientHeight - list.scrollTop < 40;
+    }
+  };
 
   const selectedChat = chats.find((chat) => chat.chat_id === chatId) ?? null;
   const send = () => {
     const body = draft.trim();
     if (!accountId || !chatId || !body) return;
+    // Show the message at once; Telegram's echo (live event or history
+    // refresh) replaces it. A failed send stays visible as "Not sent".
+    const localId = `local-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    setPending((current) => [
+      ...current,
+      { local_id: localId, chat_id: chatId, text: body, sent_at_ms: Date.now(), state: "sending" },
+    ]);
+    setDraft("");
+    setReplyTo(null);
     setLoading(true);
     setError("");
     void sendTelegramMessage(accountId, chatId, body, replyTo?.message_id)
-      .then(() => {
-        setDraft("");
-        setReplyTo(null);
-        return getTelegramMessages(accountId, chatId);
+      .then(() => getTelegramMessages(accountId, chatId))
+      .then(showServerMessages)
+      .catch((next: unknown) => {
+        setPending((current) =>
+          current.map((item) =>
+            item.local_id === localId && item.state === "sending"
+              ? { ...item, state: "failed" }
+              : item,
+          ),
+        );
+        setError(typeof next === "string" ? next : "Telegram message was not sent.");
       })
-      .then((next) => setMessages(orderMessages(next)))
-      .catch((next: unknown) =>
-        setError(typeof next === "string" ? next : "Telegram message was not sent."),
-      )
       .finally(() => setLoading(false));
   };
+  const dismissPending = (localId: string) =>
+    setPending((current) => current.filter((item) => item.local_id !== localId));
 
   return (
     <div className="chats-screen">
@@ -896,14 +937,17 @@ function ChatsPage({
                     <Info size={16} />
                   </button>
                 </header>
-                <div className="message-list" ref={messageListRef}>
-                  {messages.length === 0 && <p className="empty-copy">No messages in this chat.</p>}
-                  {messages.map((message) => (
+                <div className="message-list" ref={messageListRef} onScroll={trackPinned}>
+                  {shownMessages.length === 0 && (
+                    <p className="empty-copy">No messages in this chat.</p>
+                  )}
+                  {shownMessages.map((message) => (
                     <MessageBubble
                       key={message.message_id}
                       message={message}
                       variant={bubbleVariant(message)}
                       onReply={() => setReplyTo(message)}
+                      onDismiss={() => dismissPending(message.message_id)}
                     />
                   ))}
                 </div>
@@ -1000,13 +1044,19 @@ function MessageBubble({
   message,
   variant,
   onReply,
+  onDismiss,
 }: {
-  message: TelegramClientMessage;
+  message: DisplayTelegramMessage;
   variant: BubbleVariant;
   onReply: () => void;
+  onDismiss: () => void;
 }) {
+  const local = message.local_state;
   return (
-    <article className={`message-bubble is-${variant}`}>
+    <article
+      className={`message-bubble is-${variant}${local ? ` is-${local}` : ""}`}
+      aria-busy={local === "sending" ? true : undefined}
+    >
       {variant === "ai" && (
         <span className="ai-disclosure">
           <Bot size={12} aria-hidden="true" /> WALL-E AI
@@ -1020,9 +1070,20 @@ function MessageBubble({
       )}
       <p>{message.text}</p>
       {message.media_name && <small>{message.media_name}</small>}
-      <button className="message-reply" onClick={onReply}>
-        Reply
-      </button>
+      {local === "sending" && <small className="message-local-state">Sending…</small>}
+      {local === "failed" && (
+        <small className="message-local-state" data-status="error">
+          Not sent ·{" "}
+          <button className="message-reply" onClick={onDismiss}>
+            Dismiss
+          </button>
+        </small>
+      )}
+      {!local && (
+        <button className="message-reply" onClick={onReply}>
+          Reply
+        </button>
+      )}
     </article>
   );
 }
