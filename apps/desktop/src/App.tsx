@@ -29,6 +29,8 @@ import {
   X,
 } from "lucide-react";
 import { NAV_ITEMS, type PageId, pageTitle } from "./lib/navigation";
+import { statusTone, taskRunTone, type StatusTone } from "./lib/statusTone";
+import { codeSegments } from "./lib/codeTokens";
 import QRCode from "qrcode";
 import {
   authorizationErrorMessage,
@@ -535,6 +537,7 @@ function AccountsPage({
               <div className="account-row" key={account.account_id}>
                 <button
                   className="list-item"
+                  data-status={account.authenticated ? "connected" : statusTone(account.state)}
                   onClick={() => onConnect(account.account_id)}
                 >
                   <span className="list-avatar">T</span>
@@ -740,6 +743,7 @@ function ChatsPage({
             {accounts.map((account) => (
               <button
                 className={`list-item ${account.account_id === accountId ? "is-selected" : ""}`}
+                data-status="connected"
                 key={account.account_id}
                 onClick={() => setAccountId(account.account_id)}
               >
@@ -794,7 +798,7 @@ function ChatsPage({
                   {messages.length === 0 && <p className="empty-copy">No messages in this chat.</p>}
                   {messages.map((message) => (
                     <article className={`message-bubble ${message.outgoing ? "outbound" : ""}`} key={message.message_id}>
-                      <small>{message.sender_id} · {message.kind}</small>
+                      <small><span className="mono">{message.sender_id}</span> · {message.kind}</small>
                       <p>{message.text}</p>
                       {message.media_name && <small>{message.media_name}</small>}
                       <button className="message-reply" onClick={() => setReplyTo(message)}>
@@ -1303,7 +1307,7 @@ function TelegramPanel({
 }
 function TelegramDiagnostics({ status }: { status: TelegramStatus | null }) {
   return (
-    <section className="panel">
+    <section className="panel diagnostic-panel">
       <SectionHeading eyebrow="Native readiness" title="TDLib diagnostics" />
       <div className="detail-grid">
         <Detail
@@ -1317,28 +1321,35 @@ function TelegramDiagnostics({ status }: { status: TelegramStatus | null }) {
         <Detail
           label="Runtime state"
           value={status?.state?.replaceAll("_", " ") ?? "Unavailable"}
+          status={statusTone(status?.state ?? "unavailable")}
         />
         <Detail
           label="Supervisor"
           value={status?.supervisor_state?.replaceAll("_", " ") ?? "Unavailable"}
+          status={statusTone(status?.supervisor_state ?? "unavailable")}
         />
         <Detail
           label="Last init failure"
           value={status?.last_initialization_failure_category ?? "None"}
+          mono
+          status={status?.last_initialization_failure_category ? "error" : undefined}
         />
         <Detail
           label="Native transport"
           value={
             status?.native_transport?.replaceAll("_", " ") ?? "Unavailable"
           }
+          status={statusTone(status?.native_transport ?? "unavailable")}
         />
         <Detail
           label="Native client"
           value={status?.native_client?.replaceAll("_", " ") ?? "Not checked"}
+          status={statusTone(status?.native_client ?? "not checked")}
         />
         <Detail
           label="TDLib version"
           value={status?.tdlib_version ?? "Not verified"}
+          mono
         />
         <Detail
           label="Authorization gate"
@@ -1347,22 +1358,26 @@ function TelegramDiagnostics({ status }: { status: TelegramStatus | null }) {
               ? "open (debug approval detected)"
               : "closed (explicit approval required)"
           }
+          status={status?.authorization_enabled ? "connected" : "disconnected"}
         />
         <Detail
           label="Application config"
           value={status?.application_config?.replaceAll("_", " ") ?? "Unavailable"}
+          status={statusTone(status?.application_config ?? "unavailable")}
         />
         <Detail
           label="Credential vault"
           value={
             status?.credential_vault?.replaceAll("_", " ") ?? "Unavailable"
           }
+          status={statusTone(status?.credential_vault ?? "unavailable")}
         />
         <Detail
           label="Protected storage"
           value={
             status?.protected_storage?.replaceAll("_", " ") ?? "Unavailable"
           }
+          status={statusTone(status?.protected_storage ?? "unavailable")}
         />
       </div>
       <p className="panel-copy">
@@ -1729,14 +1744,16 @@ function TelegramAuthorizationFlow({
         <details className="authorization-diagnostics">
           <summary>Initialization diagnostics</summary>
           <div className="detail-grid">
-            <Detail label="Stage" value={authorization.initialization_stage} />
+            <Detail label="Stage" value={authorization.initialization_stage} mono />
             <Detail
               label="Correlation"
               value={authorization.initialization_correlation_id ?? "None"}
+              mono
             />
             <Detail
               label="TDLib response type"
               value={authorization.initialization_response_type ?? "None"}
+              mono
             />
             <Detail
               label="TDLib error code"
@@ -1745,18 +1762,33 @@ function TelegramAuthorizationFlow({
                   ? "None"
                   : String(authorization.initialization_tdlib_error_code)
               }
+              mono
+              emphasis
+              status={
+                authorization.initialization_tdlib_error_code === null ? undefined : "error"
+              }
             />
             <Detail
               label="Error category"
               value={authorization.initialization_error_category ?? "None"}
+              mono
+              status={authorization.initialization_error_category ? "error" : undefined}
             />
             <Detail
               label="First auth state"
               value={authorization.initialization_first_authorization_state ?? "None"}
+              mono
             />
             <Detail
               label="Next auth state"
               value={authorization.initialization_next_authorization_state ?? "None"}
+              mono
+              emphasis
+              status={
+                authorization.initialization_next_authorization_state
+                  ? statusTone(authorization.initialization_next_authorization_state)
+                  : undefined
+              }
             />
             <Detail
               label="Elapsed"
@@ -1765,23 +1797,30 @@ function TelegramAuthorizationFlow({
                   ? "None"
                   : `${authorization.initialization_elapsed_ms} ms`
               }
+              mono
             />
             <Detail
               label="Managed client"
               value={authorization.client_registered ? "registered" : "not registered"}
+              status={authorization.client_registered ? "connected" : "disconnected"}
             />
             <Detail
               label="Connection"
               value={authorization.connection_state.replaceAll("_", " ")}
+              status={statusTone(authorization.connection_state)}
             />
           </div>
         </details>
       )}
       {shouldRenderAuthorizationStatusMessage(view) && (
         <p role="status" className="authorization-message">
-          {message ||
-            authorization?.message ||
-            `${authorizationStateLabel(state)} · ${authorizationStateExplanation(state)}`}
+          <TechnicalText
+            text={
+              message ||
+              authorization?.message ||
+              `${authorizationStateLabel(state)} · ${authorizationStateExplanation(state)}`
+            }
+          />
           {authorization && ` · connection: ${authorization.connection_state.replaceAll("_", " ")}`}
         </p>
       )}
@@ -2286,6 +2325,7 @@ function SyntheticTelegramPanel({
             <button
               key={account.id}
               className={`list-item ${account.id === selectedAccountId ? "is-selected" : ""}`}
+              data-status={statusTone(account.authorization)}
               onClick={() => selectAccount(account.id)}
             >
               <span className="list-avatar">{account.label.slice(0, 1)}</span>
@@ -2907,7 +2947,7 @@ function TaskRow({
   onDelete: () => void;
 }) {
   return (
-    <article className="task-row">
+    <article className="task-row" data-status={statusTone(task.state)}>
       <div>
         <div className="task-title-row">
           <strong>{task.name}</strong>
@@ -2959,9 +2999,14 @@ function TaskRow({
             <span>No executions yet.</span>
           ) : (
             history.map((run) => (
-              <span key={run.id}>
-                {formatTaskTime(run.scheduled_at)} · {run.state}
-                {run.error ? ` · ${run.error}` : ""}
+              <span className="status-entry" data-status={taskRunTone(run.state)} key={run.id}>
+                {formatTaskTime(run.scheduled_at)} · <span className="mono">{run.state}</span>
+                {run.error ? (
+                  <>
+                    {" · "}
+                    <TechnicalText text={run.error} />
+                  </>
+                ) : null}
               </span>
             ))
           )}
@@ -3333,11 +3378,8 @@ function SectionHeading({
   );
 }
 function StateBadge({ value }: { value: string }) {
-  const lower = value.toLowerCase();
   return (
-    <span
-      className={`state-badge ${lower.includes("connected") || lower.includes("ready") || lower.includes("supported") || lower.includes("isolated") ? "success" : lower.includes("disabled") || lower.includes("not") || lower.includes("unavailable") ? "warning" : "neutral"}`}
-    >
+    <span className="state-badge" data-status={statusTone(value)}>
       {value}
     </span>
   );
@@ -3350,12 +3392,44 @@ function Metric({ label, value }: { label: string; value: string }) {
     </div>
   );
 }
-function Detail({ label, value }: { label: string; value: string }) {
+function Detail({
+  label,
+  value,
+  mono = false,
+  emphasis = false,
+  status,
+}: {
+  label: string;
+  value: string;
+  /** Technical/data value (ID, code, state name): monospace, no casing. */
+  mono?: boolean;
+  /** Primary field in a diagnostics grid. */
+  emphasis?: boolean;
+  status?: StatusTone;
+}) {
   return (
-    <div className="detail">
+    <div
+      className={`detail${mono ? " is-mono" : ""}${emphasis ? " is-emphasis" : ""}`}
+      data-status={status}
+    >
       <span>{label}</span>
       <strong>{value}</strong>
     </div>
+  );
+}
+function TechnicalText({ text }: { text: string }) {
+  return (
+    <>
+      {codeSegments(text).map((segment, index) =>
+        segment.code ? (
+          <code className="mono" key={index}>
+            {segment.text}
+          </code>
+        ) : (
+          segment.text
+        ),
+      )}
+    </>
   );
 }
 function ConnectionSummary({
@@ -3370,7 +3444,7 @@ function ConnectionSummary({
   icon: ReactNode;
 }) {
   return (
-    <div className={`connection-summary ${tone}`}>
+    <div className={`connection-summary ${tone}`} data-status={statusTone(status)}>
       <span className="summary-icon">{icon}</span>
       <div>
         <strong>{name}</strong>
@@ -3457,7 +3531,7 @@ function AuthorizationNotice({
       <span>
         <strong>{title}</strong>
         <br />
-        {body}
+        <TechnicalText text={body} />
       </span>
     </div>
   );

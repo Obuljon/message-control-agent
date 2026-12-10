@@ -1,13 +1,46 @@
 @import "tailwindcss";
+
+/*
+ * WALL-E design tokens (Tailwind v4 CSS-first config). Every screen reads
+ * these through the semantic variables on `.app-shell`; utilities such as
+ * `bg-surface`, `text-secondary`, `font-mono` are generated from them.
+ */
+@theme {
+  --color-bg: #0b0f19;
+  --color-surface: #131a2a;
+  --color-surface-raised: #1a2236;
+  --color-surface-inset: #0f1522;
+  --color-hairline: #232c40;
+  --color-hairline-strong: #313c55;
+  --color-text: #e8ebf2;
+  --color-text-secondary: #8690a6;
+  --color-text-soft: #b6bdcc;
+  --color-accent: #355cf0;
+  --color-accent-hover: #4a6cf3;
+  /* Lighter tint of the accent for small text: #355cf0 is ~3.6:1 on the
+     background, below WCAG AA for text; fills/borders use the exact accent. */
+  --color-accent-text: #8ea4ff;
+  --color-status-connected: #3dbe7a;
+  --color-status-pending: #f2a33c;
+  --color-status-error: #e5484d;
+  --color-status-disconnected: #5b6473;
+
+  --font-sans:
+    Inter, "IBM Plex Sans", ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont,
+    "Segoe UI", sans-serif;
+  --font-mono:
+    "JetBrains Mono", "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, Consolas,
+    monospace;
+
+  /* Elevation: action panels sit above content; diagnostics stay flat. */
+  --shadow-panel: 0 1px 2px rgb(0 0 0 / 0.25), 0 8px 24px rgb(0 0 0 / 0.18);
+  --shadow-action:
+    0 1px 0 rgb(255 255 255 / 0.04) inset, 0 2px 4px rgb(0 0 0 / 0.3),
+    0 18px 44px rgb(0 0 0 / 0.38);
+}
+
 :root {
-  font-family:
-    Inter,
-    ui-sans-serif,
-    system-ui,
-    -apple-system,
-    BlinkMacSystemFont,
-    "Segoe UI",
-    sans-serif;
+  font-family: var(--font-sans);
   font-synthesis: none;
   text-rendering: optimizeLegibility;
 }
@@ -38,24 +71,34 @@ select:focus-visible {
   outline-offset: 3px;
 }
 .app-shell {
-  --surface-0: #08111f;
-  --surface-1: #0e1a2c;
-  --surface-2: #14243a;
-  --surface-3: #1a2d46;
-  --border: #243852;
-  --border-strong: #35516e;
-  --text: #f1f5fb;
-  --text-muted: #93a7bf;
-  --text-soft: #bfd0e3;
-  --accent: #28c8e8;
-  --accent-strong: #0ba7c7;
-  --accent-soft: rgba(40, 200, 232, 0.13);
-  --success: #36d399;
-  --success-soft: rgba(54, 211, 153, 0.12);
-  --warning: #f4c35d;
-  --warning-soft: rgba(244, 195, 93, 0.12);
-  --danger: #fa7184;
-  --danger-soft: rgba(250, 113, 132, 0.12);
+  --surface-0: var(--color-bg);
+  --surface-1: var(--color-surface);
+  --surface-2: var(--color-surface-raised);
+  --surface-3: #212a40;
+  --surface-inset: var(--color-surface-inset);
+  --border: var(--color-hairline);
+  --border-strong: var(--color-hairline-strong);
+  --text: var(--color-text);
+  --text-muted: var(--color-text-secondary);
+  --text-soft: var(--color-text-soft);
+  --accent: var(--color-accent);
+  --accent-strong: var(--color-accent-hover);
+  --accent-text: var(--color-accent-text);
+  --accent-soft: rgb(53 92 240 / 0.14);
+  --on-accent: #ffffff;
+  --status-connected: var(--color-status-connected);
+  --status-pending: var(--color-status-pending);
+  --status-error: var(--color-status-error);
+  --status-disconnected: var(--color-status-disconnected);
+  /* Legacy semantic names map onto the status system. */
+  --success: var(--status-connected);
+  --success-soft: rgb(61 190 122 / 0.12);
+  --warning: var(--status-pending);
+  --warning-soft: rgb(242 163 60 / 0.12);
+  --danger: var(--status-error);
+  --danger-soft: rgb(229 72 77 / 0.12);
+  --panel-shadow: var(--shadow-panel);
+  --action-shadow: var(--shadow-action);
   display: flex;
   min-height: 100vh;
   color: var(--text);
@@ -71,15 +114,20 @@ select:focus-visible {
   --text: #122238;
   --text-muted: #63758a;
   --text-soft: #3b526b;
-  --accent: #0589a9;
-  --accent-strong: #08768f;
-  --accent-soft: rgba(5, 137, 169, 0.11);
-  --success: #087d5b;
-  --success-soft: rgba(8, 125, 91, 0.1);
-  --warning: #996b08;
-  --warning-soft: rgba(153, 107, 8, 0.11);
-  --danger: #bc3246;
-  --danger-soft: rgba(188, 50, 70, 0.1);
+  --surface-inset: #eef1f6;
+  --accent: var(--color-accent);
+  --accent-strong: #2a4bd0;
+  --accent-text: #2a4bd0;
+  --accent-soft: rgb(53 92 240 / 0.1);
+  /* Same status hues for bars/dots; darker text variants keep AA on white. */
+  --success: #1f8a55;
+  --success-soft: rgb(61 190 122 / 0.12);
+  --warning: #a8620a;
+  --warning-soft: rgb(242 163 60 / 0.14);
+  --danger: #c42d33;
+  --danger-soft: rgb(229 72 77 / 0.1);
+  --panel-shadow: 0 1px 2px rgb(16 24 40 / 0.06), 0 8px 24px rgb(16 24 40 / 0.06);
+  --action-shadow: 0 2px 4px rgb(16 24 40 / 0.08), 0 18px 40px rgb(16 24 40 / 0.12);
 }
 .app-shell::before {
   position: fixed;
@@ -131,7 +179,7 @@ select:focus-visible {
   place-items: center;
   border: 1px solid var(--accent);
   border-radius: 10px;
-  color: var(--accent);
+  color: var(--accent-text);
   font-size: 17px;
   font-weight: 800;
   letter-spacing: 0.06em;
@@ -187,7 +235,7 @@ select:focus-visible {
 }
 .nav-button.is-active {
   background: var(--accent-soft);
-  color: var(--accent);
+  color: var(--accent-text);
   font-weight: 650;
 }
 .sidebar-footer {
@@ -245,29 +293,34 @@ select:focus-visible {
   padding: 6px 10px;
   text-transform: capitalize;
 }
+/* Legacy tone classes resolve to the shared status colours. */
 .runtime-pill.is-ready,
 .state-badge.success {
-  border-color: color-mix(in srgb, var(--success) 45%, var(--border));
-  background: var(--success-soft);
-  color: var(--success);
+  --status-color: var(--status-connected);
 }
 .runtime-pill.is-warning,
 .state-badge.warning {
-  border-color: color-mix(in srgb, var(--warning) 45%, var(--border));
-  background: var(--warning-soft);
-  color: var(--warning);
+  --status-color: var(--status-pending);
 }
 .runtime-pill.is-danger,
 .state-badge.danger {
-  border-color: color-mix(in srgb, var(--danger) 45%, var(--border));
-  background: var(--danger-soft);
-  color: var(--danger);
+  --status-color: var(--status-error);
+}
+.runtime-pill[class*="is-"],
+.state-badge.success,
+.state-badge.warning,
+.state-badge.danger,
+.state-badge[data-status] {
+  border-color: color-mix(in srgb, var(--status-color) 32%, var(--border));
+  background: color-mix(in srgb, var(--status-color) 8%, transparent);
+  color: var(--text-soft);
 }
 .status-dot {
-  width: 6px;
-  height: 6px;
+  width: 7px;
+  height: 7px;
+  flex: none;
   border-radius: 99px;
-  background: currentColor;
+  background: var(--status-color, currentColor);
 }
 .icon-button {
   display: grid;
@@ -298,7 +351,7 @@ select:focus-visible {
 }
 .eyebrow {
   display: block;
-  color: var(--accent);
+  color: var(--accent-text);
   font-size: 10px;
   font-weight: 800;
   letter-spacing: 0.18em;
@@ -330,7 +383,7 @@ select:focus-visible {
   border: 1px solid var(--border);
   border-radius: 16px;
   background: var(--surface-1);
-  box-shadow: 0 16px 42px rgba(0, 0, 0, 0.11);
+  box-shadow: var(--panel-shadow);
 }
 .hero-panel {
   position: relative;
@@ -380,7 +433,7 @@ select:focus-visible {
   border: 1px solid var(--accent);
   border-radius: 20px;
   background: var(--accent-soft);
-  color: var(--accent);
+  color: var(--accent-text);
 }
 .hero-metrics {
   position: absolute;
@@ -519,7 +572,7 @@ select:focus-visible {
 }
 .feature-icon {
   background: var(--accent-soft);
-  color: var(--accent);
+  color: var(--accent-text);
 }
 .feature h3 {
   margin: 0;
@@ -594,7 +647,10 @@ select:focus-visible {
 }
 .button.primary {
   background: var(--accent);
-  color: #06131c;
+  color: var(--on-accent);
+}
+.button.primary:hover:not(:disabled) {
+  background: var(--accent-strong);
 }
 .button.secondary {
   border-color: var(--border-strong);
@@ -612,7 +668,7 @@ select:focus-visible {
 }
 .button.ghost:hover,
 .button.link:hover {
-  color: var(--accent);
+  color: var(--accent-text);
 }
 .button.danger,
 .button.link-danger {
@@ -812,8 +868,8 @@ select:focus-visible {
 }
 .inline-message code,
 code {
-  color: var(--accent);
-  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  color: var(--accent-text);
+  font-family: var(--font-mono);
 }
 .chat-layout {
   display: grid;
@@ -896,7 +952,7 @@ code {
   place-items: center;
   border-radius: 9px;
   background: var(--accent-soft);
-  color: var(--accent);
+  color: var(--accent-text);
   font-size: 12px;
   font-weight: 800;
 }
@@ -964,7 +1020,7 @@ code {
 .icon-button {
   border: 0;
   background: transparent;
-  color: var(--accent);
+  color: var(--accent-text);
   cursor: pointer;
   font-size: 11px;
   padding: 0;
@@ -1129,7 +1185,7 @@ code {
   place-items: center;
   border-radius: 12px;
   background: var(--surface-3);
-  color: var(--accent);
+  color: var(--accent-text);
 }
 .empty-state h3 {
   margin: 12px 0 0;
@@ -1150,7 +1206,7 @@ code {
   background: transparent;
   cursor: pointer;
   margin-top: 12px;
-  color: var(--accent);
+  color: var(--accent-text);
   font-size: 12px;
   font-weight: 700;
 }
@@ -1214,7 +1270,7 @@ code {
 .theme-choice.is-selected {
   border-color: var(--accent);
   background: var(--accent-soft);
-  color: var(--accent);
+  color: var(--accent-text);
 }
 .danger-panel {
   margin-top: 14px;
@@ -1230,7 +1286,7 @@ code {
   border: 1px solid var(--border);
   border-radius: 18px;
   background: var(--surface-1);
-  box-shadow: 0 20px 55px rgba(0, 0, 0, 0.14);
+  box-shadow: var(--action-shadow);
   padding: clamp(20px, 4vw, 40px);
 }
 .authorization-brand {
@@ -1278,8 +1334,9 @@ code {
   text-align: left;
 }
 .authorization-methods button.is-selected {
-  border-color: #2aabee;
-  background: rgba(42, 171, 238, 0.12);
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  box-shadow: 0 0 0 1px var(--accent), var(--action-shadow);
 }
 .authorization-methods strong,
 .authorization-methods small {
@@ -1445,6 +1502,160 @@ code {
   background: var(--danger-soft);
   color: var(--danger);
 }
+/* ---------------------------------------------------------------------------
+ * Status system — one colour per state family, shown as a left-edge bar on
+ * rows/cards and a dot on inline badges and run entries. Classification lives
+ * in src/lib/statusTone.ts; elements opt in with `data-status`.
+ * ------------------------------------------------------------------------ */
+[data-status="connected"] {
+  --status-color: var(--status-connected);
+}
+[data-status="pending"] {
+  --status-color: var(--status-pending);
+}
+[data-status="error"] {
+  --status-color: var(--status-error);
+}
+[data-status="disconnected"] {
+  --status-color: var(--status-disconnected);
+}
+.list-item[data-status],
+.task-row[data-status],
+.detail[data-status],
+.connection-summary[data-status] {
+  position: relative;
+  overflow: hidden;
+}
+.list-item[data-status]::before,
+.task-row[data-status]::before,
+.detail[data-status]::before,
+.connection-summary[data-status]::before {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 0;
+  width: 3px;
+  content: "";
+  background: var(--status-color);
+}
+.list-item[data-status] {
+  padding-left: 13px;
+}
+.task-row[data-status] {
+  padding-left: 17px;
+}
+.detail[data-status] {
+  padding-left: 14px;
+}
+.state-badge::before,
+.status-entry::before {
+  width: 7px;
+  height: 7px;
+  flex: none;
+  border-radius: 99px;
+  content: "";
+  background: var(--status-color, var(--status-disconnected));
+}
+.status-entry {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.status-entry::before {
+  align-self: center;
+}
+.health-indicator {
+  background: var(--status-disconnected);
+}
+.health-indicator.is-ready {
+  background: var(--status-connected);
+}
+
+/* ---------------------------------------------------------------------------
+ * Monospace only for technical values: IDs, correlation strings, error
+ * codes, TDLib state names.
+ * ------------------------------------------------------------------------ */
+.mono,
+.detail.is-mono strong {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 0;
+  text-transform: none;
+}
+code.mono {
+  color: inherit;
+  font-size: 0.92em;
+}
+.detail.is-mono strong {
+  font-size: 11.5px;
+  font-weight: 500;
+}
+
+/* ---------------------------------------------------------------------------
+ * Action vs diagnostic surfaces. Action panels (authorization method choice)
+ * are raised; diagnostic panels are flat with hairline borders.
+ * ------------------------------------------------------------------------ */
+.authorization-methods button {
+  box-shadow: var(--panel-shadow);
+  transition:
+    border-color 0.15s ease,
+    box-shadow 0.15s ease,
+    background 0.15s ease;
+}
+.authorization-methods button:hover:not(.is-selected) {
+  border-color: var(--border-strong);
+  box-shadow: var(--action-shadow);
+}
+.diagnostic-panel,
+.authorization-diagnostics {
+  border: 1px solid var(--border);
+  background: transparent;
+  box-shadow: none;
+}
+.authorization-diagnostics {
+  margin-top: 22px;
+  border-radius: 12px;
+  padding: 12px 14px;
+}
+.authorization-diagnostics summary {
+  color: var(--text-muted);
+  cursor: pointer;
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+}
+.authorization-diagnostics .detail-grid {
+  margin-top: 14px;
+}
+.diagnostic-panel .detail,
+.authorization-diagnostics .detail {
+  border-color: var(--border);
+  background: transparent;
+  box-shadow: none;
+}
+/* Primary diagnostics (error code, current auth state) lead the grid and
+   carry more weight than supporting fields. */
+.detail-grid .detail.is-emphasis {
+  order: -1;
+  border-color: var(--border-strong);
+  background: var(--surface-inset);
+}
+.detail.is-emphasis span {
+  color: var(--text-soft);
+  font-weight: 650;
+}
+.detail.is-emphasis strong {
+  margin-top: 8px;
+  color: var(--text);
+  font-size: 15px;
+  font-weight: 650;
+}
+.detail.is-emphasis[data-status="error"] strong {
+  color: var(--danger);
+}
+
 @media (max-width: 1080px) {
   .sidebar {
     width: 215px;
@@ -1574,7 +1785,8 @@ code {
     font-size: 10px;
   }
   .runtime-pill .status-dot {
-    display: none;
+    width: 6px;
+    height: 6px;
   }
   .qr-flow {
     grid-template-columns: 1fr;
