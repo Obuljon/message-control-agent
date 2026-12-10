@@ -111,6 +111,48 @@ Acceptance verification:
 | Tauri debug build | PASS |
 | `bun run tauri dev` startup | PARTIAL — desktop process remained alive until bounded timeout with no panic, port error or secret-pattern output; GUI interaction was unavailable |
 
+## Telegram initialization queue-overflow fix (2026-12-10)
+
+Owner live attempt failed at the phone step with "TDLib parameters are
+required" and `TELEGRAM_CLIENT_NOT_REGISTERED`.
+
+Root cause, reproduced offline against the source-built TDLib with synthetic
+API values inside a network namespace with no interfaces (`unshare -rn`):
+`setTdlibParameters` was sent, but every TDLib update (options, users, chats,
+reactions…) was pushed onto the 32-slot per-session queue although only
+`updateAuthorizationState` and `updateNewMessage` are ever read. TDLib's
+startup burst filled the queue before the `ok` response; the next push failed
+with `NativeProtocol`, so initialization stopped at `WaitTdlibParameters`.
+
+| Probe (real TDLib, no network) | Result |
+|---|---|
+| queue 32, before fix | `initialize` → `Err(NativeProtocol)` after ~46 ms; last stage `authorization_state_received` (`WaitTdlibParameters`) |
+| queue 4096, before fix | `initialize` → `Ok(WaitPhoneNumber)` |
+| queue 32, after fix | `initialize` → `Ok(WaitPhoneNumber)` after ~68 ms |
+
+Fix: `TdSession::push_update` queues only consumed update kinds. Regression
+test `startup_update_burst_does_not_fill_the_session_queue` (fails without
+the fix). The temporary probe was removed.
+
+Known follow-ups (not changed here):
+- `updateNewMessage` can still overflow the 32-slot queue if more than 32 new
+  messages arrive between polls; overflow fails the in-flight request with
+  `NativeProtocol`. Needs an explicit overflow policy.
+- A failed `initialize` leaves its TDLib session registered; a retry reuses
+  it and repeats `setTdlibParameters` on an already-parameterized client.
+  Until disposed-on-failure is implemented, restart WALL-E after an
+  initialization failure.
+
+| Check | Result |
+|---|---|
+| `cargo fmt --all -- --check`, `cargo check --workspace --locked`, `cargo clippy --workspace --all-targets --locked -- -D warnings` | PASS (exit 0 each) |
+| `cargo test --workspace --locked` | PASS (exit 0) — 114 passed, 0 failed, 2 ignored |
+| `cargo clippy`/`cargo test -p wall-e-adapter-telegram --features native-tdlib --locked` | PASS (exit 0) — 38 passed, 1 ignored |
+| `bun run lint`, `typecheck`, `build`; `bun run test` (7 tests) | PASS (exit 0 each) |
+| `bash scripts/check-no-secrets.sh`, `git diff --check` | PASS (exit 0) |
+| Startup smoke by agent | NOT RUN — the owner's `tauri dev` instance was running (single-instance); it rebuilt and restarted on the fixed source at 20:39:33 and stayed alive |
+| Live phone / QR sign-in | PENDING — owner re-run |
+
 ## Telegram sign-in offline coverage (2026-12-10)
 
 Synthetic, network-free tests for both sign-in methods. TDLib remains the only

@@ -280,6 +280,14 @@ impl TdSession {
     }
 
     fn push_update(&self, update: Value) -> Result<(), TelegramTransportError> {
+        // Only queue updates the transport consumes. TDLib emits dozens of
+        // other updates (options, users, chats, reactions…) during
+        // setTdlibParameters and after login; they are persisted in TDLib's
+        // own database and queuing them filled the bounded queue, failing
+        // initialization with `NativeProtocol` before WaitPhoneNumber.
+        if !is_consumed_update(&update) {
+            return Ok(());
+        }
         let mut updates = self.updates.lock().map_err(|_| TelegramTransportError::NativeClosed)?;
         if updates.len() >= self.queue_capacity {
             return Err(TelegramTransportError::NativeProtocol);
@@ -1093,6 +1101,15 @@ impl NativeTdJsonTransport {
     }
 }
 
+/// Update kinds read back from the session queue: authorization states (by
+/// the authorization flow) and new messages (by `poll_updates`).
+fn is_consumed_update(value: &Value) -> bool {
+    matches!(
+        value.get("@type").and_then(Value::as_str),
+        Some("updateAuthorizationState") | Some("updateNewMessage")
+    )
+}
+
 fn auth_state_from_update(value: &Value) -> Option<TelegramAuthState> {
     auth_snapshot_from_update(value).map(|snapshot| snapshot.state)
 }
@@ -1520,6 +1537,42 @@ mod tests {
             session.queued_auth_snapshot().unwrap().map(|snapshot| snapshot.state),
             Some(TelegramAuthState::WaitPhoneNumber)
         );
+    }
+
+    #[test]
+    fn startup_update_burst_does_not_fill_the_session_queue() {
+        // Regression: TDLib's startup burst of unconsumed updates filled the
+        // 32-slot queue and failed initialization with NativeProtocol.
+        let session = TdSession::new(
+            fake_library(fake_create),
+            PathBuf::from("/tmp/walle-native-queue-test"),
+            32,
+        )
+        .unwrap();
+        for index in 0..500 {
+            for kind in ["updateOption", "updateUser", "updateNewChat", "updateChatLastMessage"] {
+                session.push_update(json!({ "@type": kind, "name": index })).unwrap();
+            }
+        }
+        session
+            .push_update(json!({
+                "@type": "updateAuthorizationState",
+                "authorization_state": { "@type": "authorizationStateWaitPhoneNumber" }
+            }))
+            .unwrap();
+        session.push_update(json!({ "@type": "updateNewMessage", "message": {} })).unwrap();
+
+        assert_eq!(
+            session.queued_auth_snapshot().unwrap().map(|snapshot| snapshot.state),
+            Some(TelegramAuthState::WaitPhoneNumber)
+        );
+        let kinds: Vec<_> = session
+            .drain_updates()
+            .unwrap()
+            .into_iter()
+            .map(|update| update["@type"].as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(kinds, vec!["updateAuthorizationState", "updateNewMessage"]);
     }
 
     #[test]
