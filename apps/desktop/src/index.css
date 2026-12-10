@@ -2105,6 +2105,100 @@ code.mono {
   /* Telegram text is multi-line; keep its line breaks. */
   white-space: pre-wrap;
 }
+/* Media: inline TDLib metadata only; no file is downloaded yet. */
+.message-photo {
+  position: relative;
+  max-width: 100%;
+  margin: 0 0 6px;
+  overflow: hidden;
+  border-radius: 8px;
+  background: var(--surface-2, var(--hairline));
+}
+.message-photo img,
+.message-photo-empty {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+.message-photo img {
+  object-fit: cover;
+  /* A ~40px thumbnail scaled up: blur hides the blockiness. */
+  filter: blur(10px);
+  transform: scale(1.08);
+}
+.message-photo figcaption {
+  position: absolute;
+  bottom: 6px;
+  left: 6px;
+  padding: 2px 6px;
+  border-radius: 6px;
+  background: rgb(0 0 0 / 55%);
+  color: #fff;
+  font-size: 11px;
+}
+.message-audio {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 220px;
+  margin-bottom: 4px;
+}
+.message-audio-play {
+  display: grid;
+  flex: none;
+  place-items: center;
+  width: 32px;
+  height: 32px;
+  border: 0;
+  border-radius: 50%;
+  background: var(--accent);
+  color: #fff;
+}
+.message-audio-play:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+.message-audio-body {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+.message-audio-title {
+  overflow: hidden;
+  color: var(--text);
+  font-size: 12px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.message-audio-wave {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  height: 22px;
+}
+.message-audio-wave i {
+  flex: 1;
+  min-height: 2px;
+  border-radius: 1px;
+  background: var(--text-muted);
+}
+.message-audio-track {
+  display: block;
+  height: 3px;
+  border-radius: 2px;
+  background: var(--hairline);
+}
+.message-audio-body small,
+.message-media-placeholder {
+  color: var(--text-muted);
+  font-size: 11px;
+}
+.message-media-placeholder {
+  display: block;
+  margin-bottom: 2px;
+}
 .chats-screen .message-bubble.is-sending {
   opacity: 0.7;
 }

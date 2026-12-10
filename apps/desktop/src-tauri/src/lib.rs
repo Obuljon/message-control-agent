@@ -340,6 +340,9 @@ struct TelegramClientMessage {
     outgoing: bool,
     kind: TelegramMessageKind,
     media_name: Option<String>,
+    /// Display metadata only (file ID, sizes, inline thumbnail, waveform).
+    /// No local file path is ever sent to the webview.
+    media: Option<wall_e_adapter_telegram::TelegramMedia>,
     reply_to_message_id: Option<String>,
 }
 
@@ -446,6 +449,7 @@ fn telegram_client_message(message: TelegramMessage) -> TelegramClientMessage {
         outgoing: message.outgoing,
         kind: message.kind,
         media_name: message.media_name,
+        media: message.media,
         reply_to_message_id: message.reply_to_message_id.map(|id| id.as_str().to_owned()),
     }
 }
@@ -2415,6 +2419,7 @@ mod tests {
                 outgoing: false,
                 kind: TelegramMessageKind::Text,
                 media_name: None,
+                media: None,
                 reply_to_message_id: None,
             }],
         };
@@ -2423,6 +2428,38 @@ mod tests {
         assert_eq!(event["messages"][0]["chat_id"], "42");
         assert_eq!(event["messages"][0]["message_id"], "501");
         assert_eq!(event["messages"][0]["text"], "synthetic\nreply");
+    }
+
+    #[test]
+    fn telegram_media_metadata_reaches_the_ui_payload_without_paths() {
+        let message = TelegramMessage {
+            message_id: RemoteId::new("502").unwrap(),
+            chat_id: RemoteId::new("42").unwrap(),
+            sender_id: RemoteId::new("9").unwrap(),
+            text: wall_e_core::MessageBody::new("[Voice message]").unwrap(),
+            timestamp_ms: 1_700_000_000_000,
+            outgoing: false,
+            kind: TelegramMessageKind::Voice,
+            media_name: None,
+            media: Some(wall_e_adapter_telegram::TelegramMedia {
+                file: Some(wall_e_adapter_telegram::TelegramMediaFile {
+                    file_id: 21,
+                    size_bytes: Some(12_345),
+                }),
+                duration_seconds: Some(7),
+                waveform: Some(vec![31, 0, 17, 5]),
+                ..Default::default()
+            }),
+            reply_to_message_id: None,
+        };
+        let payload = serde_json::to_value(telegram_client_message(message)).unwrap();
+        assert_eq!(payload["kind"], "voice");
+        assert_eq!(payload["media"]["file"]["file_id"], 21);
+        assert_eq!(payload["media"]["file"]["size_bytes"], 12_345);
+        assert_eq!(payload["media"]["duration_seconds"], 7);
+        assert_eq!(payload["media"]["waveform"], serde_json::json!([31, 0, 17, 5]));
+        assert_eq!(payload["media"]["has_caption"], false);
+        assert!(!payload.to_string().contains("path"));
     }
 
     #[test]

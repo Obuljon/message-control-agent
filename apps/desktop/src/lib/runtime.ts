@@ -119,7 +119,31 @@ export type TelegramClientChat = {
   unread_count: number;
 };
 
-export type TelegramMessageKind = "text" | "photo" | "document" | "unsupported";
+export type TelegramMessageKind =
+  | "text"
+  | "photo"
+  | "document"
+  | "voice"
+  | "audio"
+  | "video"
+  | "video_note"
+  | "animation"
+  | "sticker"
+  | "unsupported";
+
+/** Display-only media metadata from the Rust adapter; never a local path. */
+export type TelegramMedia = {
+  file: { file_id: number; size_bytes: number | null } | null;
+  width: number | null;
+  height: number | null;
+  duration_seconds: number | null;
+  mime_type: string | null;
+  title: string | null;
+  performer: string | null;
+  minithumbnail: { width: number; height: number; jpeg_base64: string } | null;
+  waveform: number[] | null;
+  has_caption: boolean;
+};
 
 export type TelegramClientMessage = {
   message_id: string;
@@ -130,6 +154,7 @@ export type TelegramClientMessage = {
   outgoing: boolean;
   kind: TelegramMessageKind;
   media_name: string | null;
+  media?: TelegramMedia | null;
   reply_to_message_id: string | null;
 };
 

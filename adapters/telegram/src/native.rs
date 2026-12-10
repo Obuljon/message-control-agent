@@ -27,8 +27,9 @@ use wall_e_core::value_objects::{DisplayName, MessageBody};
 
 use crate::{
     TelegramAccountInfo, TelegramAccountSettings, TelegramAuthState, TelegramAuthorizationSnapshot,
-    TelegramChat, TelegramConnectionState, TelegramMessage, TelegramMessageKind, TelegramTransport,
-    TelegramTransportError, TelegramUpdatePage,
+    TelegramChat, TelegramConnectionState, TelegramMedia, TelegramMediaFile, TelegramMessage,
+    TelegramMessageKind, TelegramMinithumbnail, TelegramTransport, TelegramTransportError,
+    TelegramUpdatePage,
 };
 
 const NATIVE_POLL_INTERVAL: Duration = Duration::from_millis(10);
@@ -1281,7 +1282,8 @@ fn telegram_message_from_update(
 }
 
 fn parse_telegram_message(message: &Value) -> Result<TelegramMessage, TelegramTransportError> {
-    let (kind, text, media_name) = parse_message_content(message.get("content"))?;
+    let ParsedContent { kind, text, media_name, media } =
+        parse_message_content(message.get("content"))?;
     let sender = message
         .pointer("/sender_id/user_id")
         .or_else(|| message.pointer("/sender_id/chat_id"))
@@ -1320,6 +1322,7 @@ fn parse_telegram_message(message: &Value) -> Result<TelegramMessage, TelegramTr
         outgoing: message.get("is_outgoing").and_then(Value::as_bool).unwrap_or(false),
         kind,
         media_name,
+        media,
         reply_to_message_id,
     })
 }
@@ -1336,48 +1339,185 @@ fn sanitize_message_text(text: &str) -> String {
         .collect()
 }
 
-fn parse_message_content(
-    content: Option<&Value>,
-) -> Result<(TelegramMessageKind, String, Option<String>), TelegramTransportError> {
+/// Upper bound on an inline thumbnail. TDLib's minithumbnails are well under
+/// 1 KiB; anything larger is not what TDLib documents and is dropped.
+const MAX_MINITHUMBNAIL_BYTES: usize = 16 * 1024;
+/// Upper bound on decoded voice-note waveform samples (Telegram sends ~100).
+const MAX_WAVEFORM_SAMPLES: usize = 256;
+
+struct ParsedContent {
+    kind: TelegramMessageKind,
+    text: String,
+    media_name: Option<String>,
+    media: Option<TelegramMedia>,
+}
+
+fn parse_message_content(content: Option<&Value>) -> Result<ParsedContent, TelegramTransportError> {
     let content = content.ok_or(TelegramTransportError::NativeProtocol)?;
     let content_type = content
         .get("@type")
         .and_then(Value::as_str)
         .ok_or(TelegramTransportError::NativeProtocol)?;
-    let caption = || {
-        content
-            .pointer("/caption/text")
-            .and_then(Value::as_str)
-            .filter(|value| !value.is_empty())
-            .map(sanitize_message_text)
-    };
-    let result = match content_type {
-        "messageText" => (
-            TelegramMessageKind::Text,
-            content
+    if content_type == "messageText" {
+        return Ok(ParsedContent {
+            kind: TelegramMessageKind::Text,
+            text: content
                 .pointer("/text/text")
                 .and_then(Value::as_str)
                 .map(sanitize_message_text)
                 .ok_or(TelegramTransportError::NativeProtocol)?,
-            None,
-        ),
-        "messagePhoto" => (
-            TelegramMessageKind::Photo,
-            caption().unwrap_or_else(|| "[Photo]".to_owned()),
-            Some("Photo".to_owned()),
-        ),
-        "messageDocument" => (
-            TelegramMessageKind::Document,
-            caption().unwrap_or_else(|| "[Document]".to_owned()),
-            content.pointer("/document/file_name").and_then(Value::as_str).map(ToOwned::to_owned),
-        ),
-        _ => (
-            TelegramMessageKind::Unsupported,
-            format!("[Unsupported Telegram message: {content_type}]"),
-            None,
-        ),
+            media_name: None,
+            media: None,
+        });
+    }
+    let caption = content
+        .pointer("/caption/text")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .map(sanitize_message_text);
+    let (kind, label, body_key, file_key) = match content_type {
+        "messagePhoto" => (TelegramMessageKind::Photo, "Photo", "photo", ""),
+        "messageVoiceNote" => (TelegramMessageKind::Voice, "Voice message", "voice_note", "voice"),
+        "messageAudio" => (TelegramMessageKind::Audio, "Audio", "audio", "audio"),
+        "messageVideo" => (TelegramMessageKind::Video, "Video", "video", "video"),
+        "messageVideoNote" => {
+            (TelegramMessageKind::VideoNote, "Video message", "video_note", "video")
+        }
+        "messageAnimation" => (TelegramMessageKind::Animation, "GIF", "animation", "animation"),
+        "messageSticker" => (TelegramMessageKind::Sticker, "Sticker", "sticker", "sticker"),
+        "messageDocument" => (TelegramMessageKind::Document, "Document", "document", "document"),
+        _ => {
+            return Ok(ParsedContent {
+                kind: TelegramMessageKind::Unsupported,
+                text: format!(
+                    "[Unsupported Telegram message: {}]",
+                    sanitize_message_text(content_type)
+                ),
+                media_name: None,
+                media: None,
+            });
+        }
     };
-    Ok(result)
+    let body = content.get(body_key);
+    let mut media = body.map(|body| parse_media(kind, body, file_key)).unwrap_or_default();
+    media.has_caption = caption.is_some();
+    let media_name = match kind {
+        TelegramMessageKind::Photo => Some("Photo".to_owned()),
+        TelegramMessageKind::Sticker => body
+            .and_then(|body| body.get("emoji"))
+            .and_then(Value::as_str)
+            .map(|emoji| format!("Sticker {}", sanitize_message_text(emoji))),
+        _ => body
+            .and_then(|body| body.get("file_name"))
+            .and_then(Value::as_str)
+            .filter(|name| !name.is_empty())
+            .map(sanitize_message_text),
+    };
+    Ok(ParsedContent {
+        kind,
+        text: caption.unwrap_or_else(|| format!("[{label}]")),
+        media_name,
+        media: Some(media),
+    })
+}
+
+fn parse_media(kind: TelegramMessageKind, body: &Value, file_key: &str) -> TelegramMedia {
+    let number = |value: &Value, key: &str| {
+        value.get(key).and_then(Value::as_u64).and_then(|value| u32::try_from(value).ok())
+    };
+    let text = |key: &str| {
+        body.get(key)
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+            .map(sanitize_message_text)
+    };
+    let mut media = TelegramMedia {
+        file: body.get(file_key).and_then(parse_media_file),
+        width: number(body, "width"),
+        height: number(body, "height"),
+        duration_seconds: number(body, "duration"),
+        mime_type: text("mime_type"),
+        minithumbnail: body
+            .get("minithumbnail")
+            .or_else(|| body.get("album_cover_minithumbnail"))
+            .and_then(parse_minithumbnail),
+        ..TelegramMedia::default()
+    };
+    match kind {
+        TelegramMessageKind::Photo => {
+            // The largest size is the full-size image fetched on open.
+            let largest = body.get("sizes").and_then(Value::as_array).and_then(|sizes| {
+                sizes.iter().max_by_key(|size| {
+                    u64::from(number(size, "width").unwrap_or(0))
+                        * u64::from(number(size, "height").unwrap_or(0))
+                })
+            });
+            if let Some(size) = largest {
+                media.file = size.get("photo").and_then(parse_media_file);
+                media.width = number(size, "width");
+                media.height = number(size, "height");
+            }
+        }
+        TelegramMessageKind::Voice | TelegramMessageKind::VideoNote => {
+            media.waveform = body.get("waveform").and_then(Value::as_str).and_then(decode_waveform);
+            if kind == TelegramMessageKind::VideoNote {
+                media.width = number(body, "length");
+                media.height = media.width;
+            }
+        }
+        TelegramMessageKind::Audio => {
+            media.title = text("title");
+            media.performer = text("performer");
+        }
+        _ => {}
+    }
+    media
+}
+
+fn parse_media_file(file: &Value) -> Option<TelegramMediaFile> {
+    let file_id = file.get("id").and_then(Value::as_i64).filter(|id| *id > 0)?;
+    let size = |key: &str| file.get(key).and_then(Value::as_u64).filter(|size| *size > 0);
+    Some(TelegramMediaFile { file_id, size_bytes: size("size").or_else(|| size("expected_size")) })
+}
+
+fn parse_minithumbnail(value: &Value) -> Option<TelegramMinithumbnail> {
+    let dimension = |key: &str| {
+        value
+            .get(key)
+            .and_then(Value::as_u64)
+            .and_then(|value| u32::try_from(value).ok())
+            .filter(|value| (1..=320).contains(value))
+    };
+    let data = value.get("data").and_then(Value::as_str)?;
+    if data.len() > MAX_MINITHUMBNAIL_BYTES.div_ceil(3) * 4 {
+        return None;
+    }
+    let bytes = STANDARD.decode(data).ok()?;
+    // Only a JPEG is rendered; the UI builds a data:image/jpeg URL from it.
+    if bytes.len() > MAX_MINITHUMBNAIL_BYTES || !bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        return None;
+    }
+    Some(TelegramMinithumbnail {
+        width: dimension("width")?,
+        height: dimension("height")?,
+        jpeg_base64: STANDARD.encode(bytes),
+    })
+}
+
+/// TDLib packs voice-note amplitudes as 5-bit values, least significant bit
+/// first. Returns at most `MAX_WAVEFORM_SAMPLES` samples in 0..=31.
+fn decode_waveform(data: &str) -> Option<Vec<u8>> {
+    let bytes = STANDARD.decode(data).ok()?;
+    let count = (bytes.len() * 8 / 5).min(MAX_WAVEFORM_SAMPLES);
+    let samples: Vec<u8> = (0..count)
+        .map(|index| {
+            let bit = index * 5;
+            let low = u16::from(bytes[bit / 8]);
+            let high = bytes.get(bit / 8 + 1).copied().map(u16::from).unwrap_or(0);
+            (((high << 8 | low) >> (bit % 8)) & 0x1F) as u8
+        })
+        .collect();
+    (!samples.is_empty()).then_some(samples)
 }
 
 fn parse_chat(value: &Value) -> Result<TelegramChat, TelegramTransportError> {
@@ -1648,6 +1788,160 @@ mod tests {
         assert_eq!(parsed.text.as_str(), "line one\nline two\tend");
         let parsed = parse_telegram_message(&message("bell\u{7}esc\u{1b}")).unwrap();
         assert_eq!(parsed.text.as_str(), "bell\u{FFFD}esc\u{FFFD}");
+    }
+
+    fn media_message(content: Value) -> Value {
+        json!({
+            "id": 8, "chat_id": 42, "date": 1_700_000_000, "is_outgoing": false,
+            "sender_id": { "@type": "messageSenderUser", "user_id": 9 },
+            "content": content,
+        })
+    }
+
+    // Synthetic JPEG header bytes (FF D8 FF E0 00 10); not a real image.
+    const SYNTHETIC_JPEG_BASE64: &str = "/9j/4AAQ";
+
+    #[test]
+    fn photo_carries_inline_thumbnail_and_largest_size() {
+        let parsed = parse_telegram_message(&media_message(json!({
+            "@type": "messagePhoto",
+            "caption": { "text": "" },
+            "photo": {
+                "minithumbnail": { "width": 40, "height": 30, "data": SYNTHETIC_JPEG_BASE64 },
+                "sizes": [
+                    { "type": "m", "width": 320, "height": 240,
+                      "photo": { "id": 11, "size": 9_000, "expected_size": 9_000 } },
+                    { "type": "y", "width": 1280, "height": 960,
+                      "photo": { "id": 12, "size": 0, "expected_size": 150_000 } },
+                    { "type": "s", "width": 90, "height": 68,
+                      "photo": { "id": 10, "size": 1_000 } }
+                ]
+            }
+        })))
+        .unwrap();
+        assert_eq!(parsed.kind, TelegramMessageKind::Photo);
+        assert_eq!(parsed.text.as_str(), "[Photo]");
+        let media = parsed.media.unwrap();
+        assert!(!media.has_caption);
+        assert_eq!(media.file, Some(TelegramMediaFile { file_id: 12, size_bytes: Some(150_000) }));
+        assert_eq!((media.width, media.height), (Some(1280), Some(960)));
+        assert_eq!(
+            media.minithumbnail,
+            Some(TelegramMinithumbnail {
+                width: 40,
+                height: 30,
+                jpeg_base64: SYNTHETIC_JPEG_BASE64.to_owned(),
+            })
+        );
+    }
+
+    #[test]
+    fn voice_note_carries_duration_size_and_decoded_waveform() {
+        // Samples [31, 0, 17, 5] packed LSB-first as 5-bit values.
+        let parsed = parse_telegram_message(&media_message(json!({
+            "@type": "messageVoiceNote",
+            "caption": { "text": "listen" },
+            "voice_note": {
+                "duration": 7, "waveform": "H8QC", "mime_type": "audio/ogg",
+                "voice": { "id": 21, "size": 12_345 }
+            }
+        })))
+        .unwrap();
+        assert_eq!(parsed.kind, TelegramMessageKind::Voice);
+        assert_eq!(parsed.text.as_str(), "listen");
+        let media = parsed.media.unwrap();
+        assert!(media.has_caption);
+        assert_eq!(media.duration_seconds, Some(7));
+        assert_eq!(media.mime_type.as_deref(), Some("audio/ogg"));
+        assert_eq!(media.file, Some(TelegramMediaFile { file_id: 21, size_bytes: Some(12_345) }));
+        assert_eq!(media.waveform, Some(vec![31, 0, 17, 5]));
+    }
+
+    #[test]
+    fn audio_video_sticker_and_document_map_to_labeled_metadata() {
+        let audio = parse_telegram_message(&media_message(json!({
+            "@type": "messageAudio",
+            "audio": { "duration": 200, "title": "Synthetic song", "performer": "Fixture band",
+                       "file_name": "song.mp3", "mime_type": "audio/mpeg",
+                       "audio": { "id": 31, "size": 4_000_000 } }
+        })))
+        .unwrap();
+        assert_eq!((audio.kind, audio.text.as_str()), (TelegramMessageKind::Audio, "[Audio]"));
+        assert_eq!(audio.media_name.as_deref(), Some("song.mp3"));
+        let media = audio.media.unwrap();
+        assert_eq!(media.title.as_deref(), Some("Synthetic song"));
+        assert_eq!(media.performer.as_deref(), Some("Fixture band"));
+        assert_eq!(media.duration_seconds, Some(200));
+
+        let video = parse_telegram_message(&media_message(json!({
+            "@type": "messageVideo",
+            "video": { "duration": 12, "width": 640, "height": 360,
+                       "video": { "id": 41, "size": 900_000 } }
+        })))
+        .unwrap();
+        assert_eq!((video.kind, video.text.as_str()), (TelegramMessageKind::Video, "[Video]"));
+        assert_eq!(video.media.unwrap().duration_seconds, Some(12));
+
+        let sticker = parse_telegram_message(&media_message(json!({
+            "@type": "messageSticker",
+            "sticker": { "emoji": "🙂", "width": 512, "height": 512,
+                         "sticker": { "id": 51, "size": 20_000 } }
+        })))
+        .unwrap();
+        assert_eq!(sticker.kind, TelegramMessageKind::Sticker);
+        assert_eq!(sticker.text.as_str(), "[Sticker]");
+        assert_eq!(sticker.media_name.as_deref(), Some("Sticker 🙂"));
+
+        let document = parse_telegram_message(&media_message(json!({
+            "@type": "messageDocument",
+            "caption": { "text": "report attached" },
+            "document": { "file_name": "report.pdf", "mime_type": "application/pdf",
+                          "document": { "id": 61, "size": 50_000 } }
+        })))
+        .unwrap();
+        assert_eq!(document.kind, TelegramMessageKind::Document);
+        assert_eq!(document.text.as_str(), "report attached");
+        assert_eq!(document.media_name.as_deref(), Some("report.pdf"));
+    }
+
+    #[test]
+    fn malformed_media_metadata_degrades_without_failing_the_message() {
+        // Oversized, non-JPEG and non-base64 thumbnails are dropped; a
+        // missing body or file still yields a labeled placeholder message.
+        let oversized = STANDARD.encode([0xFF_u8; MAX_MINITHUMBNAIL_BYTES + 1]);
+        for data in [oversized.as_str(), "AAAA", "not base64!"] {
+            let parsed = parse_telegram_message(&media_message(json!({
+                "@type": "messagePhoto",
+                "photo": { "minithumbnail": { "width": 40, "height": 30, "data": data },
+                           "sizes": "not-an-array" }
+            })))
+            .unwrap();
+            let media = parsed.media.unwrap();
+            assert_eq!(media.minithumbnail, None);
+            assert_eq!(media.file, None);
+        }
+        let parsed = parse_telegram_message(&media_message(json!({
+            "@type": "messageVoiceNote",
+            "voice_note": { "duration": -1, "waveform": 5, "voice": { "id": 0 } }
+        })))
+        .unwrap();
+        assert_eq!(parsed.text.as_str(), "[Voice message]");
+        assert_eq!(parsed.media.unwrap(), TelegramMedia::default());
+        let parsed =
+            parse_telegram_message(&media_message(json!({ "@type": "messageVideo" }))).unwrap();
+        assert_eq!(parsed.text.as_str(), "[Video]");
+        let parsed =
+            parse_telegram_message(&media_message(json!({ "@type": "messagePoll\u{1b}" })))
+                .unwrap();
+        assert_eq!(parsed.kind, TelegramMessageKind::Unsupported);
+    }
+
+    #[test]
+    fn waveform_decoding_is_bounded() {
+        let long = STANDARD.encode(vec![0xFF_u8; 4_096]);
+        assert_eq!(decode_waveform(&long).unwrap().len(), MAX_WAVEFORM_SAMPLES);
+        assert!(decode_waveform(&long).unwrap().iter().all(|sample| *sample == 31));
+        assert_eq!(decode_waveform(""), None);
     }
 
     #[test]

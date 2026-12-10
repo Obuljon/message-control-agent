@@ -47,6 +47,15 @@ import {
   writeSidebarCollapsed,
 } from "./lib/sidebarPreference";
 import { codeSegments } from "./lib/codeTokens";
+import {
+  fitWithin,
+  formatBytes,
+  formatDuration,
+  mediaPresentation,
+  minithumbnailSrc,
+  waveformBars,
+  type MediaPresentation,
+} from "./lib/telegramMedia";
 import QRCode from "qrcode";
 import {
   authorizationErrorMessage,
@@ -1052,6 +1061,8 @@ function MessageBubble({
   onDismiss: () => void;
 }) {
   const local = message.local_state;
+  const presentation = mediaPresentation(message);
+  const showText = presentation.type === "none" || presentation.showText;
   return (
     <article
       className={`message-bubble is-${variant}${local ? ` is-${local}` : ""}`}
@@ -1068,8 +1079,9 @@ function MessageBubble({
           {message.kind !== "text" ? ` · ${message.kind}` : ""}
         </small>
       )}
-      <p>{message.text}</p>
-      {message.media_name && <small>{message.media_name}</small>}
+      <MessageMedia presentation={presentation} mediaName={message.media_name} />
+      {showText && <p>{message.text}</p>}
+      {presentation.type === "none" && message.media_name && <small>{message.media_name}</small>}
       {local === "sending" && <small className="message-local-state">Sending…</small>}
       {local === "failed" && (
         <small className="message-local-state" data-status="error">
@@ -1085,6 +1097,73 @@ function MessageBubble({
         </button>
       )}
     </article>
+  );
+}
+
+/** Inline media for a chat bubble. Renders only metadata TDLib delivered with
+ * the message; nothing here downloads a file. */
+function MessageMedia({
+  presentation,
+  mediaName,
+}: {
+  presentation: MediaPresentation;
+  mediaName: string | null;
+}) {
+  if (presentation.type === "none") return null;
+  if (presentation.type === "placeholder") {
+    return <small className="message-media-placeholder">{presentation.label}</small>;
+  }
+  const { media } = presentation;
+  if (presentation.type === "photo") {
+    const size = fitWithin(media.width, media.height);
+    const src = minithumbnailSrc(media);
+    return (
+      <figure className="message-photo" style={{ width: size.width, height: size.height }}>
+        {src ? (
+          <img src={src} alt="Photo preview" draggable={false} />
+        ) : (
+          <span className="message-photo-empty" aria-hidden="true" />
+        )}
+        <figcaption>
+          Photo
+          {media.file?.size_bytes != null ? ` · ${formatBytes(media.file.size_bytes)}` : ""}
+        </figcaption>
+      </figure>
+    );
+  }
+  const bars = waveformBars(media.waveform);
+  const title = presentation.voice
+    ? "Voice message"
+    : [media.performer, media.title].filter(Boolean).join(" — ") || mediaName || "Audio";
+  return (
+    <div className="message-audio" role="group" aria-label={title}>
+      <button
+        className="message-audio-play"
+        disabled
+        aria-label="Play (media download is not enabled yet)"
+        title="Media download is not enabled yet"
+      >
+        <Play size={14} aria-hidden="true" />
+      </button>
+      <div className="message-audio-body">
+        {presentation.voice && bars.length > 0 ? (
+          <span className="message-audio-wave" aria-hidden="true">
+            {bars.map((height, index) => (
+              <i key={index} style={{ height: `${Math.round(height * 100)}%` }} />
+            ))}
+          </span>
+        ) : (
+          <>
+            {!presentation.voice && <span className="message-audio-title">{title}</span>}
+            <span className="message-audio-track" aria-hidden="true" />
+          </>
+        )}
+        <small className="mono">
+          {media.duration_seconds != null ? formatDuration(media.duration_seconds) : "--:--"}
+          {media.file?.size_bytes != null ? ` · ${formatBytes(media.file.size_bytes)}` : ""}
+        </small>
+      </div>
+    </div>
   );
 }
 

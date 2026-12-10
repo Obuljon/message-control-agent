@@ -141,7 +141,50 @@ pub enum TelegramMessageKind {
     Text,
     Photo,
     Document,
+    Voice,
+    Audio,
+    Video,
+    VideoNote,
+    Animation,
+    Sticker,
     Unsupported,
+}
+
+/// A TDLib file reference. Only the opaque, session-scoped file ID and sizes
+/// are carried; local paths stay inside the transport.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct TelegramMediaFile {
+    pub file_id: i64,
+    pub size_bytes: Option<u64>,
+}
+
+/// TDLib's inline thumbnail: a tiny JPEG (about 40px) delivered with the
+/// message itself, so it needs no file download.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct TelegramMinithumbnail {
+    pub width: u32,
+    pub height: u32,
+    pub jpeg_base64: String,
+}
+
+/// Typed, untrusted media metadata. Every field is optional: a malformed or
+/// unexpected media payload degrades to a labeled placeholder and never fails
+/// the message or its history page.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct TelegramMedia {
+    pub file: Option<TelegramMediaFile>,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    pub duration_seconds: Option<u32>,
+    pub mime_type: Option<String>,
+    pub title: Option<String>,
+    pub performer: Option<String>,
+    pub minithumbnail: Option<TelegramMinithumbnail>,
+    /// Voice-note amplitude samples in 0..=31, decoded from TDLib's packed
+    /// 5-bit waveform.
+    pub waveform: Option<Vec<u8>>,
+    /// Whether `text` is the sender's caption rather than a placeholder.
+    pub has_caption: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -154,6 +197,7 @@ pub struct TelegramMessage {
     pub outgoing: bool,
     pub kind: TelegramMessageKind,
     pub media_name: Option<String>,
+    pub media: Option<TelegramMedia>,
     pub reply_to_message_id: Option<RemoteId>,
 }
 
@@ -1093,6 +1137,7 @@ mod tests {
                 outgoing: false,
                 kind: TelegramMessageKind::Text,
                 media_name: None,
+                media: None,
                 reply_to_message_id: None,
             }],
             cursor: Some("cursor-7".to_owned()),
@@ -1128,6 +1173,7 @@ mod tests {
                 outgoing: false,
                 kind: TelegramMessageKind::Text,
                 media_name: None,
+                media: None,
                 reply_to_message_id: None,
             }],
             cursor: None,
