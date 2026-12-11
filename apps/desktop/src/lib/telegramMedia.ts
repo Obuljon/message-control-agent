@@ -4,6 +4,7 @@ export type MediaPresentation =
   | { type: "none" }
   | { type: "photo"; media: TelegramMedia; showText: boolean }
   | { type: "audio"; media: TelegramMedia; voice: boolean; showText: boolean }
+  | { type: "document"; media: TelegramMedia; name: string; showText: boolean }
   | { type: "placeholder"; label: string; showText: boolean };
 
 const PLACEHOLDER_LABELS: Partial<Record<TelegramClientMessage["kind"], string>> = {
@@ -28,6 +29,9 @@ export function mediaPresentation(message: TelegramClientMessage): MediaPresenta
   if (message.kind === "photo") return { type: "photo", media, showText };
   if (message.kind === "voice" || message.kind === "audio") {
     return { type: "audio", media, voice: message.kind === "voice", showText };
+  }
+  if (message.kind === "document" && media.file) {
+    return { type: "document", media, name: message.media_name ?? "Document", showText };
   }
   const base = message.media_name ?? PLACEHOLDER_LABELS[message.kind] ?? "Attachment";
   const details = [
@@ -87,4 +91,19 @@ export function fitWithin(
   if (!width || !height) return { width: maxWidth, height: Math.round(maxWidth * 0.75) };
   const scale = Math.min(maxWidth / width, maxHeight / height, 1);
   return { width: Math.round(width * scale), height: Math.round(height * scale) };
+}
+
+/** Blob type for downloaded media. Photos are sniffed by the webview; audio
+ * keeps the type TDLib declared when it is an audio type. */
+export function mediaBlobType(kind: "photo" | "voice" | "audio", mimeType: string | null): string {
+  if (kind === "photo") return "image/jpeg";
+  const declared = mimeType?.trim().toLowerCase() ?? "";
+  if (/^audio\/[a-z0-9.+-]{1,48}$/.test(declared)) return declared;
+  return kind === "voice" ? "audio/ogg" : "audio/mpeg";
+}
+
+/** 0..1 playback position, guarding against unknown or zero durations. */
+export function playbackProgress(currentTime: number, duration: number): number {
+  if (!Number.isFinite(duration) || duration <= 0 || !Number.isFinite(currentTime)) return 0;
+  return Math.min(1, Math.max(0, currentTime / duration));
 }

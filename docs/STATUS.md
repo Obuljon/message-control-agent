@@ -111,6 +111,48 @@ Acceptance verification:
 | Tauri debug build | PASS |
 | `bun run tauri dev` startup | PARTIAL — desktop process remained alive until bounded timeout with no panic, port error or secret-pattern output; GUI interaction was unavailable |
 
+## Window fits small screens; transparent app icon (2026-12-12)
+
+Owner report: on a 1280x720 screen the UI was taller than the screen and
+showed a scrollbar on the right. The tray and dock icon showed a dark square.
+
+- Cause: the configured window is 1100x760. GNOME's usable area on that
+  screen is 1280x693, and the title bar adds about 37px. The window-state
+  plugin can also restore an oversized size.
+- Fix: at startup, `fit_window_to_work_area` shrinks the main window to the
+  monitor's work area and centers it.
+  - On Wayland the work area equals the full monitor (panels are not
+    reported) and `outer_size` is 0 during setup. In that case it reserves
+    48px for panels and 40px for the title bar.
+  - If no monitor is known yet, it falls back to the primary monitor.
+  - Test: `window_is_shrunk_to_fit_a_small_screen_work_area`.
+- Verified on a real start (isolated profile, debug resize log): 1100x760 was
+  fitted to 1100x632, then GNOME maximized it to 1280x693, the work area.
+- At 1280x656 content size (headless Chrome, stubbed IPC, every page), the
+  document no longer overflows (656/656). Only page bodies and the chat panes
+  scroll internally.
+- Icon: `public/icon.svg` no longer draws a background square, and the
+  bubble is enlarged.
+  - Regenerated with `bunx tauri icon public/icon.svg -o src-tauri/icons`.
+    PNG corners are now alpha 0. `public/favicon.ico` was regenerated too.
+  - The Linux desktop entry installs the new icon on the next start. GNOME
+    may need the icon cache refreshed or a re-login.
+- Noted, not caused by this change: two `Gtk-CRITICAL
+  gtk_widget_get_scale_factor` lines appear right after setup with or without
+  the fit, likely from tray creation.
+- In an isolated `dbus-run-session`, setup starts only after a ~25s
+  `org.freedesktop.portal.Desktop` activation timeout. Smoke tests there must
+  run longer than 30s.
+
+| Command | Result |
+|---|---|
+| `cargo fmt --all --check` | exit 0 |
+| `cargo clippy --workspace --all-targets --locked -- -D warnings` | exit 0 |
+| `cargo test --workspace --locked --quiet` | 175 passed, 2 ignored |
+| `cargo test -p wall-e-desktop --locked` | 50 passed |
+| `bun run build`, `scripts/check-no-secrets.sh` | exit 0 |
+| Startup smoke test: `dbus-run-session`, sign-in gate off, scratch `XDG_*`, `timeout 60 target/debug/wall-e-desktop` | exit 124 (alive), no panic; installed icon is transparent |
+
 ## Telegram media display: metadata slice (2026-12-11)
 
 This is a scope change. The MVP excluded media. See ADR-0025, which is
@@ -1355,3 +1397,142 @@ Verification:
 | Tauri debug build | PASS |
 | Secret guard and diff check | PASS |
 | Owner desktop TDLib initialization evidence | PENDING — requires new binary run |
+
+## Desktop UI localization (en / uz / ru)
+
+The desktop presentation layer now supports English, Uzbek (Latin) and
+Russian. Localization is presentation-only and adds no dependency:
+
+- `apps/desktop/src/lib/i18n/` holds a typed catalog keyed by the English
+  source text (`messages.ts`), pure helpers (`translate.ts`), and a React
+  provider/hook (`I18nProvider`, `useI18n`). Missing Uzbek or Russian entries
+  fail the type check; placeholder consistency is covered by tests.
+- The language preference is stored locally under `walle-language`; when no
+  preference exists the system language is used, falling back to English.
+  `document.documentElement.lang` follows the selection.
+- A compact EN/UZ/RU switch is in the top bar and a language section is on the
+  Settings page.
+- Status colours are still computed from raw English runtime values; only the
+  displayed text is translated. Backend-generated messages (for example
+  `RuntimeStatus.message`) and brand/technical names remain unchanged.
+- Dates in task schedules and history use the selected locale.
+
+| Check | Result |
+|---|---|
+| `bun run lint` | PASS |
+| `tsc -p tsconfig.app.json --noEmit` | PASS |
+| `bun run test` | PASS — 82 frontend tests (12 new i18n tests) |
+| `bun run build` | PASS |
+| Browser preview render in `ru` and `uz` | PASS — no page errors; no untranslated UI copy beyond brand names |
+| Rust/Tauri checks and desktop startup smoke | NOT RUN — frontend-only change; owner desktop smoke pending |
+
+## Telegram photo, audio and document download (ADR-0025 download slice)
+
+Photos now display in chats, voice notes and audio play, and documents can be
+saved through a native save dialog. Video kinds remain placeholders.
+
+- Adapter: `get_message` and `download_file` on the transport trait;
+  `plan_media_download` / `download_planned_media` enforce kind, size and
+  content-type rules. Native TDLib downloads asynchronously, polls `getFile`,
+  reads with `readFilePart` and always deletes TDLib's unencrypted copy.
+- Storage: migration `0003_message_media.sql`; encrypted LRU cache capped at
+  512 MiB, removed with its account or chat.
+- Desktop: `get_telegram_message_media` (binary IPC response) and
+  `save_telegram_document` (native dialog via `tauri-plugin-dialog`). CSP
+  allows `blob:` for images and media.
+- UI: photos load when scrolled into view and open full size; audio player
+  with waveform progress and seeking; document card with save action.
+
+| Check | Result |
+|---|---|
+| `cargo fmt --all -- --check` | PASS |
+| `cargo clippy --workspace --all-targets -- -D warnings` | PASS |
+| `cargo test --workspace` | PASS — new adapter, native, storage and desktop tests included |
+| `bun run lint` / typecheck / `bun run test` / `bun run build` | PASS — 89 frontend tests |
+| Browser preview with stubbed IPC (photo, voice, document, viewer) | PASS — no page errors |
+| Live TDLib download against a real account | NOT RUN — requires owner desktop test |
+| Desktop startup smoke after IPC change | PENDING — owner must run `bun run tauri dev` |
+| Ogg/Opus playback in WebKitGTK | UNVERIFIED — needs GStreamer Opus plugins |
+
+## Telegram chat profile photos
+
+Chat list and header avatars now show profile photos: the inline
+minithumbnail first, then the small photo downloaded through
+`get_telegram_chat_photo` and cached in the encrypted `chat_photos` table
+(migration `0004`). Chats without a photo keep their initial.
+
+| Check | Result |
+|---|---|
+| `cargo fmt --all -- --check` / `cargo clippy --workspace --all-targets -- -D warnings` | PASS |
+| `cargo test --workspace` | PASS — chat photo parser, download and cache tests included |
+| `bun run lint` / typecheck / `bun run test` / `bun run build` | PASS — 89 frontend tests |
+| Browser preview with stubbed IPC (photo, no photo, failed photo) | PASS |
+| Live TDLib check with a real account | PENDING — owner desktop test |
+
+## AI connections and Telegram AI access (ADR-0026)
+
+The AI Models page now manages any number of AI connections from a catalog
+of 18 providers (free tiers, trial credits, paid APIs, local Ollama and custom
+OpenAI-compatible endpoints). Keys stay in the OS vault per connection;
+enabled connections form a fallback chain used by the playground, scheduled
+AI prompts and Telegram reply suggestions. Telegram AI access is off by
+default, enabled by the owner globally and per chat, and used only when the
+owner asks for a reply suggestion; drafts are never sent automatically.
+
+| Check | Result |
+|---|---|
+| `cargo fmt --all -- --check` / `cargo clippy --workspace --all-targets -- -D warnings` | PASS |
+| `cargo test --workspace` | PASS — catalog, fallback, model-list parsing, connection store and reply-context tests included |
+| `bun run lint` / typecheck / `bun run test` / `bun run build` | PASS — 93 frontend tests |
+| Browser preview with stubbed IPC (provider list, add form, list/fallback, playground, chat suggestion) | PASS |
+| Live provider requests with real keys | NOT RUN — owner desktop test |
+| Desktop startup smoke | PENDING — owner must run `bun run tauri dev` |
+
+## Telegram automatic replies (ADR-0027)
+
+Chats have an AI mode (Off / Suggest / Auto). In Auto mode (one-to-one chats
+only) AI replies on the owner's behalf after a quiet period, when Telegram AI
+access, automatic replies and the runtime automation gate all allow it, within
+rate limits. Replies are skipped if the owner already answered, are marked
+with "WALL-E:" by default, and every attempt is logged on the AI Models page.
+
+| Check | Result |
+|---|---|
+| `cargo fmt` / `cargo clippy --workspace --all-targets -- -D warnings` | PASS |
+| `cargo test --workspace` | PASS — rate limit, reply text and switch-combination tests included |
+| `bun run lint` / typecheck / `bun run test` / `bun run build` | PASS — 94 frontend tests |
+| Browser preview with stubbed IPC (settings panel, log, chat mode control) | PASS |
+| Live automatic reply with a real account | NOT RUN — owner desktop test |
+
+## Owner decisions (ADR-0028)
+
+In Auto chats the AI now returns a plan: reply, or ask the owner. When the
+owner's decision is needed, WALL-E notifies up to two owner accounts
+(`me` / `@username` / user ID) with a `#D<n>` code, optionally tells the other
+person it will answer later, reminds once, and applies the first answer from
+a target chat or the app by having AI write and send the reply.
+
+| Check | Result |
+|---|---|
+| `cargo fmt` / `cargo clippy --workspace --all-targets -- -D warnings` | PASS |
+| `cargo test --workspace` | PASS — plan parsing, answer matching, option picking, notification text, limits and settings validation |
+| `bun run lint` / typecheck / `bun run test` / `bun run build` | PASS — 97 frontend tests |
+| Browser preview with stubbed IPC (settings, open/answered decisions, answer from app) | PASS |
+| Live notification and answer through real Telegram accounts | NOT RUN — owner desktop test |
+
+## Window fit, logo and Linux dock icon
+
+The desktop shell is exactly one window tall (no outer scrollbar; pages and
+chat panes scroll inside). The WALL-E logo replaces the "W" mark, all bundle
+icons were regenerated from `learning/logo`, and the tray icon now uses it.
+On Linux, start-up writes a per-user `wall-e-desktop.desktop` entry and icon
+under `$XDG_DATA_HOME` so GNOME's dash shows the logo (debug builds:
+`NoDisplay=true`, icon matching only).
+
+| Check | Result |
+|---|---|
+| `cargo fmt` / `cargo clippy -p wall-e-desktop --all-targets -- -D warnings` | PASS |
+| `cargo test -p wall-e-desktop` | PASS — desktop entry quoting/writing tests included |
+| `bun run lint` / `bun run test` / `bun run build` | PASS — 97 frontend tests |
+| Browser preview: no outer scroll at 1280×656/620, sidebar toggle clickable | PASS |
+| Dash/tray icon on the owner's GNOME desktop | NOT RUN — owner desktop test |

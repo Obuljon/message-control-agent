@@ -4,8 +4,10 @@ import {
   fitWithin,
   formatBytes,
   formatDuration,
+  mediaBlobType,
   mediaPresentation,
   minithumbnailSrc,
+  playbackProgress,
   waveformBars,
 } from "./telegramMedia";
 
@@ -102,5 +104,39 @@ describe("waveformBars", () => {
     const bars = waveformBars([40, -3, 15], 3);
     expect(bars).toEqual([1, 0.1, 15 / 31]);
     expect(waveformBars(Array(100).fill(31), 40)).toHaveLength(40);
+  });
+});
+
+describe("documents", () => {
+  it("presents downloadable documents with their name", () => {
+    expect(mediaPresentation(message("document", { media_name: "report.pdf" }))).toMatchObject({
+      type: "document",
+      name: "report.pdf",
+    });
+    expect(mediaPresentation(message("document"))).toMatchObject({ type: "document", name: "Document" });
+    expect(mediaPresentation(message("document", { media: media({ file: null }) }))).toMatchObject({
+      type: "placeholder",
+    });
+  });
+});
+
+describe("mediaBlobType", () => {
+  it("keeps declared audio types and falls back safely", () => {
+    expect(mediaBlobType("photo", "text/html")).toBe("image/jpeg");
+    expect(mediaBlobType("voice", "audio/ogg")).toBe("audio/ogg");
+    expect(mediaBlobType("audio", "AUDIO/MPEG")).toBe("audio/mpeg");
+    expect(mediaBlobType("voice", "text/html")).toBe("audio/ogg");
+    expect(mediaBlobType("audio", null)).toBe("audio/mpeg");
+    expect(mediaBlobType("audio", "audio/<script>")).toBe("audio/mpeg");
+  });
+});
+
+describe("playbackProgress", () => {
+  it("is bounded and tolerates unknown durations", () => {
+    expect(playbackProgress(5, 10)).toBe(0.5);
+    expect(playbackProgress(20, 10)).toBe(1);
+    expect(playbackProgress(5, 0)).toBe(0);
+    expect(playbackProgress(5, Number.NaN)).toBe(0);
+    expect(playbackProgress(5, Number.POSITIVE_INFINITY)).toBe(0);
   });
 });

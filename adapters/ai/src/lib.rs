@@ -18,12 +18,17 @@ use thiserror::Error;
 use tokio_util::sync::CancellationToken;
 use wall_e_core::{CredentialError, CredentialKey, CredentialStore, ProviderId, SecretValue};
 
+mod catalog;
+pub use catalog::{PROVIDER_PRESETS, PricingTier, ProviderPreset, provider_preset};
+
 const DEFAULT_OLLAMA_ENDPOINT: &str = "http://127.0.0.1:11434";
 const MAX_PROMPT_CHARS: usize = 64_000;
 const MAX_RESPONSE_BYTES: usize = 1_048_576;
 const MAX_RESPONSE_CHARS: usize = 64_000;
 const MAX_MODEL_CHARS: usize = 128;
 const MAX_ENDPOINT_CHARS: usize = 2_048;
+const MAX_MESSAGES: usize = 200;
+const MAX_LISTED_MODELS: usize = 1_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -66,12 +71,38 @@ impl Default for AiProviderSettings {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AiProviderConfig {
+    /// Scopes the API key in the credential vault. Each saved connection has
+    /// its own identifier, so one provider can hold several keys.
     pub provider_id: ProviderId,
     pub provider: ProviderKind,
     pub endpoint: String,
     pub model: String,
     pub enabled: bool,
     pub timeout: Duration,
+    /// Absolute model-list URL when it differs from `{endpoint}/models`.
+    pub models_url: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AiRole {
+    System,
+    User,
+    Assistant,
+}
+
+/// One chat message sent to a provider. Content is untrusted when it comes
+/// from a messenger; the provider output is only ever shown as a draft.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AiMessage {
+    pub role: AiRole,
+    pub content: String,
+}
+
+impl AiMessage {
+    pub fn new(role: AiRole, content: impl Into<String>) -> Self {
+        Self { role, content: content.into() }
+    }
 }
 
 impl AiProviderConfig {
@@ -89,6 +120,9 @@ impl AiProviderConfig {
             || self.endpoint.chars().any(char::is_control)
         {
             return Err(AiProviderError::InvalidConfig("endpoint is invalid"));
+        }
+        if let Some(models_url) = &self.models_url {
+            validated_base_url(self.provider, models_url)?;
         }
         match self.provider {
             ProviderKind::Mock => Ok(()),
@@ -157,9 +191,16 @@ pub trait AiProvider: Send + Sync {
         &self,
         config: &AiProviderConfig,
         api_key: Option<&SecretValue>,
-        prompt: &str,
+        messages: &[AiMessage],
         cancellation: &CancellationToken,
     ) -> Result<AiResponse, AiProviderError>;
+
+    async fn list_models(
+        &self,
+        config: &AiProviderConfig,
+        api_key: Option<&SecretValue>,
+        cancellation: &CancellationToken,
+    ) -> Result<Vec<String>, AiProviderError>;
 }
 
 #[derive(Clone)]
@@ -249,16 +290,16 @@ impl AiProvider for HttpProvider {
         &self,
         config: &AiProviderConfig,
         api_key: Option<&SecretValue>,
-        prompt: &str,
+        messages: &[AiMessage],
         cancellation: &CancellationToken,
     ) -> Result<AiResponse, AiProviderError> {
         config.validate()?;
-        validate_prompt(prompt)?;
+        validate_messages(messages)?;
         let request = match self.kind {
             ProviderKind::OpenAiCompatible => {
                 let body = json!({
                     "model": config.model,
-                    "messages": [{"role": "user", "content": prompt}],
+                    "messages": messages,
                     "stream": false,
                 });
                 self.authenticated(
@@ -270,7 +311,7 @@ impl AiProvider for HttpProvider {
             ProviderKind::Ollama => {
                 let body = json!({
                     "model": config.model,
-                    "messages": [{"role": "user", "content": prompt}],
+                    "messages": messages,
                     "stream": false,
                 });
                 self.authenticated(self.client.post(self.url(config, "/api/chat")?), api_key)
@@ -295,6 +336,58 @@ impl AiProvider for HttpProvider {
         }
         Ok(AiResponse { provider: self.kind, model: config.model.clone(), text })
     }
+
+    async fn list_models(
+        &self,
+        config: &AiProviderConfig,
+        api_key: Option<&SecretValue>,
+        cancellation: &CancellationToken,
+    ) -> Result<Vec<String>, AiProviderError> {
+        config.validate()?;
+        let url = match (&config.models_url, self.kind) {
+            (Some(url), _) => validated_base_url(self.kind, url)?,
+            (None, ProviderKind::Ollama) => self.url(config, "/api/tags")?,
+            (None, ProviderKind::OpenAiCompatible) => self.url(config, "/models")?,
+            (None, ProviderKind::Mock) => return Ok(vec!["synthetic-demo".to_owned()]),
+        };
+        let request = self.authenticated(self.client.get(url), api_key);
+        let response = self.send(request, config, cancellation).await?;
+        ensure_success(&response)?;
+        let body = Self::json_response(response).await?;
+        Ok(parse_model_list(&body))
+    }
+}
+
+/// Reads model IDs from the shapes providers return: OpenAI `{data:[{id}]}`,
+/// a bare array (GitHub Models catalog) or Ollama `{models:[{name}]}`.
+/// Entries that are not short printable strings are skipped.
+pub fn parse_model_list(body: &Value) -> Vec<String> {
+    let entries = body
+        .get("data")
+        .and_then(Value::as_array)
+        .or_else(|| body.get("models").and_then(Value::as_array))
+        .or_else(|| body.as_array());
+    let mut models: Vec<String> = entries
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| {
+            entry
+                .get("id")
+                .or_else(|| entry.get("name"))
+                .or_else(|| entry.get("model"))
+                .and_then(Value::as_str)
+        })
+        .map(|id| id.trim().trim_start_matches("models/").to_owned())
+        .filter(|id| {
+            !id.is_empty()
+                && id.chars().count() <= MAX_MODEL_CHARS
+                && !id.chars().any(char::is_control)
+        })
+        .take(MAX_LISTED_MODELS)
+        .collect();
+    models.sort();
+    models.dedup();
+    models
 }
 
 struct MockProvider;
@@ -322,20 +415,56 @@ impl AiProvider for MockProvider {
         &self,
         config: &AiProviderConfig,
         _api_key: Option<&SecretValue>,
-        prompt: &str,
+        messages: &[AiMessage],
         cancellation: &CancellationToken,
     ) -> Result<AiResponse, AiProviderError> {
         config.validate()?;
-        validate_prompt(prompt)?;
+        validate_messages(messages)?;
         if cancellation.is_cancelled() {
             return Err(AiProviderError::Cancelled);
         }
+        let last = messages.last().map(|message| message.content.as_str()).unwrap_or_default();
         Ok(AiResponse {
             provider: ProviderKind::Mock,
             model: config.model.clone(),
-            text: format!("Synthetic mock response: {prompt}"),
+            text: format!("Synthetic mock response: {last}"),
         })
     }
+
+    async fn list_models(
+        &self,
+        _config: &AiProviderConfig,
+        _api_key: Option<&SecretValue>,
+        _cancellation: &CancellationToken,
+    ) -> Result<Vec<String>, AiProviderError> {
+        Ok(vec!["synthetic-demo".to_owned()])
+    }
+}
+
+/// Result of a request that may have tried several connections in order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FallbackResponse {
+    pub response: AiResponse,
+    /// Index into the configs slice of the connection that answered.
+    pub index: usize,
+    /// Connections skipped before it, with the reason each failed.
+    pub skipped: Vec<(usize, AiProviderError)>,
+}
+
+/// Whether a failure on one connection should move on to the next one.
+/// Cancellation and invalid input stop immediately.
+pub fn should_fall_back(error: &AiProviderError) -> bool {
+    matches!(
+        error,
+        AiProviderError::RateLimited { .. }
+            | AiProviderError::Unavailable
+            | AiProviderError::Timeout
+            | AiProviderError::Network
+            | AiProviderError::Unauthorized
+            | AiProviderError::CredentialRequired
+            | AiProviderError::InvalidResponse
+            | AiProviderError::Disabled
+    )
 }
 
 pub struct AiProviderEngine<S> {
@@ -362,6 +491,12 @@ where
         );
         providers.insert(ProviderKind::Ollama, Arc::new(HttpProvider::new(ProviderKind::Ollama)));
         Self { credentials, providers }
+    }
+
+    #[cfg(test)]
+    fn with_provider(mut self, provider: Arc<dyn AiProvider>) -> Self {
+        self.providers.insert(provider.kind(), provider);
+        self
     }
 
     pub fn credential_key(
@@ -447,7 +582,69 @@ where
         prompt: &str,
         cancellation: &CancellationToken,
     ) -> Result<AiResponse, AiProviderError> {
+        validate_prompt(prompt)?;
+        self.complete_chat(config, &[AiMessage::new(AiRole::User, prompt)], cancellation).await
+    }
+
+    /// Lists model IDs. `api_key` overrides the stored key, which lets the UI
+    /// load models before a new connection is saved.
+    pub async fn list_models(
+        &self,
+        config: &AiProviderConfig,
+        api_key: Option<&SecretValue>,
+        cancellation: &CancellationToken,
+    ) -> Result<Vec<String>, AiProviderError> {
         config.validate()?;
+        let provider = self
+            .providers
+            .get(&config.provider)
+            .cloned()
+            .ok_or(AiProviderError::InvalidConfig("provider is unsupported"))?;
+        let stored;
+        let key = match api_key {
+            Some(key) => Some(key),
+            None => {
+                stored = self.load_credential(config)?;
+                stored.as_ref()
+            }
+        };
+        provider.list_models(config, key, cancellation).await
+    }
+
+    /// Tries each enabled connection in order and returns the first answer.
+    /// Rate limits, outages and key errors move on to the next connection.
+    pub async fn complete_with_fallback(
+        &self,
+        configs: &[AiProviderConfig],
+        messages: &[AiMessage],
+        cancellation: &CancellationToken,
+    ) -> Result<FallbackResponse, AiProviderError> {
+        let mut skipped = Vec::new();
+        let mut last_error = AiProviderError::Disabled;
+        for (index, config) in configs.iter().enumerate() {
+            if !config.enabled {
+                continue;
+            }
+            match self.complete_chat(config, messages, cancellation).await {
+                Ok(response) => return Ok(FallbackResponse { response, index, skipped }),
+                Err(error) if should_fall_back(&error) => {
+                    last_error = error.clone();
+                    skipped.push((index, error));
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        Err(last_error)
+    }
+
+    pub async fn complete_chat(
+        &self,
+        config: &AiProviderConfig,
+        messages: &[AiMessage],
+        cancellation: &CancellationToken,
+    ) -> Result<AiResponse, AiProviderError> {
+        config.validate()?;
+        validate_messages(messages)?;
         if !config.enabled {
             return Err(AiProviderError::Disabled);
         }
@@ -460,7 +657,7 @@ where
             .cloned()
             .ok_or(AiProviderError::InvalidConfig("provider is unsupported"))?;
         let credential = self.load_credential(config)?;
-        provider.complete(config, credential.as_ref(), prompt, cancellation).await
+        provider.complete(config, credential.as_ref(), messages, cancellation).await
     }
 
     fn load_credential(
@@ -479,6 +676,20 @@ where
             Err(_) => Err(AiProviderError::InvalidResponse),
         }
     }
+}
+
+fn validate_messages(messages: &[AiMessage]) -> Result<(), AiProviderError> {
+    if messages.is_empty() || messages.len() > MAX_MESSAGES {
+        return Err(AiProviderError::InvalidConfig("messages are invalid"));
+    }
+    let total: usize = messages.iter().map(|message| message.content.chars().count()).sum();
+    if total > MAX_PROMPT_CHARS
+        || messages.iter().any(|message| message.content.contains('\0'))
+        || messages.iter().all(|message| message.content.trim().is_empty())
+    {
+        return Err(AiProviderError::InvalidConfig("prompt is invalid"));
+    }
+    Ok(())
 }
 
 fn validate_prompt(prompt: &str) -> Result<(), AiProviderError> {
@@ -581,6 +792,7 @@ mod tests {
             model: "synthetic-model".to_owned(),
             enabled: true,
             timeout: Duration::from_secs(5),
+            models_url: None,
         }
     }
 
@@ -641,5 +853,166 @@ mod tests {
             AiProviderEngine::<MockCredentialStore>::credential_key(&id, ProviderKind::Ollama)
                 .unwrap();
         assert_ne!(openai, ollama);
+    }
+
+    struct ScriptedProvider;
+
+    #[async_trait]
+    impl AiProvider for ScriptedProvider {
+        fn kind(&self) -> ProviderKind {
+            ProviderKind::Ollama
+        }
+
+        async fn test_connection(
+            &self,
+            _config: &AiProviderConfig,
+            _api_key: Option<&SecretValue>,
+            _cancellation: &CancellationToken,
+        ) -> Result<(), AiProviderError> {
+            Ok(())
+        }
+
+        async fn complete(
+            &self,
+            config: &AiProviderConfig,
+            _api_key: Option<&SecretValue>,
+            _messages: &[AiMessage],
+            _cancellation: &CancellationToken,
+        ) -> Result<AiResponse, AiProviderError> {
+            match config.model.as_str() {
+                "limited" => Err(AiProviderError::RateLimited { retry_after_seconds: Some(5) }),
+                "bad-key" => Err(AiProviderError::Unauthorized),
+                "bad-input" => Err(AiProviderError::InvalidConfig("prompt is invalid")),
+                model => Ok(AiResponse {
+                    provider: ProviderKind::Ollama,
+                    model: model.to_owned(),
+                    text: "ok".to_owned(),
+                }),
+            }
+        }
+
+        async fn list_models(
+            &self,
+            _config: &AiProviderConfig,
+            _api_key: Option<&SecretValue>,
+            _cancellation: &CancellationToken,
+        ) -> Result<Vec<String>, AiProviderError> {
+            Ok(vec![])
+        }
+    }
+
+    fn scripted(model: &str) -> AiProviderConfig {
+        AiProviderConfig { model: model.to_owned(), ..config(ProviderKind::Ollama) }
+    }
+
+    #[tokio::test]
+    async fn fallback_skips_rate_limited_and_rejected_keys_in_order() {
+        let engine = AiProviderEngine::new(Arc::new(MockCredentialStore::new()))
+            .with_provider(Arc::new(ScriptedProvider));
+        let mut disabled = scripted("disabled-but-fine");
+        disabled.enabled = false;
+        let configs = [scripted("limited"), disabled, scripted("bad-key"), scripted("good")];
+        let messages = [AiMessage::new(AiRole::User, "hello")];
+        let result = engine
+            .complete_with_fallback(&configs, &messages, &CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(result.index, 3);
+        assert_eq!(result.response.model, "good");
+        assert_eq!(
+            result.skipped,
+            vec![
+                (0, AiProviderError::RateLimited { retry_after_seconds: Some(5) }),
+                (2, AiProviderError::Unauthorized)
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn fallback_stops_on_invalid_input_and_reports_the_last_failure() {
+        let engine = AiProviderEngine::new(Arc::new(MockCredentialStore::new()))
+            .with_provider(Arc::new(ScriptedProvider));
+        let messages = [AiMessage::new(AiRole::User, "hello")];
+        assert_eq!(
+            engine
+                .complete_with_fallback(
+                    &[scripted("bad-input"), scripted("good")],
+                    &messages,
+                    &CancellationToken::new()
+                )
+                .await,
+            Err(AiProviderError::InvalidConfig("prompt is invalid"))
+        );
+        assert_eq!(
+            engine
+                .complete_with_fallback(
+                    &[scripted("limited")],
+                    &messages,
+                    &CancellationToken::new()
+                )
+                .await,
+            Err(AiProviderError::RateLimited { retry_after_seconds: Some(5) })
+        );
+        assert_eq!(
+            engine.complete_with_fallback(&[], &messages, &CancellationToken::new()).await,
+            Err(AiProviderError::Disabled)
+        );
+    }
+
+    #[test]
+    fn model_lists_are_parsed_from_every_provider_shape() {
+        assert_eq!(
+            parse_model_list(&json!({"data": [{"id": "b"}, {"id": "a"}, {"id": "a"}]})),
+            vec!["a", "b"]
+        );
+        assert_eq!(
+            parse_model_list(&json!([{"id": "openai/gpt-4.1"}, {"name": "x"}])),
+            vec!["openai/gpt-4.1", "x"]
+        );
+        assert_eq!(
+            parse_model_list(&json!({"models": [{"name": "llama3.2:latest"}]})),
+            vec!["llama3.2:latest"]
+        );
+        assert_eq!(
+            parse_model_list(&json!({"data": [{"id": "models/gemini-2.5-flash"}]})),
+            vec!["gemini-2.5-flash"]
+        );
+        let long = "m".repeat(MAX_MODEL_CHARS + 1);
+        assert!(parse_model_list(&json!({"data": [{"id": long}, {"id": "a\nb"}, {}]})).is_empty());
+        assert!(parse_model_list(&json!({"unexpected": true})).is_empty());
+    }
+
+    #[test]
+    fn chat_messages_are_bounded() {
+        assert!(validate_messages(&[]).is_err());
+        assert!(validate_messages(&[AiMessage::new(AiRole::User, "  ")]).is_err());
+        assert!(
+            validate_messages(&[AiMessage::new(AiRole::User, "x".repeat(MAX_PROMPT_CHARS + 1))])
+                .is_err()
+        );
+        assert!(
+            validate_messages(&[
+                AiMessage::new(AiRole::System, "Draft a reply"),
+                AiMessage::new(AiRole::User, "hello"),
+            ])
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn connections_have_separate_vault_entries() {
+        let first = ProviderId::new("ai-conn-1").unwrap();
+        let second = ProviderId::new("ai-conn-2").unwrap();
+        let a = AiProviderEngine::<MockCredentialStore>::credential_key(
+            &first,
+            ProviderKind::OpenAiCompatible,
+        )
+        .unwrap();
+        let b = AiProviderEngine::<MockCredentialStore>::credential_key(
+            &second,
+            ProviderKind::OpenAiCompatible,
+        )
+        .unwrap();
+        assert_ne!(a, b);
     }
 }

@@ -27,9 +27,9 @@ use wall_e_core::value_objects::{DisplayName, MessageBody};
 
 use crate::{
     TelegramAccountInfo, TelegramAccountSettings, TelegramAuthState, TelegramAuthorizationSnapshot,
-    TelegramChat, TelegramConnectionState, TelegramMedia, TelegramMediaFile, TelegramMessage,
-    TelegramMessageKind, TelegramMinithumbnail, TelegramTransport, TelegramTransportError,
-    TelegramUpdatePage,
+    TelegramChat, TelegramChatPhoto, TelegramConnectionState, TelegramMedia, TelegramMediaFile,
+    TelegramMessage, TelegramMessageKind, TelegramMinithumbnail, TelegramNotifyTarget,
+    TelegramTransport, TelegramTransportError, TelegramUpdatePage,
 };
 
 const NATIVE_POLL_INTERVAL: Duration = Duration::from_millis(10);
@@ -37,6 +37,14 @@ const MAX_DRAIN_PER_POLL: usize = 32;
 const MAX_CHAT_LIST: i64 = 100;
 const MAX_HISTORY: u32 = 100;
 const TDLIB_LOG_VERBOSITY_LEVEL: i32 = 0;
+/// Media downloads run in the background inside TDLib; WALL-E polls the file
+/// state with short requests until it completes or this deadline passes.
+const MEDIA_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(120);
+const MEDIA_DOWNLOAD_POLL_INTERVAL: Duration = Duration::from_millis(250);
+/// Consecutive polls without an active or completed download before giving up.
+const MEDIA_DOWNLOAD_MAX_IDLE_POLLS: u32 = 8;
+/// TDLib download priority (1..=32); user-visible media is high priority.
+const MEDIA_DOWNLOAD_PRIORITY: i64 = 16;
 
 type CreateFn = unsafe extern "C" fn() -> *mut c_void;
 type ExecuteFn = unsafe extern "C" fn(*mut c_void, *const c_char) -> *const c_char;
@@ -1082,6 +1090,131 @@ impl TelegramTransport for NativeTdJsonTransport {
         Ok(chats)
     }
 
+    async fn resolve_private_chat(
+        &self,
+        account_id: &AccountId,
+        target: &TelegramNotifyTarget,
+    ) -> Result<wall_e_core::RemoteId, TelegramTransportError> {
+        let Some(session) = self.session(account_id)? else {
+            return Err(TelegramTransportError::AuthRequired);
+        };
+        let chat = match target {
+            TelegramNotifyTarget::SavedMessages => {
+                let me = self.request(&session, json!({ "@type": "getMe" })).await?;
+                let user_id = me
+                    .get("id")
+                    .and_then(Value::as_i64)
+                    .ok_or(TelegramTransportError::NativeProtocol)?;
+                self.request(
+                    &session,
+                    json!({ "@type": "createPrivateChat", "user_id": user_id, "force": false }),
+                )
+                .await?
+            }
+            TelegramNotifyTarget::UserId(user_id) => {
+                self.request(
+                    &session,
+                    json!({ "@type": "createPrivateChat", "user_id": user_id, "force": false }),
+                )
+                .await?
+            }
+            TelegramNotifyTarget::Username(username) => {
+                self.request(&session, json!({ "@type": "searchPublicChat", "username": username }))
+                    .await?
+            }
+        };
+        if chat.pointer("/type/@type").and_then(Value::as_str) != Some("chatTypePrivate") {
+            // Notifications go to people, never to groups or channels.
+            return Err(TelegramTransportError::InvalidResponse);
+        }
+        chat.get("id")
+            .and_then(value_as_string)
+            .map(wall_e_core::RemoteId::new)
+            .transpose()
+            .map_err(|_| TelegramTransportError::NativeProtocol)?
+            .ok_or(TelegramTransportError::NativeProtocol)
+    }
+
+    async fn get_chat(
+        &self,
+        account_id: &AccountId,
+        chat_id: &wall_e_core::RemoteId,
+    ) -> Result<TelegramChat, TelegramTransportError> {
+        let Some(session) = self.session(account_id)? else {
+            return Err(TelegramTransportError::AuthRequired);
+        };
+        let response = self
+            .request(&session, json!({ "@type": "getChat", "chat_id": chat_id.as_str() }))
+            .await?;
+        let chat = parse_chat(&response)?;
+        if chat.remote_chat_id != *chat_id {
+            return Err(TelegramTransportError::InvalidResponse);
+        }
+        Ok(chat)
+    }
+
+    async fn get_message(
+        &self,
+        account_id: &AccountId,
+        chat_id: &wall_e_core::RemoteId,
+        message_id: &wall_e_core::RemoteId,
+    ) -> Result<TelegramMessage, TelegramTransportError> {
+        let Some(session) = self.session(account_id)? else {
+            return Err(TelegramTransportError::AuthRequired);
+        };
+        let message_id = message_id
+            .as_str()
+            .parse::<i64>()
+            .map_err(|_| TelegramTransportError::InvalidResponse)?;
+        let response = self
+            .request(
+                &session,
+                json!({
+                    "@type": "getMessage",
+                    "chat_id": chat_id.as_str(),
+                    "message_id": message_id,
+                }),
+            )
+            .await?;
+        let message = parse_telegram_message(&response)?;
+        if message.chat_id != *chat_id {
+            return Err(TelegramTransportError::InvalidResponse);
+        }
+        Ok(message)
+    }
+
+    async fn download_file(
+        &self,
+        account_id: &AccountId,
+        file_id: i64,
+        max_bytes: u64,
+    ) -> Result<Vec<u8>, TelegramTransportError> {
+        let Some(session) = self.session(account_id)? else {
+            return Err(TelegramTransportError::AuthRequired);
+        };
+        if !(1..=i64::from(i32::MAX)).contains(&file_id) {
+            return Err(TelegramTransportError::MediaUnavailable);
+        }
+        let result = self.download_file_bytes(&session, file_id, max_bytes).await;
+        if result.is_err() {
+            let _ = self
+                .request(
+                    &session,
+                    json!({
+                        "@type": "cancelDownloadFile",
+                        "file_id": file_id,
+                        "only_if_pending": false,
+                    }),
+                )
+                .await;
+        }
+        // TDLib writes downloads to its file directory unencrypted. Remove the
+        // local copy whether or not the read succeeded; callers keep the bytes
+        // only under the SQLCipher boundary or in a file the user chose.
+        let _ = self.request(&session, json!({ "@type": "deleteFile", "file_id": file_id })).await;
+        result
+    }
+
     async fn send_text(
         &self,
         account_id: &AccountId,
@@ -1103,6 +1236,61 @@ impl TelegramTransport for NativeTdJsonTransport {
 }
 
 impl NativeTdJsonTransport {
+    /// Starts an asynchronous TDLib download and polls `getFile` between
+    /// short requests, so other requests on the session are not blocked for
+    /// the duration of the transfer.
+    async fn download_file_bytes(
+        &self,
+        session: &Arc<TdSession>,
+        file_id: i64,
+        max_bytes: u64,
+    ) -> Result<Vec<u8>, TelegramTransportError> {
+        let mut file = self
+            .request(
+                session,
+                json!({
+                    "@type": "downloadFile",
+                    "file_id": file_id,
+                    "priority": MEDIA_DOWNLOAD_PRIORITY,
+                    "offset": 0,
+                    "limit": 0,
+                    "synchronous": false,
+                }),
+            )
+            .await?;
+        let deadline = Instant::now() + MEDIA_DOWNLOAD_TIMEOUT;
+        let mut idle_polls = 0_u32;
+        loop {
+            match file_download_progress(&file, max_bytes)? {
+                FileDownloadProgress::Completed => break,
+                FileDownloadProgress::Active => idle_polls = 0,
+                FileDownloadProgress::Idle => {
+                    idle_polls += 1;
+                    if idle_polls > MEDIA_DOWNLOAD_MAX_IDLE_POLLS {
+                        return Err(TelegramTransportError::Network);
+                    }
+                }
+            }
+            if Instant::now() >= deadline {
+                return Err(TelegramTransportError::Timeout);
+            }
+            tokio::time::sleep(MEDIA_DOWNLOAD_POLL_INTERVAL).await;
+            file = self.request(session, json!({ "@type": "getFile", "file_id": file_id })).await?;
+        }
+        let part = self
+            .request(
+                session,
+                json!({
+                    "@type": "readFilePart",
+                    "file_id": file_id,
+                    "offset": 0,
+                    "count": 0,
+                }),
+            )
+            .await?;
+        decode_file_part(&part, max_bytes)
+    }
+
     async fn send_text_with_reply(
         &self,
         account_id: &AccountId,
@@ -1474,6 +1662,62 @@ fn parse_media(kind: TelegramMessageKind, body: &Value, file_key: &str) -> Teleg
     media
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FileDownloadProgress {
+    Completed,
+    Active,
+    Idle,
+}
+
+/// Classifies a TDLib `file` object during a download. Files that are, or
+/// announce that they will be, larger than `max_bytes` are refused.
+fn file_download_progress(
+    file: &Value,
+    max_bytes: u64,
+) -> Result<FileDownloadProgress, TelegramTransportError> {
+    if file.get("@type").and_then(Value::as_str) != Some("file") {
+        return Err(TelegramTransportError::NativeProtocol);
+    }
+    let size = |key: &str| file.get(key).and_then(Value::as_u64).unwrap_or(0);
+    if size("size").max(size("expected_size")) > max_bytes
+        || file.pointer("/local/downloaded_size").and_then(Value::as_u64).unwrap_or(0) > max_bytes
+    {
+        return Err(TelegramTransportError::MediaTooLarge);
+    }
+    let flag = |pointer: &str| file.pointer(pointer).and_then(Value::as_bool).unwrap_or(false);
+    if flag("/local/is_downloading_completed") {
+        return Ok(FileDownloadProgress::Completed);
+    }
+    if flag("/local/is_downloading_active") {
+        return Ok(FileDownloadProgress::Active);
+    }
+    if file.pointer("/local/can_be_downloaded").and_then(Value::as_bool) == Some(false) {
+        return Err(TelegramTransportError::MediaUnavailable);
+    }
+    Ok(FileDownloadProgress::Idle)
+}
+
+/// Decodes a `readFilePart` response. Older TDLib returns `filePart`, newer
+/// versions return `data`; both carry base64 bytes in `data`.
+fn decode_file_part(value: &Value, max_bytes: u64) -> Result<Vec<u8>, TelegramTransportError> {
+    if !matches!(value.get("@type").and_then(Value::as_str), Some("filePart" | "data")) {
+        return Err(TelegramTransportError::NativeProtocol);
+    }
+    let data =
+        value.get("data").and_then(Value::as_str).ok_or(TelegramTransportError::NativeProtocol)?;
+    if data.len() as u64 > max_bytes.div_ceil(3).saturating_mul(4) {
+        return Err(TelegramTransportError::MediaTooLarge);
+    }
+    let bytes = STANDARD.decode(data).map_err(|_| TelegramTransportError::NativeProtocol)?;
+    if bytes.is_empty() {
+        return Err(TelegramTransportError::MediaUnavailable);
+    }
+    if bytes.len() as u64 > max_bytes {
+        return Err(TelegramTransportError::MediaTooLarge);
+    }
+    Ok(bytes)
+}
+
 fn parse_media_file(file: &Value) -> Option<TelegramMediaFile> {
     let file_id = file.get("id").and_then(Value::as_i64).filter(|id| *id > 0)?;
     let size = |key: &str| file.get(key).and_then(Value::as_u64).filter(|size| *size > 0);
@@ -1545,6 +1789,27 @@ fn parse_chat(value: &Value) -> Result<TelegramChat, TelegramTransportError> {
             .and_then(Value::as_u64)
             .and_then(|value| u32::try_from(value).ok())
             .unwrap_or_default(),
+        photo: value.get("photo").and_then(parse_chat_photo),
+    })
+}
+
+/// Maps TDLib `chatPhotoInfo`. A malformed photo is dropped so the chat still
+/// lists with its initials.
+fn parse_chat_photo(value: &Value) -> Option<TelegramChatPhoto> {
+    let small = value.get("small")?;
+    let small_file_id = parse_media_file(small)?.file_id;
+    let unique_id = small
+        .pointer("/remote/unique_id")
+        .and_then(Value::as_str)
+        .filter(|id| {
+            (1..=128).contains(&id.len())
+                && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        })
+        .map(ToOwned::to_owned);
+    Some(TelegramChatPhoto {
+        small_file_id,
+        unique_id,
+        minithumbnail: value.get("minithumbnail").and_then(parse_minithumbnail),
     })
 }
 
@@ -2240,5 +2505,89 @@ mod tests {
         assert_eq!(message.message_id.as_str(), "17");
         assert_eq!(message.chat_id.as_str(), "42");
         assert_eq!(message.text.as_str(), "synthetic");
+    }
+
+    #[test]
+    fn file_download_progress_is_classified_and_bounded() {
+        let file = |local: Value, size: u64| json!({ "@type": "file", "id": 5, "size": size, "expected_size": size, "local": local });
+        assert_eq!(
+            file_download_progress(&file(json!({ "is_downloading_completed": true }), 10), 100),
+            Ok(FileDownloadProgress::Completed)
+        );
+        assert_eq!(
+            file_download_progress(&file(json!({ "is_downloading_active": true }), 10), 100),
+            Ok(FileDownloadProgress::Active)
+        );
+        assert_eq!(
+            file_download_progress(&file(json!({ "can_be_downloaded": true }), 10), 100),
+            Ok(FileDownloadProgress::Idle)
+        );
+        assert_eq!(
+            file_download_progress(&file(json!({ "can_be_downloaded": false }), 10), 100),
+            Err(TelegramTransportError::MediaUnavailable)
+        );
+        assert_eq!(
+            file_download_progress(&file(json!({ "is_downloading_active": true }), 101), 100),
+            Err(TelegramTransportError::MediaTooLarge)
+        );
+        assert_eq!(
+            file_download_progress(&json!({ "@type": "error" }), 100),
+            Err(TelegramTransportError::NativeProtocol)
+        );
+    }
+
+    #[test]
+    fn file_parts_decode_both_response_shapes_and_enforce_limits() {
+        let encoded = STANDARD.encode([1_u8, 2, 3, 4]);
+        assert_eq!(
+            decode_file_part(&json!({ "@type": "filePart", "data": encoded }), 10),
+            Ok(vec![1, 2, 3, 4])
+        );
+        assert_eq!(
+            decode_file_part(&json!({ "@type": "data", "data": encoded }), 10),
+            Ok(vec![1, 2, 3, 4])
+        );
+        assert_eq!(
+            decode_file_part(&json!({ "@type": "data", "data": encoded }), 3),
+            Err(TelegramTransportError::MediaTooLarge)
+        );
+        assert_eq!(
+            decode_file_part(&json!({ "@type": "data", "data": "" }), 10),
+            Err(TelegramTransportError::MediaUnavailable)
+        );
+        assert_eq!(
+            decode_file_part(&json!({ "@type": "file", "data": encoded }), 10),
+            Err(TelegramTransportError::NativeProtocol)
+        );
+    }
+
+    #[test]
+    fn chat_photo_metadata_is_parsed_and_bounded() {
+        let chat = |photo: Value| {
+            json!({
+                "@type": "chat", "id": 42, "title": "Friend",
+                "type": { "@type": "chatTypePrivate" }, "unread_count": 0, "photo": photo,
+            })
+        };
+        let parsed = parse_chat(&chat(json!({
+            "small": { "@type": "file", "id": 77, "size": 5000,
+                       "remote": { "unique_id": "AQADBAADr6cxG" } },
+            "big": { "@type": "file", "id": 78 },
+            "minithumbnail": { "width": 40, "height": 40, "data": SYNTHETIC_JPEG_BASE64 },
+        })))
+        .unwrap();
+        let photo = parsed.photo.unwrap();
+        assert_eq!(photo.small_file_id, 77);
+        assert_eq!(photo.unique_id.as_deref(), Some("AQADBAADr6cxG"));
+        assert!(photo.minithumbnail.is_some());
+
+        let odd_id = parse_chat(&chat(json!({
+            "small": { "@type": "file", "id": 77, "remote": { "unique_id": "../x" } },
+        })))
+        .unwrap();
+        assert_eq!(odd_id.photo.unwrap().unique_id, None);
+
+        assert_eq!(parse_chat(&chat(json!({ "small": { "id": 0 } }))).unwrap().photo, None);
+        assert_eq!(parse_chat(&chat(Value::Null)).unwrap().photo, None);
     }
 }

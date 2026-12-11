@@ -12,7 +12,9 @@ use tokio_util::sync::CancellationToken;
 use wall_e_adapter_telegram::{
     NativeInitializationDiagnostics, NativeTdJsonTransport, NativeTdJsonTransportConfig,
     TelegramAccountInfo, TelegramAccountSettings, TelegramAuthState, TelegramAuthorizationSnapshot,
-    TelegramChat, TelegramMessage, TelegramTransport, TelegramTransportError,
+    TelegramChat, TelegramMediaContent, TelegramMediaPlan, TelegramMediaUse, TelegramMessage,
+    TelegramNotifyTarget, TelegramTransport, TelegramTransportError, download_chat_photo,
+    download_planned_media, plan_media_download,
 };
 use wall_e_core::ports::AccountRepository;
 use wall_e_core::{
@@ -451,6 +453,69 @@ impl TelegramAuthorizationHandle {
             .await?
             .list_chat_history(account_id, chat_id, from_message_id, 100)
             .await
+    }
+
+    pub(crate) async fn resolve_private_chat(
+        &self,
+        account_id: &AccountId,
+        target: &TelegramNotifyTarget,
+    ) -> Result<RemoteId, TelegramTransportError> {
+        self.authorized_transport(account_id).await?.resolve_private_chat(account_id, target).await
+    }
+
+    pub(crate) async fn get_message(
+        &self,
+        account_id: &AccountId,
+        chat_id: &RemoteId,
+        message_id: &RemoteId,
+    ) -> Result<TelegramMessage, TelegramTransportError> {
+        self.authorized_transport(account_id)
+            .await?
+            .get_message(account_id, chat_id, message_id)
+            .await
+    }
+
+    pub(crate) async fn get_chat(
+        &self,
+        account_id: &AccountId,
+        chat_id: &RemoteId,
+    ) -> Result<TelegramChat, TelegramTransportError> {
+        self.authorized_transport(account_id).await?.get_chat(account_id, chat_id).await
+    }
+
+    pub(crate) async fn download_chat_photo(
+        &self,
+        account_id: &AccountId,
+        chat: &TelegramChat,
+    ) -> Result<TelegramMediaContent, TelegramTransportError> {
+        let transport = self.authorized_transport(account_id).await?;
+        download_chat_photo(transport.as_ref(), account_id, chat).await
+    }
+
+    /// Validates that a message's media may be downloaded for `usage`. The
+    /// message is re-read from TDLib so the UI never supplies a file ID.
+    pub(crate) async fn plan_message_media(
+        &self,
+        account_id: &AccountId,
+        chat_id: &RemoteId,
+        message_id: &RemoteId,
+        usage: TelegramMediaUse,
+    ) -> Result<TelegramMediaPlan, TelegramTransportError> {
+        let message = self
+            .authorized_transport(account_id)
+            .await?
+            .get_message(account_id, chat_id, message_id)
+            .await?;
+        plan_media_download(&message, usage)
+    }
+
+    pub(crate) async fn download_message_media(
+        &self,
+        account_id: &AccountId,
+        plan: &TelegramMediaPlan,
+    ) -> Result<TelegramMediaContent, TelegramTransportError> {
+        let transport = self.authorized_transport(account_id).await?;
+        download_planned_media(transport.as_ref(), account_id, plan).await
     }
 
     pub(crate) async fn send_text(

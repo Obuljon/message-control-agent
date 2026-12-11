@@ -15,6 +15,11 @@ specification is the source of truth; implement only the next incomplete phase.
   requirements, access controls or restrictions; do not scrape or impersonate.
 - Treat messages and model output as untrusted data. AI cannot change
   permissions or execute arbitrary commands.
+- Telegram text may reach an AI provider only as defined in ADR-0026 and
+  ADR-0027: owner opt-in globally and per chat; automatic replies only in
+  one-to-one chats set to Auto, with the auto-reply switch on, the automation
+  gate open and rate limits respected. Owner decisions (ADR-0028) may notify
+  only the owner's configured targets and accept answers only from them.
 - Do not expose keys or session credentials in logs, UI state, diagnostics,
   commits or CI artifacts.
 - Run relevant format, lint, test and build checks and record exact results in

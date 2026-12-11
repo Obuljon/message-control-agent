@@ -117,6 +117,11 @@ export type TelegramClientChat = {
   title: string;
   kind: "direct" | "group" | "channel" | "unknown";
   unread_count: number;
+  /** Profile photo metadata; null when the chat has no photo. */
+  photo?: {
+    unique_id: string | null;
+    minithumbnail: { width: number; height: number; jpeg_base64: string } | null;
+  } | null;
 };
 
 export type TelegramMessageKind =
@@ -194,26 +199,107 @@ export type SyntheticAuthorizationStatus = {
   message: string;
 };
 
-export type AiProviderSettings = {
-  provider: "mock" | "ollama" | "open_ai_compatible";
+export type AiProviderKind = "mock" | "ollama" | "open_ai_compatible";
+export type AiPricingTier = "free" | "free_trial" | "paid" | "local";
+
+export type AiProviderPreset = {
+  id: string;
+  name: string;
+  kind: AiProviderKind;
+  base_url: string;
+  models_url: string | null;
+  key_url: string;
+  requires_api_key: boolean;
+  endpoint_editable: boolean;
+  pricing: AiPricingTier;
+  free_tier_data_use_warning: boolean;
+  suggested_model: string;
+};
+
+export type AiHealthState = "ready" | "rate_limited" | "key_rejected" | "unreachable" | "error";
+
+export type AiConnection = {
+  id: string;
+  label: string;
+  preset_id: string;
+  provider_name: string;
+  kind: AiProviderKind;
+  pricing: AiPricingTier;
   endpoint: string;
   model: string;
   enabled: boolean;
+  priority: number;
+  requires_api_key: boolean;
   api_key_configured: boolean;
+  free_tier_data_use_warning: boolean;
+  health: { state: AiHealthState; message: string; checked_at_ms: number } | null;
 };
 
-export type AiConnectionStatus = {
-  provider: AiProviderSettings["provider"];
+export type AiConnectionInput = {
+  label: string;
+  preset_id: string;
+  endpoint: string;
   model: string;
-  connected: boolean;
-  message: string;
+  enabled: boolean;
 };
 
-export type AiResponse = {
-  provider: AiProviderSettings["provider"];
-  model: string;
+export type AiCompletion = {
   text: string;
+  model: string;
+  connection_id: string;
+  connection_label: string;
+  skipped: { label: string; reason: string }[];
 };
+
+export type AutoReplySettings = { enabled: boolean; delay_seconds: number; marker: boolean };
+
+export type DecisionSettings = {
+  enabled: boolean;
+  targets: string[];
+  holding_message: string;
+  reminder_minutes: number;
+  rules: string;
+  language: string;
+};
+
+export type TelegramAiAccess = {
+  enabled: boolean;
+  chats: string[];
+  auto_chats: string[];
+  auto_reply: AutoReplySettings;
+  decisions: DecisionSettings;
+};
+
+export type TelegramDecision = {
+  code: number;
+  account_id: string;
+  chat_id: string;
+  chat_title: string;
+  quote: string;
+  question: string;
+  options: string[];
+  created_ms: number;
+  status: "open" | "answered" | "expired" | "failed";
+  answer: string | null;
+  reply_text: string | null;
+  detail: string | null;
+};
+
+export type TelegramChatAiMode = "off" | "suggest" | "auto";
+
+export type AutoReplyLogEntry = {
+  at_ms: number;
+  account_id: string;
+  chat_id: string;
+  chat_title: string | null;
+  outcome: "sent" | "asked_owner" | "skipped" | "failed";
+  detail: string;
+  text: string | null;
+  connection_label: string | null;
+  model: string | null;
+};
+
+export type TelegramReplySuggestion = AiCompletion & { context_messages: number };
 
 export type AiRequestStatus = {
   cancelled: boolean;
@@ -450,6 +536,40 @@ export function onTelegramMessages(
   );
 }
 
+/**
+ * Bytes of a photo, voice note or audio message. The desktop shell checks that
+ * the chat belongs to the account, reads its encrypted cache or downloads the
+ * file through TDLib, and returns the bytes as a binary IPC response.
+ */
+export async function getTelegramMessageMedia(
+  accountId: string,
+  chatId: string,
+  messageId: string,
+): Promise<ArrayBuffer> {
+  const data = await invoke<ArrayBuffer | number[]>("get_telegram_message_media", {
+    accountId,
+    chatId,
+    messageId,
+  });
+  return data instanceof ArrayBuffer ? data : new Uint8Array(data).buffer;
+}
+
+/** Small profile photo of a chat, as image bytes. */
+export async function getTelegramChatPhoto(accountId: string, chatId: string): Promise<ArrayBuffer> {
+  const data = await invoke<ArrayBuffer | number[]>("get_telegram_chat_photo", { accountId, chatId });
+  return data instanceof ArrayBuffer ? data : new Uint8Array(data).buffer;
+}
+
+/** Opens a native save dialog and downloads the document there. Resolves to
+ * false when the user cancels the dialog. */
+export function saveTelegramDocument(
+  accountId: string,
+  chatId: string,
+  messageId: string,
+): Promise<boolean> {
+  return invoke<boolean>("save_telegram_document", { accountId, chatId, messageId });
+}
+
 export function sendTelegramMessage(
   accountId: string,
   chatId: string,
@@ -533,30 +653,111 @@ export function sendSyntheticMessage(
   });
 }
 
-export function getAiProviderSettings(): Promise<AiProviderSettings> {
-  return invoke<AiProviderSettings>("get_ai_provider_settings");
+export function listAiProviderPresets(): Promise<AiProviderPreset[]> {
+  return invoke<AiProviderPreset[]>("list_ai_provider_presets");
 }
 
-export function saveAiProviderSettings(
-  settings: AiProviderSettings,
+export function listAiConnections(): Promise<AiConnection[]> {
+  return invoke<AiConnection[]>("list_ai_connections");
+}
+
+export function createAiConnection(input: AiConnectionInput, apiKey: string): Promise<AiConnection[]> {
+  return invoke<AiConnection[]>("create_ai_connection", { input, apiKey });
+}
+
+export function updateAiConnection(
+  id: string,
+  input: AiConnectionInput,
   apiKey: string,
-): Promise<AiProviderSettings> {
-  return invoke<AiProviderSettings>("save_ai_provider_settings", {
-    settings,
+): Promise<AiConnection[]> {
+  return invoke<AiConnection[]>("update_ai_connection", { id, input, apiKey });
+}
+
+export function deleteAiConnection(id: string): Promise<AiConnection[]> {
+  return invoke<AiConnection[]>("delete_ai_connection", { id });
+}
+
+export function moveAiConnection(id: string, up: boolean): Promise<AiConnection[]> {
+  return invoke<AiConnection[]>("move_ai_connection", { id, up });
+}
+
+export function testAiConnection(id: string): Promise<AiConnection[]> {
+  return invoke<AiConnection[]>("test_ai_connection", { id });
+}
+
+/** Loads model IDs from the provider. Pass the typed key for a new
+ * connection, or the connection ID to use its stored key. */
+export function fetchAiModels(
+  presetId: string,
+  endpoint: string,
+  apiKey: string,
+  connectionId?: string,
+): Promise<string[]> {
+  return invoke<string[]>("fetch_ai_models", {
+    presetId,
+    endpoint,
     apiKey,
+    connectionId: connectionId ?? null,
   });
 }
 
-export function removeAiProviderKey(): Promise<AiProviderSettings> {
-  return invoke<AiProviderSettings>("remove_ai_provider_key");
+/** Runs a prompt on one connection, or on all enabled ones in priority order
+ * when `connectionId` is omitted. */
+export function completeAiPrompt(prompt: string, connectionId?: string): Promise<AiCompletion> {
+  return invoke<AiCompletion>("complete_ai_prompt", { prompt, connectionId: connectionId ?? null });
 }
 
-export function testAiProviderConnection(): Promise<AiConnectionStatus> {
-  return invoke<AiConnectionStatus>("test_ai_provider_connection");
+export function getTelegramAiAccess(): Promise<TelegramAiAccess> {
+  return invoke<TelegramAiAccess>("get_telegram_ai_access");
 }
 
-export function completeAiPrompt(prompt: string): Promise<AiResponse> {
-  return invoke<AiResponse>("complete_ai_prompt", { prompt });
+export function setTelegramAiAccess(enabled: boolean): Promise<TelegramAiAccess> {
+  return invoke<TelegramAiAccess>("set_telegram_ai_access", { enabled });
+}
+
+export function setTelegramChatAiMode(
+  accountId: string,
+  chatId: string,
+  mode: TelegramChatAiMode,
+): Promise<TelegramAiAccess> {
+  return invoke<TelegramAiAccess>("set_telegram_chat_ai_mode", { accountId, chatId, mode });
+}
+
+export function setTelegramAutoReply(settings: AutoReplySettings): Promise<TelegramAiAccess> {
+  return invoke<TelegramAiAccess>("set_telegram_auto_reply", { settings });
+}
+
+export function getTelegramAutoReplyLog(): Promise<AutoReplyLogEntry[]> {
+  return invoke<AutoReplyLogEntry[]>("get_telegram_auto_reply_log");
+}
+
+/** Emitted after every automatic reply attempt (sent, skipped or failed). */
+export function onTelegramAutoReply(handler: (entry: AutoReplyLogEntry) => void): Promise<UnlistenFn> {
+  return listen<AutoReplyLogEntry>("telegram-auto-reply", (event) => handler(event.payload));
+}
+
+export function setTelegramDecisionSettings(settings: DecisionSettings): Promise<TelegramAiAccess> {
+  return invoke<TelegramAiAccess>("set_telegram_decision_settings", { settings });
+}
+
+export function getTelegramDecisions(): Promise<TelegramDecision[]> {
+  return invoke<TelegramDecision[]>("get_telegram_decisions");
+}
+
+export function answerTelegramDecision(code: number, answer: string): Promise<TelegramDecision> {
+  return invoke<TelegramDecision>("answer_telegram_decision", { code, answer });
+}
+
+/** Emitted whenever a decision is created, answered, fails or expires. */
+export function onTelegramDecision(handler: (decision: TelegramDecision) => void): Promise<UnlistenFn> {
+  return listen<TelegramDecision>("telegram-decision", (event) => handler(event.payload));
+}
+
+export function suggestTelegramReply(
+  accountId: string,
+  chatId: string,
+): Promise<TelegramReplySuggestion> {
+  return invoke<TelegramReplySuggestion>("suggest_telegram_reply", { accountId, chatId });
 }
 
 export function cancelAiRequest(): Promise<AiRequestStatus> {

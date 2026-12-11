@@ -1,4 +1,13 @@
-import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import {
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+  type MouseEvent as ReactMouseEvent,
+  type ReactNode,
+  type RefObject,
+} from "react";
+import { createPortal } from "react-dom";
 import {
   ArrowRight,
   Activity,
@@ -8,10 +17,12 @@ import {
   ChevronLeft,
   CircleHelp,
   Cloud,
+  Download,
   ExternalLink,
+  FileText,
   Info,
   EyeOff,
-  KeyRound,
+  Languages,
   Laptop,
   ListTodo,
   LockKeyhole,
@@ -24,6 +35,7 @@ import {
   Plus,
   Power,
   RefreshCw,
+  RotateCcw,
   Send,
   ShieldCheck,
   Sparkles,
@@ -47,16 +59,23 @@ import {
   writeSidebarCollapsed,
 } from "./lib/sidebarPreference";
 import { codeSegments } from "./lib/codeTokens";
+import { AiModelsPage } from "./components/AiConnections";
+import { chatAiMode } from "./lib/aiConnections";
+import { useTelegramAiAccess } from "./lib/aiAccessStore";
 import {
   fitWithin,
   formatBytes,
   formatDuration,
+  mediaBlobType,
   mediaPresentation,
   minithumbnailSrc,
+  playbackProgress,
   waveformBars,
   type MediaPresentation,
 } from "./lib/telegramMedia";
+import { mediaKey, telegramMediaUrls } from "./lib/telegramMediaCache";
 import QRCode from "qrcode";
+import { LANGUAGES, useI18n, type Language, type MessageKey } from "./lib/i18n";
 import {
   authorizationErrorMessage,
   authorizationMethodAction,
@@ -67,15 +86,12 @@ import {
   type AuthorizationMethod,
 } from "./lib/telegramAuthorization";
 import {
-  cancelAiRequest,
   cancelTelegramAuthorization,
   createTelegramAccount,
-  completeAiPrompt,
   createTask,
   deleteMaxCredential,
   deleteTask,
   disconnectSyntheticTelegram,
-  getAiProviderSettings,
   getRuntimeSettings,
   getRuntimeStatus,
   getSyntheticChats,
@@ -87,16 +103,21 @@ import {
   getTelegramAccountInfo,
   getTelegramAccounts,
   getTelegramChats,
+  getTelegramChatPhoto,
+  getTelegramMessageMedia,
   getTelegramMessages,
   onTelegramMessages,
   getTelegramStatus,
   logoutTelegramAccount,
-  removeAiProviderKey,
   removeTelegramAccount,
   runTaskNow,
-  saveAiProviderSettings,
   saveMaxCredential,
   sendSyntheticMessage,
+  saveTelegramDocument,
+  setTelegramAiAccess,
+  setTelegramAutoReply,
+  setTelegramChatAiMode,
+  suggestTelegramReply,
   sendTelegramMessage,
   setAutostart,
   setRuntimeSettings,
@@ -109,12 +130,9 @@ import {
   submitTelegramCode,
   submitTelegramPassword,
   submitTelegramPhone,
-  testAiProviderConnection,
   testMaxConnection,
   updateRuntimeStatus,
   updateTask,
-  type AiProviderSettings,
-  type AiResponse,
   type MaxAccountStatus,
   type ScheduledTask,
   type SyntheticAuthorizationState,
@@ -131,7 +149,10 @@ import {
   type TelegramAccountSummary,
   type TelegramAccountInfo,
   type TelegramClientChat,
+  type TelegramChatAiMode,
   type TelegramClientMessage,
+  type TelegramMedia,
+  type TelegramReplySuggestion,
   type TelegramStatus,
 } from "./lib/runtime";
 import {
@@ -140,7 +161,57 @@ import {
   type RuntimeStatus,
 } from "./lib/status";
 
-type Theme = "dark" | "light";
+type Theme = "dark" | "light" | "mint";
+type LightTheme = Exclude<Theme, "dark">;
+
+const THEME_CLASS: Record<Theme, string> = {
+  dark: "theme-dark",
+  light: "theme-light",
+  mint: "theme-mint",
+};
+
+/** WALL-E app mark (same artwork as the window/taskbar icon). */
+function BrandLogo() {
+  return (
+    <svg className="brand-mark" viewBox="0 0 200 200" aria-hidden="true">
+      <defs>
+        <linearGradient id="brand-logo-bg" x1="0" y1="0" x2="1" y2="1">
+          <stop offset="0" stopColor="#231f42" />
+          <stop offset="1" stopColor="#0d0b14" />
+        </linearGradient>
+      </defs>
+      <rect width="200" height="200" fill="url(#brand-logo-bg)" />
+      <g transform="translate(36 36) scale(.68)">
+        <path
+          d="M58 38h84a38 38 0 0 1 38 38v31a38 38 0 0 1-38 38H92l-38 28 4-30.5A38 38 0 0 1 20 107V76a38 38 0 0 1 38-38z"
+          fill="#e9c46a"
+        />
+        <circle cx="70" cy="90" r="24" fill="#0d0b14" />
+        <circle cx="130" cy="90" r="24" fill="#0d0b14" />
+        <circle cx="77" cy="83" r="8" fill="#f6ead0" />
+        <circle cx="137" cy="83" r="8" fill="#f6ead0" />
+      </g>
+    </svg>
+  );
+}
+
+function readTheme(): Theme {
+  try {
+    const saved = window.localStorage.getItem("walle-theme");
+    return saved === "light" || saved === "mint" ? saved : "dark";
+  } catch {
+    return "dark";
+  }
+}
+
+/** The light variant the top-bar toggle returns to after dark mode. */
+function readLightTheme(): LightTheme {
+  try {
+    return window.localStorage.getItem("walle-light-theme") === "mint" ? "mint" : "light";
+  } catch {
+    return "light";
+  }
+}
 type RuntimeCommand =
   | "pause_automation"
   | "resume_automation"
@@ -148,10 +219,9 @@ type RuntimeCommand =
   | "reset_emergency_stop";
 
 function App() {
+  const { t, tx, language, setLanguage } = useI18n();
   const [activePage, setActivePage] = useState<PageId>("overview");
-  const [theme, setTheme] = useState<Theme>(() =>
-    window.localStorage.getItem("walle-theme") === "light" ? "light" : "dark",
-  );
+  const [theme, setTheme] = useState<Theme>(readTheme);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(() =>
     readSidebarCollapsed(window.localStorage),
   );
@@ -169,7 +239,12 @@ function App() {
   );
 
   useEffect(() => {
-    window.localStorage.setItem("walle-theme", theme);
+    try {
+      window.localStorage.setItem("walle-theme", theme);
+      if (theme !== "dark") window.localStorage.setItem("walle-light-theme", theme);
+    } catch {
+      // Storage can be unavailable; the theme then resets on the next launch.
+    }
   }, [theme]);
   useEffect(() => {
     writeSidebarCollapsed(window.localStorage, sidebarCollapsed);
@@ -246,7 +321,15 @@ function App() {
       case "activity":
         return <ActivityPage status={status} />;
       case "settings":
-        return <SettingsPage {...controls} theme={theme} setTheme={setTheme} />;
+        return (
+          <SettingsPage
+            {...controls}
+            theme={theme}
+            setTheme={setTheme}
+            language={language}
+            setLanguage={setLanguage}
+          />
+        );
       case "telegram-authorization":
         return (
           <TelegramAuthorizationPage
@@ -276,7 +359,7 @@ function App() {
 
   return (
     <div
-      className={`app-shell ${theme === "light" ? "theme-light" : "theme-dark"}`}
+      className={`app-shell ${THEME_CLASS[theme]}`}
     >
       <aside
         id="workspace-sidebar"
@@ -286,21 +369,21 @@ function App() {
           className="sidebar-toggle"
           aria-controls="workspace-sidebar"
           aria-expanded={!sidebarCollapsed}
-          aria-label={sidebarCollapsed ? "Expand sidebar" : "Collapse sidebar"}
-          title={sidebarCollapsed ? "Expand sidebar" : "Collapse sidebar"}
+          aria-label={sidebarCollapsed ? t("Expand sidebar") : t("Collapse sidebar")}
+          title={sidebarCollapsed ? t("Expand sidebar") : t("Collapse sidebar")}
           onClick={() => setSidebarCollapsed((collapsed) => !collapsed)}
         >
           <ChevronLeft size={14} />
         </button>
         <div className="brand-block">
-          <div className="brand-mark">W</div>
+          <BrandLogo />
           <div className="brand-text">
             <p className="brand-name">WALL-E</p>
-            <p className="brand-caption">Local automation</p>
+            <p className="brand-caption">{t("Local automation")}</p>
           </div>
         </div>
-        <nav className="sidebar-nav" aria-label="Primary navigation">
-          <p className="nav-label">Workspace</p>
+        <nav className="sidebar-nav" aria-label={t("Primary navigation")}>
+          <p className="nav-label">{t("Workspace")}</p>
           {NAV_ITEMS.slice(0, 9).map((item) => (
             <NavButton
               key={item.id}
@@ -310,7 +393,7 @@ function App() {
               onClick={setActivePage}
             />
           ))}
-          <p className="nav-label nav-label-spaced">Tools</p>
+          <p className="nav-label nav-label-spaced">{t("Tools")}</p>
           <NavButton
             item={NAV_ITEMS[9]}
             active={activePage === "developer-tools"}
@@ -319,13 +402,12 @@ function App() {
           />
         </nav>
         <div className="sidebar-footer">
-          <div className="privacy-note" title={sidebarCollapsed ? "Local-first workspace" : undefined}>
+          <div className="privacy-note" title={sidebarCollapsed ? t("Local-first workspace") : undefined}>
             <LockKeyhole size={15} />
-            <span className="sidebar-text">Local-first workspace</span>
+            <span className="sidebar-text">{t("Local-first workspace")}</span>
           </div>
           <p>
-            WALL-E is a third-party application. Connections are always
-            user-authorized.
+            {t("WALL-E is a third-party application. Connections are always user-authorized.")}
           </p>
         </div>
       </aside>
@@ -335,31 +417,50 @@ function App() {
             <div className="breadcrumb">
               <span>WALL-E</span>
               <span aria-hidden="true">/</span>
-              <strong>{pageTitle(activePage)}</strong>
+              <strong>{tx(pageTitle(activePage))}</strong>
             </div>
           ) : (
             <div className="breadcrumb">
-              <span>Workspace</span>
+              <span>{t("Workspace")}</span>
               <ChevronDown size={14} />
-              <strong>{pageTitle(activePage)}</strong>
+              <strong>{tx(pageTitle(activePage))}</strong>
             </div>
           )}
           <div className="topbar-actions">
+            <AutoReplySwitch automationPaused={status.automation_paused} />
+            <div
+              className="language-switch"
+              role="group"
+              aria-label={t("Interface language")}
+            >
+              {LANGUAGES.map((option) => (
+                <button
+                  key={option.id}
+                  className={option.id === language ? "is-selected" : undefined}
+                  aria-pressed={option.id === language}
+                  title={option.nativeName}
+                  lang={option.id}
+                  onClick={() => setLanguage(option.id)}
+                >
+                  {option.short}
+                </button>
+              ))}
+            </div>
             <span
               className={`runtime-pill ${status.emergency_stop ? "is-danger" : status.automation_paused ? "is-warning" : "is-ready"}`}
             >
               <span className="status-dot" />{" "}
               {status.emergency_stop
-                ? "Emergency stop"
+                ? t("Emergency stop")
                 : status.automation_paused
-                  ? "Automation paused"
-                  : "Runtime ready"}
+                  ? t("Automation paused")
+                  : t("Runtime ready")}
             </span>
             <button
               className="icon-button"
-              title={`Switch to ${theme === "dark" ? "light" : "dark"} theme`}
-              aria-label={`Switch to ${theme === "dark" ? "light" : "dark"} theme`}
-              onClick={() => setTheme(theme === "dark" ? "light" : "dark")}
+              title={theme === "dark" ? t("Switch to light theme") : t("Switch to dark theme")}
+              aria-label={theme === "dark" ? t("Switch to light theme") : t("Switch to dark theme")}
+              onClick={() => setTheme(theme === "dark" ? readLightTheme() : "dark")}
             >
               {theme === "dark" ? <Sun size={17} /> : <Moon size={17} />}
             </button>
@@ -370,6 +471,55 @@ function App() {
         </main>
       </div>
     </div>
+  );
+}
+
+/** Top-bar switch for AI automatic replies, available on every page. */
+function AutoReplySwitch({ automationPaused }: { automationPaused: boolean }) {
+  const { t } = useI18n();
+  const [access, setAccess] = useTelegramAiAccess();
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  if (!access) return null;
+  const on = access.enabled && access.auto_reply.enabled;
+  const toggle = () => {
+    setBusy(true);
+    setError("");
+    const next = !on;
+    // Turning automatic replies on also turns on AI access to Telegram,
+    // which they need; turning them off leaves suggestions alone.
+    const enableAccess = next && !access.enabled ? setTelegramAiAccess(true) : Promise.resolve(access);
+    void enableAccess
+      .then((current) => setTelegramAutoReply({ ...current.auto_reply, enabled: next }))
+      .then(setAccess)
+      .catch((reason: unknown) =>
+        setError(typeof reason === "string" ? reason : t("The setting could not be saved.")),
+      )
+      .finally(() => setBusy(false));
+  };
+  const chats = access.auto_chats.length;
+  const title = error
+    ? error
+    : on
+      ? automationPaused
+        ? t("Automatic replies are on, but automation is paused, so nothing is sent. Resume automation on the Automation page.")
+        : t("AI replies automatically in {count} chats set to Auto. Click to turn off.", { count: chats })
+      : t("Automatic replies are off. Click to turn on for chats set to Auto.");
+  return (
+    <button
+      className={`auto-reply-switch${on ? (automationPaused ? " is-waiting" : " is-on") : ""}`}
+      role="switch"
+      aria-checked={on}
+      disabled={busy}
+      title={title}
+      onClick={toggle}
+    >
+      <Bot size={14} aria-hidden="true" />
+      <span>{t("AI auto-reply")}</span>
+      <span className="auto-reply-switch-track" aria-hidden="true">
+        <span className="auto-reply-switch-thumb" />
+      </span>
+    </button>
   );
 }
 
@@ -384,20 +534,22 @@ function NavButton({
   collapsed: boolean;
   onClick: (page: PageId) => void;
 }) {
+  const { tx } = useI18n();
   const Icon = item.icon;
+  const label = tx(item.label);
   // Collapsed: the visible label is hidden, so the button carries it as its
   // accessible name and as a CSS tooltip instead of the native title.
   return (
     <button
       className={`nav-button ${active ? "is-active" : ""}`}
       aria-current={active ? "page" : undefined}
-      aria-label={collapsed ? item.label : undefined}
-      data-tooltip={collapsed ? item.label : undefined}
-      title={collapsed ? undefined : item.description}
+      aria-label={collapsed ? label : undefined}
+      data-tooltip={collapsed ? label : undefined}
+      title={collapsed ? undefined : tx(item.description)}
       onClick={() => onClick(item.id)}
     >
       <Icon size={18} />
-      <span className="sidebar-text">{item.label}</span>
+      <span className="sidebar-text">{label}</span>
     </button>
   );
 }
@@ -417,29 +569,30 @@ function OverviewPage({
   updateStatus: (command: RuntimeCommand) => void;
   onNavigate: (page: PageId) => void;
 }) {
+  const { t } = useI18n();
   return (
     <>
       <PageHeader
-        eyebrow="Workspace"
-        title="Good to see you"
-        description="Your local command center for user-approved communication automation."
+        eyebrow={t("Workspace")}
+        title={t("Good to see you")}
+        description={t("Your local command center for user-approved communication automation.")}
         action={
           <Button
             icon={<ArrowRight size={16} />}
             onClick={() => onNavigate("tasks")}
           >
-            View tasks
+            {t("View tasks")}
           </Button>
         }
       />
       <div className="overview-grid">
         <section className="hero-panel">
           <div className="hero-copy">
-            <span className="eyebrow">Runtime overview</span>
+            <span className="eyebrow">{t("Runtime overview")}</span>
             <h2>
               {status.background_active
-                ? "Your workspace is active"
-                : "Your workspace is waiting"}
+                ? t("Your workspace is active")
+                : t("Your workspace is waiting")}
             </h2>
             <p>{status.message}</p>
           </div>
@@ -451,16 +604,16 @@ function OverviewPage({
           </div>
           <div className="hero-metrics">
             <Metric
-              label="Active accounts"
+              label={t("Active accounts")}
               value={String(status.active_accounts)}
             />
             <Metric
-              label="Scheduled tasks"
+              label={t("Scheduled tasks")}
               value={String(status.active_tasks)}
             />
             <Metric
-              label="Runtime mode"
-              value={status.mode === "mock_only" ? "Safe mode" : status.mode}
+              label={t("Runtime mode")}
+              value={status.mode === "mock_only" ? t("Safe mode") : status.mode}
             />
           </div>
         </section>
@@ -473,15 +626,15 @@ function OverviewPage({
       </div>
       <section className="section-block">
         <SectionHeading
-          eyebrow="Connections"
-          title="Your messengers"
+          eyebrow={t("Connections")}
+          title={t("Your messengers")}
           action={
             <Button
               variant="ghost"
               icon={<ArrowRight size={15} />}
               onClick={() => onNavigate("accounts")}
             >
-              Manage accounts
+              {t("Manage accounts")}
             </Button>
           }
         />
@@ -504,7 +657,7 @@ function OverviewPage({
             icon={<Cloud size={19} />}
           />
           <ConnectionSummary
-            name="Other platforms"
+            name={t("Other platforms")}
             tone="neutral"
             status="Official onboarding required"
             icon={<CircleHelp size={19} />}
@@ -513,24 +666,24 @@ function OverviewPage({
       </section>
       <section className="section-block">
         <SectionHeading
-          eyebrow="Privacy by design"
-          title="Built to keep control local"
+          eyebrow={t("Privacy by design")}
+          title={t("Built to keep control local")}
         />
         <div className="feature-grid">
           <Feature
             icon={<ShieldCheck size={19} />}
-            title="Protected by default"
-            body="Credentials stay in the native vault and authorization gates remain closed until you choose otherwise."
+            title={t("Protected by default")}
+            body={t("Credentials stay in the native vault and authorization gates remain closed until you choose otherwise.")}
           />
           <Feature
             icon={<EyeOff size={19} />}
-            title="Private by default"
-            body="Messenger data stays outside the standalone AI playground unless a future, explicit consent path says otherwise."
+            title={t("Private by default")}
+            body={t("Messenger data stays outside the standalone AI playground unless a future, explicit consent path says otherwise.")}
           />
           <Feature
             icon={<Laptop size={19} />}
-            title="Runs on your desktop"
-            body="The Rust runtime owns lifecycle and scheduling without requiring a centralized WALL-E backend."
+            title={t("Runs on your desktop")}
+            body={t("The Rust runtime owns lifecycle and scheduling without requiring a centralized WALL-E backend.")}
           />
         </div>
       </section>
@@ -545,6 +698,7 @@ function AccountsPage({
   telegramStatus: TelegramStatus | null;
   onConnect: (accountId: string) => void;
 }) {
+  const { t, tx } = useI18n();
   const [accounts, setAccounts] = useState<TelegramAccountSummary[]>([]);
   const [label, setLabel] = useState("");
   const [accountError, setAccountError] = useState("");
@@ -566,7 +720,7 @@ function AccountsPage({
       })
       .catch((error: unknown) =>
         setAccountError(
-          typeof error === "string" ? error : "The account could not be added.",
+          typeof error === "string" ? error : t("The account could not be added."),
         ),
       );
   };
@@ -574,9 +728,9 @@ function AccountsPage({
   return (
     <>
       <PageHeader
-        eyebrow="Accounts"
-        title="Connect your services"
-        description="Each messenger keeps its own official account model and authorization lifecycle. WALL-E never impersonates a provider."
+        eyebrow={t("Accounts")}
+        title={t("Connect your services")}
+        description={t("Each messenger keeps its own official account model and authorization lifecycle. WALL-E never impersonates a provider.")}
       />
       <div className="platform-list">
         <TelegramPanel
@@ -586,14 +740,13 @@ function AccountsPage({
         <section className="panel platform-panel platform-telegram">
           <div className="panel-heading">
             <div>
-              <span className="eyebrow">Telegram accounts</span>
-              <h2>Account sessions</h2>
+              <span className="eyebrow">{t("Telegram accounts")}</span>
+              <h2>{t("Account sessions")}</h2>
             </div>
-            <span className="status-pill">{accounts.length} known</span>
+            <span className="status-pill">{t("{count} known", { count: accounts.length })}</span>
           </div>
           <p className="panel-copy">
-            Each account has its own TDLib session and vault key. Add another
-            account only when the authorization gate is ready.
+            {t("Each account has its own TDLib session and vault key. Add another account only when the authorization gate is ready.")}
           </p>
           <div className="account-list">
             {accounts.map((account) => (
@@ -607,7 +760,7 @@ function AccountsPage({
                   <span>
                     <strong>{account.label}</strong>
                     <small>
-                      {account.authenticated ? "Connected" : account.state.replaceAll("_", " ")}
+                      {account.authenticated ? t("Connected") : tx(account.state.replaceAll("_", " "))}
                     </small>
                   </span>
                 </button>
@@ -616,10 +769,10 @@ function AccountsPage({
                   onClick={() => {
                     void removeTelegramAccount(account.account_id)
                       .then(() => setAccounts((current) => current.filter((item) => item.account_id !== account.account_id)))
-                      .catch((error: unknown) => setAccountError(typeof error === "string" ? error : "The account could not be removed."));
+                      .catch((error: unknown) => setAccountError(typeof error === "string" ? error : t("The account could not be removed.")));
                   }}
                 >
-                  Remove
+                  {t("Remove")}
                 </Button>
               </div>
             ))}
@@ -629,11 +782,11 @@ function AccountsPage({
               className="ui-input"
               value={label}
               onChange={(event) => setLabel(event.target.value)}
-              placeholder="Label for another account"
-              aria-label="New Telegram account label"
+              placeholder={t("Label for another account")}
+              aria-label={t("New Telegram account label")}
             />
             <Button disabled={!label.trim()} onClick={addAccount}>
-              Add account
+              {t("Add account")}
             </Button>
           </div>
           {accountError && <p className="inline-message warning-text">{accountError}</p>}
@@ -642,18 +795,18 @@ function AccountsPage({
           name="WhatsApp"
           tone="whatsapp"
           icon={<MessageSquare size={21} />}
-          accountType="WhatsApp Business Platform"
+          accountType={t("WhatsApp Business Platform")}
           availability="Official onboarding required"
-          description="WhatsApp connections use Meta's provider-hosted Business onboarding. Personal WhatsApp accounts are not supported by this build."
+          description={t("WhatsApp connections use Meta's provider-hosted Business onboarding. Personal WhatsApp accounts are not supported by this build.")}
           href="https://developers.facebook.com/documentation/business-messaging/whatsapp/overview/"
         />
         <MessengerConnectionCard
           name="Instagram"
           tone="instagram"
           icon={<Sparkles size={21} />}
-          accountType="Professional Instagram account"
+          accountType={t("Professional Instagram account")}
           availability="Official onboarding required"
-          description="Instagram messaging requires an eligible professional account and Meta's official Instagram Login flow. Browser sessions are never imported."
+          description={t("Instagram messaging requires an eligible professional account and Meta's official Instagram Login flow. Browser sessions are never imported.")}
           href="https://developers.facebook.com/docs/instagram-platform/instagram-api-with-instagram-login"
         />
         <MaxAccountPanel />
@@ -661,9 +814,9 @@ function AccountsPage({
           name="Viber"
           tone="viber"
           icon={<Send size={21} />}
-          accountType="Viber Bot"
+          accountType={t("Viber Bot")}
           availability="Not available in this build"
-          description="Viber's official bot API is designed for bot accounts. A native account adapter is not enabled in WALL-E yet."
+          description={t("Viber's official bot API is designed for bot accounts. A native account adapter is not enabled in WALL-E yet.")}
           href="https://developers.viber.com/docs/api/rest-bot-api/"
         />
       </div>
@@ -677,6 +830,7 @@ function ChatsPage({
   telegramStatus: TelegramStatus | null;
   onNavigate: (page: PageId) => void;
 }) {
+  const { t } = useI18n();
   const [accounts, setAccounts] = useState<TelegramAccountSummary[]>([]);
   const [accountId, setAccountId] = useState("");
   const [chats, setChats] = useState<TelegramClientChat[]>([]);
@@ -690,7 +844,13 @@ function ChatsPage({
   const [loading, setLoading] = useState(false);
   // Suggestions awaiting approval. Nothing produces one today because AI is
   // disabled for Telegram; the panel renders only when a suggestion exists.
-  const [aiSuggestion, setAiSuggestion] = useState<string | null>(null);
+  const [aiDraft, setAiDraft] = useState<{
+    chat: string;
+    suggestion: TelegramReplySuggestion;
+  } | null>(null);
+  const [aiAccess, setAiAccess] = useTelegramAiAccess();
+  const [aiBusy, setAiBusy] = useState(false);
+
 
   useEffect(() => {
     if (!telegramStatus?.authorization_ready) {
@@ -706,8 +866,8 @@ function ChatsPage({
             : (connected[0]?.account_id ?? ""),
         );
       })
-      .catch(() => setError("Telegram accounts could not be loaded."));
-  }, [telegramStatus?.authorization_ready]);
+      .catch(() => setError(t("Telegram accounts could not be loaded.")));
+  }, [telegramStatus?.authorization_ready, t]);
 
   useEffect(() => {
     if (!accountId) return;
@@ -726,10 +886,10 @@ function ChatsPage({
         );
       })
       .catch((next: unknown) =>
-        setError(typeof next === "string" ? next : "Telegram chats could not be loaded."),
+        setError(typeof next === "string" ? next : t("Telegram chats could not be loaded.")),
       )
       .finally(() => setLoading(false));
-  }, [accountId, query]);
+  }, [accountId, query, t]);
 
   // Pending copies are dropped as soon as Telegram's own copy arrives.
   const showServerMessages = (next: TelegramClientMessage[]) => {
@@ -749,7 +909,7 @@ function ChatsPage({
         })
         .catch((next: unknown) => {
           if (active) {
-            setError(typeof next === "string" ? next : "Messages could not be loaded.");
+            setError(typeof next === "string" ? next : t("Messages could not be loaded."));
           }
         });
     };
@@ -768,7 +928,7 @@ function ChatsPage({
       window.clearInterval(interval);
       void unlisten.then((stop) => stop?.());
     };
-  }, [accountId, chatId]);
+  }, [accountId, chatId, t]);
 
   const shownMessages = displayMessages(messages, pending, chatId);
 
@@ -791,8 +951,34 @@ function ChatsPage({
   };
 
   const selectedChat = chats.find((chat) => chat.chat_id === chatId) ?? null;
-  const send = () => {
-    const body = draft.trim();
+  const chatKey = `${accountId}:${chatId}`;
+  // A draft belongs to the chat it was made for and hides when you switch.
+  const aiSuggestion = aiDraft?.chat === chatKey ? aiDraft.suggestion : null;
+  const setAiSuggestion = (suggestion: TelegramReplySuggestion | null) =>
+    setAiDraft(suggestion ? { chat: chatKey, suggestion } : null);
+  const chatMode = aiAccess?.enabled ? chatAiMode(aiAccess, accountId, chatId) : "off";
+  const chatAiAllowed = chatMode !== "off";
+  const setChatMode = (mode: TelegramChatAiMode) => {
+    if (!accountId || !chatId) return;
+    void setTelegramChatAiMode(accountId, chatId, mode)
+      .then(setAiAccess)
+      .catch((next: unknown) =>
+        setError(typeof next === "string" ? next : t("The setting could not be saved.")),
+      );
+  };
+  const suggestReply = () => {
+    if (!accountId || !chatId) return;
+    setAiBusy(true);
+    setError("");
+    void suggestTelegramReply(accountId, chatId)
+      .then(setAiSuggestion)
+      .catch((next: unknown) =>
+        setError(typeof next === "string" ? next : t("AI request could not be completed.")),
+      )
+      .finally(() => setAiBusy(false));
+  };
+  const send = (text?: string) => {
+    const body = (text ?? draft).trim();
     if (!accountId || !chatId || !body) return;
     // Show the message at once; Telegram's echo (live event or history
     // refresh) replaces it. A failed send stays visible as "Not sent".
@@ -801,7 +987,7 @@ function ChatsPage({
       ...current,
       { local_id: localId, chat_id: chatId, text: body, sent_at_ms: Date.now(), state: "sending" },
     ]);
-    setDraft("");
+    if (text === undefined) setDraft("");
     setReplyTo(null);
     setLoading(true);
     setError("");
@@ -816,7 +1002,7 @@ function ChatsPage({
               : item,
           ),
         );
-        setError(typeof next === "string" ? next : "Telegram message was not sent.");
+        setError(typeof next === "string" ? next : t("Telegram message was not sent."));
       })
       .finally(() => setLoading(false));
   };
@@ -831,9 +1017,9 @@ function ChatsPage({
             <ShieldCheck size={18} />
             <span>
               {telegramStatus?.authorization_blocked_reason ??
-                "Telegram client readiness is unavailable."}{" "}
+                t("Telegram client readiness is unavailable.")}{" "}
               <button className="link-button" onClick={() => onNavigate("accounts")}>
-                Open Accounts
+                {t("Open Accounts")}
               </button>
             </span>
           </div>
@@ -853,22 +1039,22 @@ function ChatsPage({
         <div className="chats-notices">
           <EmptyState
             icon={<MessageSquare size={24} />}
-            title="No authorized Telegram accounts"
-            body="Connect an account in Accounts before opening its chats. Synthetic fixtures are available only in Developer Tools."
-            action="Open Accounts"
+            title={t("No authorized Telegram accounts")}
+            body={t("Connect an account in Accounts before opening its chats. Synthetic fixtures are available only in Developer Tools.")}
+            action={t("Open Accounts")}
             onAction={() => onNavigate("accounts")}
           />
         </div>
       )}
       {telegramStatus?.authorization_ready && accounts.length > 0 && (
         <div className="chat-layout">
-          <section className="chat-list-pane" aria-label="Telegram chats">
-            <div className="account-strip" role="tablist" aria-label="Telegram accounts">
+          <section className="chat-list-pane" aria-label={t("Telegram chats")}>
+            <div className="account-strip" role="tablist" aria-label={t("Telegram accounts")}>
               {accounts.map((account) => (
                 <button
                   role="tab"
                   aria-selected={account.account_id === accountId}
-                  aria-label={`${account.label} · Telegram · connected`}
+                  aria-label={t("{label} · Telegram · connected", { label: account.label })}
                   title={account.label}
                   className={`account-avatar${account.account_id === accountId ? " is-selected" : ""}`}
                   key={account.account_id}
@@ -879,8 +1065,8 @@ function ChatsPage({
               ))}
               <button
                 className="account-avatar is-add"
-                title="Add Telegram account"
-                aria-label="Add Telegram account"
+                title={t("Add Telegram account")}
+                aria-label={t("Add Telegram account")}
                 onClick={() => onNavigate("accounts")}
               >
                 <Plus size={15} />
@@ -891,34 +1077,34 @@ function ChatsPage({
                 className="ui-input"
                 value={query}
                 onChange={(event) => setQuery(event.target.value)}
-                placeholder="Search chats"
-                aria-label="Search Telegram chats"
+                placeholder={t("Search chats")}
+                aria-label={t("Search Telegram chats")}
               />
             </div>
             <div className="chat-rows">
-              {loading && chats.length === 0 && <p className="empty-copy">Loading chats…</p>}
-              {!loading && chats.length === 0 && <p className="empty-copy">No chats found.</p>}
+              {loading && chats.length === 0 && <p className="empty-copy">{t("Loading chats…")}</p>}
+              {!loading && chats.length === 0 && <p className="empty-copy">{t("No chats found.")}</p>}
               {chats.map((chat) => (
                 <button
                   className={`chat-row${chat.chat_id === chatId ? " is-selected" : ""}`}
                   // Chat automation is default-deny and no per-chat policy is
                   // exposed to the UI yet, so every conversation shows "muted".
                   data-status="disconnected"
-                  title="Automation off for this chat"
+                  title={t("Automation off for this chat")}
                   key={chat.chat_id}
                   onClick={() => setChatId(chat.chat_id)}
                 >
-                  <ChatAvatar title={chat.title} kind={chat.kind} />
+                  <ChatAvatar chat={chat} />
                   <span className="chat-row-text">
                     <span className="chat-row-top">
                       <strong>{chat.title}</strong>
                       {chat.unread_count > 0 && (
-                        <span className="chat-row-unread" aria-label={`${chat.unread_count} unread`}>
+                        <span className="chat-row-unread" aria-label={t("{count} unread", { count: chat.unread_count })}>
                           {chat.unread_count}
                         </span>
                       )}
                     </span>
-                    <small>{chatKindLabel(chat.kind)}</small>
+                    <small>{t(chatKindLabel(chat.kind))}</small>
                   </span>
                 </button>
               ))}
@@ -928,31 +1114,52 @@ function ChatsPage({
             {selectedChat ? (
               <>
                 <header className="conversation-header">
-                  <ChatAvatar title={selectedChat.title} kind={selectedChat.kind} />
+                  <ChatAvatar chat={selectedChat} />
                   <div className="conversation-title">
                     <h3>{selectedChat.title}</h3>
                     <span>
-                      {chatKindLabel(selectedChat.kind)}
+                      {t(chatKindLabel(selectedChat.kind))}
                       {selectedChat.unread_count > 0
-                        ? ` · ${selectedChat.unread_count} unread`
-                        : " · live Telegram data"}
+                        ? ` · ${t("{count} unread", { count: selectedChat.unread_count })}`
+                        : ` · ${t("live Telegram data")}`}
                     </span>
                   </div>
+                  {aiAccess?.enabled && (
+                    <div className="chat-ai-mode" role="group" aria-label={t("AI in this chat")}>
+                      {CHAT_AI_MODES.map((option) => (
+                        <button
+                          key={option.mode}
+                          className={chatMode === option.mode ? `is-selected is-${option.mode}` : undefined}
+                          aria-pressed={chatMode === option.mode}
+                          disabled={option.mode === "auto" && selectedChat.kind !== "direct"}
+                          title={
+                            option.mode === "auto" && selectedChat.kind !== "direct"
+                              ? t("Automatic replies are only available in one-to-one chats.")
+                              : t(option.hint)
+                          }
+                          onClick={() => setChatMode(option.mode)}
+                        >
+                          {t(option.label)}
+                        </button>
+                      ))}
+                    </div>
+                  )}
                   <button
                     className="icon-button"
-                    title={CHATS_ABOUT}
-                    aria-label="About this chat workspace"
+                    title={t(CHATS_ABOUT)}
+                    aria-label={t("About this chat workspace")}
                   >
                     <Info size={16} />
                   </button>
                 </header>
                 <div className="message-list" ref={messageListRef} onScroll={trackPinned}>
                   {shownMessages.length === 0 && (
-                    <p className="empty-copy">No messages in this chat.</p>
+                    <p className="empty-copy">{t("No messages in this chat.")}</p>
                   )}
                   {shownMessages.map((message) => (
                     <MessageBubble
                       key={message.message_id}
+                      accountId={accountId}
                       message={message}
                       variant={bubbleVariant(message)}
                       onReply={() => setReplyTo(message)}
@@ -960,17 +1167,31 @@ function ChatsPage({
                     />
                   ))}
                 </div>
+                {chatMode === "auto" && (
+                  <div className={`auto-reply-banner${aiAccess?.auto_reply.enabled ? "" : " is-idle"}`}>
+                    <Bot size={14} aria-hidden="true" />
+                    {aiAccess?.auto_reply.enabled
+                      ? t("AI replies in this chat on your behalf after {seconds} s of quiet.", {
+                          seconds: aiAccess.auto_reply.delay_seconds,
+                        })
+                      : t("This chat is set to Auto, but automatic replies are turned off on the AI Models page.")}
+                  </div>
+                )}
                 {replyTo && (
                   <div className="reply-banner">
-                    Replying to <strong>{replyTo.text.slice(0, 80)}</strong>
-                    <button className="icon-button" onClick={() => setReplyTo(null)} aria-label="Cancel reply"><X size={14} /></button>
+                    {t("Replying to")} <strong>{replyTo.text.slice(0, 80)}</strong>
+                    <button className="icon-button" onClick={() => setReplyTo(null)} aria-label={t("Cancel reply")}><X size={14} /></button>
                   </div>
                 )}
                 {aiSuggestion && (
                   <AiSuggestionPanel
                     suggestion={aiSuggestion}
+                    onSend={() => {
+                      send(aiSuggestion.text);
+                      setAiSuggestion(null);
+                    }}
                     onEdit={() => {
-                      setDraft(aiSuggestion);
+                      setDraft(aiSuggestion.text);
                       setAiSuggestion(null);
                     }}
                     onReject={() => setAiSuggestion(null)}
@@ -987,25 +1208,30 @@ function ChatsPage({
                         send();
                       }
                     }}
-                    placeholder="Write a Telegram message"
-                    aria-label="Telegram message"
+                    placeholder={t("Write a Telegram message")}
+                    aria-label={t("Telegram message")}
                     disabled={loading}
                   />
                   <Button
                     variant="accent-outline"
-                    icon={<Sparkles size={15} />}
-                    disabled
-                    title={AI_TELEGRAM_DISABLED}
+                    icon={aiBusy ? <RefreshCw size={15} className="spin" /> : <Sparkles size={15} />}
+                    disabled={!chatAiAllowed || aiBusy || loading}
+                    onClick={suggestReply}
+                    title={
+                      chatAiAllowed
+                        ? t("Sends the last 30 messages of this chat to your AI connection and shows a draft.")
+                        : t(AI_TELEGRAM_DISABLED)
+                    }
                   >
-                    Suggest AI reply
+                    {aiBusy ? t("Thinking…") : t("Suggest AI reply")}
                   </Button>
-                  <Button onClick={send} disabled={loading || !draft.trim()} icon={<Send size={15} />}>
-                    Send
+                  <Button onClick={() => send()} disabled={loading || !draft.trim()} icon={<Send size={15} />}>
+                    {t("Send")}
                   </Button>
                 </div>
               </>
             ) : (
-              <EmptyState icon={<MessageSquare size={24} />} title="Select a chat" body="Choose a Telegram conversation to load its message history." />
+              <EmptyState icon={<MessageSquare size={24} />} title={t("Select a chat")} body={t("Choose a Telegram conversation to load its message history.")} />
             )}
           </section>
         </div>
@@ -1015,11 +1241,17 @@ function ChatsPage({
 }
 
 const CHATS_ABOUT =
-  "A native Telegram client workspace backed by the authorized TDLib account. WALL-E does not send message content to AI providers.";
-const AI_TELEGRAM_DISABLED =
-  "AI is disabled for Telegram chats: Telegram data is never sent to an AI provider until platform permission is documented.";
+  "A native Telegram client workspace backed by the authorized TDLib account. Message content goes to an AI provider only for chats you allow, and only when you ask for a suggestion.";
+const CHAT_AI_MODES: { mode: TelegramChatAiMode; label: MessageKey; hint: MessageKey }[] = [
+  { mode: "off", label: "Off", hint: "AI does not read this chat." },
+  { mode: "suggest", label: "Suggest", hint: "AI reads this chat only when you ask for a suggestion." },
+  { mode: "auto", label: "Auto", hint: "AI replies in this chat on your behalf." },
+];
 
-function chatKindLabel(kind: TelegramClientChat["kind"]): string {
+const AI_TELEGRAM_DISABLED =
+  "AI is off for this chat. Turn on AI access on the AI Models page, then allow this chat.";
+
+function chatKindLabel(kind: TelegramClientChat["kind"]) {
   switch (kind) {
     case "direct":
       return "Direct chat";
@@ -1032,10 +1264,52 @@ function chatKindLabel(kind: TelegramClientChat["kind"]): string {
   }
 }
 
-function ChatAvatar({ title, kind }: { title: string; kind: TelegramClientChat["kind"] }) {
+/** Chat profile photo ("cover"). Shows the inline minithumbnail at once,
+ * loads the small photo when the row scrolls into view, and falls back to
+ * the title initial when there is no photo or it cannot be loaded. */
+function ChatAvatar({ chat }: { chat: TelegramClientChat }) {
+  const [ref, visible] = useNearViewport<HTMLSpanElement>();
+  const photo = chat.photo ?? null;
+  const key = `chat-photo:${chat.account_id}:${chat.chat_id}:${photo?.unique_id ?? "current"}`;
+  const [failedKey, setFailedKey] = useState<string | null>(null);
+  const [loadedKey, setLoadedKey] = useState<string | null>(null);
+  const enabled = Boolean(photo) && visible && failedKey !== key;
+
+  useEffect(() => {
+    if (!enabled || telegramMediaUrls.peek(key)) return;
+    let active = true;
+    telegramMediaUrls
+      .load(key, "image/jpeg", () => getTelegramChatPhoto(chat.account_id, chat.chat_id))
+      .then(() => {
+        if (active) setLoadedKey(key);
+      })
+      .catch(() => {
+        if (active) setFailedKey(key);
+      });
+    return () => {
+      active = false;
+    };
+  }, [enabled, key, chat.account_id, chat.chat_id]);
+
+  const url = photo && (loadedKey === key || visible) ? telegramMediaUrls.peek(key) : null;
+  const thumbnail = photo?.minithumbnail?.jpeg_base64;
+  const preview =
+    !url && thumbnail && /^[A-Za-z0-9+/]+={0,2}$/.test(thumbnail)
+      ? `data:image/jpeg;base64,${thumbnail}`
+      : null;
   return (
-    <span className={`chat-avatar${kind === "direct" ? " is-round" : " is-squircle"}`} aria-hidden="true">
-      {title.slice(0, 1).toUpperCase()}
+    <span
+      ref={ref}
+      className={`chat-avatar${chat.kind === "direct" ? " is-round" : " is-squircle"}${url || preview ? " has-photo" : ""}`}
+      aria-hidden="true"
+    >
+      {url ? (
+        <img src={url} alt="" draggable={false} />
+      ) : preview ? (
+        <img src={preview} alt="" className="is-preview" draggable={false} />
+      ) : (
+        chat.title.slice(0, 1).toUpperCase()
+      )}
     </span>
   );
 }
@@ -1050,16 +1324,19 @@ function bubbleVariant(message: TelegramClientMessage): BubbleVariant {
 }
 
 function MessageBubble({
+  accountId,
   message,
   variant,
   onReply,
   onDismiss,
 }: {
+  accountId: string;
   message: DisplayTelegramMessage;
   variant: BubbleVariant;
   onReply: () => void;
   onDismiss: () => void;
 }) {
+  const { t, tx } = useI18n();
   const local = message.local_state;
   const presentation = mediaPresentation(message);
   const showText = presentation.type === "none" || presentation.showText;
@@ -1076,24 +1353,28 @@ function MessageBubble({
       {variant === "incoming" && (
         <small className="message-sender">
           <span className="mono">{message.sender_id}</span>
-          {message.kind !== "text" ? ` · ${message.kind}` : ""}
+          {message.kind !== "text" ? ` · ${tx(message.kind.replaceAll("_", " "))}` : ""}
         </small>
       )}
-      <MessageMedia presentation={presentation} mediaName={message.media_name} />
+      <MessageMedia
+        presentation={presentation}
+        mediaName={message.media_name}
+        source={{ accountId, chatId: message.chat_id, messageId: message.message_id }}
+      />
       {showText && <p>{message.text}</p>}
       {presentation.type === "none" && message.media_name && <small>{message.media_name}</small>}
-      {local === "sending" && <small className="message-local-state">Sending…</small>}
+      {local === "sending" && <small className="message-local-state">{t("Sending…")}</small>}
       {local === "failed" && (
         <small className="message-local-state" data-status="error">
-          Not sent ·{" "}
+          {t("Not sent")} ·{" "}
           <button className="message-reply" onClick={onDismiss}>
-            Dismiss
+            {t("Dismiss")}
           </button>
         </small>
       )}
       {!local && (
         <button className="message-reply" onClick={onReply}>
-          Reply
+          {t("Reply")}
         </button>
       )}
     </article>
@@ -1102,95 +1383,401 @@ function MessageBubble({
 
 /** Inline media for a chat bubble. Renders only metadata TDLib delivered with
  * the message; nothing here downloads a file. */
+type MediaSource = { accountId: string; chatId: string; messageId: string };
+type MediaLoadState = "idle" | "loading" | "ready" | "error";
+
+/** Loads one message's media into an object URL. `enabled` gates the request:
+ * photos enable it once visible, audio only when the user presses play. */
+function useMediaUrl(source: MediaSource, type: string, enabled: boolean) {
+  const { accountId, chatId, messageId } = source;
+  const key = mediaKey(accountId, chatId, messageId);
+  const [attempt, setAttempt] = useState(0);
+  const [result, setResult] = useState<{
+    key: string;
+    attempt: number;
+    url: string | null;
+  } | null>(null);
+
+  useEffect(() => {
+    if (!enabled || telegramMediaUrls.peek(key)) return;
+    let active = true;
+    telegramMediaUrls
+      .load(key, type, () => getTelegramMessageMedia(accountId, chatId, messageId))
+      .then((url) => {
+        if (active) setResult({ key, attempt, url });
+      })
+      .catch(() => {
+        if (active) setResult({ key, attempt, url: null });
+      });
+    return () => {
+      active = false;
+    };
+  }, [enabled, key, type, attempt, accountId, chatId, messageId]);
+
+  const current = result?.key === key && result.attempt === attempt ? result : null;
+  const url = telegramMediaUrls.peek(key) ?? current?.url ?? null;
+  const state: MediaLoadState = url
+    ? "ready"
+    : current
+      ? "error"
+      : enabled
+        ? "loading"
+        : "idle";
+  return { url, state, retry: () => setAttempt((value) => value + 1) };
+}
+
+/** True once the element has scrolled into (or near) the viewport. */
+function useNearViewport<T extends Element>(): [RefObject<T | null>, boolean] {
+  const ref = useRef<T | null>(null);
+  const [visible, setVisible] = useState(() => typeof IntersectionObserver === "undefined");
+  useEffect(() => {
+    if (visible || !ref.current) return;
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((entry) => entry.isIntersecting)) {
+          setVisible(true);
+          observer.disconnect();
+        }
+      },
+      { rootMargin: "300px" },
+    );
+    observer.observe(ref.current);
+    return () => observer.disconnect();
+  }, [visible]);
+  return [ref, visible];
+}
+
+/** Media for a chat bubble. Photos load automatically when visible, audio
+ * loads on play, documents are saved through a native dialog, and video
+ * kinds stay labeled placeholders. */
 function MessageMedia({
   presentation,
   mediaName,
+  source,
 }: {
   presentation: MediaPresentation;
   mediaName: string | null;
+  source: MediaSource;
 }) {
+  const { tx } = useI18n();
   if (presentation.type === "none") return null;
   if (presentation.type === "placeholder") {
-    return <small className="message-media-placeholder">{presentation.label}</small>;
-  }
-  const { media } = presentation;
-  if (presentation.type === "photo") {
-    const size = fitWithin(media.width, media.height);
-    const src = minithumbnailSrc(media);
     return (
-      <figure className="message-photo" style={{ width: size.width, height: size.height }}>
-        {src ? (
-          <img src={src} alt="Photo preview" draggable={false} />
-        ) : (
-          <span className="message-photo-empty" aria-hidden="true" />
-        )}
-        <figcaption>
-          Photo
-          {media.file?.size_bytes != null ? ` · ${formatBytes(media.file.size_bytes)}` : ""}
-        </figcaption>
-      </figure>
+      <small className="message-media-placeholder">
+        {presentation.label.split(" · ").map((part) => tx(part)).join(" · ")}
+      </small>
     );
   }
+  if (presentation.type === "photo") {
+    return <PhotoMedia media={presentation.media} source={source} />;
+  }
+  if (presentation.type === "document") {
+    return <DocumentMedia media={presentation.media} name={presentation.name} source={source} />;
+  }
+  return (
+    <AudioMedia
+      media={presentation.media}
+      voice={presentation.voice}
+      mediaName={mediaName}
+      source={source}
+    />
+  );
+}
+
+function PhotoMedia({ media, source }: { media: TelegramMedia; source: MediaSource }) {
+  const { t } = useI18n();
+  const [ref, visible] = useNearViewport<HTMLElement>();
+  const { url, state, retry } = useMediaUrl(source, mediaBlobType("photo", null), visible);
+  const [viewing, setViewing] = useState(false);
+  const size = fitWithin(media.width, media.height);
+  const preview = minithumbnailSrc(media);
+  return (
+    <figure
+      ref={ref}
+      className={`message-photo${url ? " is-loaded" : ""}`}
+      style={{ width: size.width, height: size.height }}
+    >
+      {url ? (
+        <button
+          className="message-photo-open"
+          onClick={() => setViewing(true)}
+          aria-label={t("Open photo")}
+        >
+          <img src={url} alt={t("Photo")} draggable={false} />
+        </button>
+      ) : preview ? (
+        <img src={preview} alt="" aria-hidden="true" draggable={false} />
+      ) : (
+        <span className="message-photo-empty" aria-hidden="true" />
+      )}
+      {state === "loading" && (
+        <span className="message-photo-status" role="status" aria-label={t("Loading photo…")}>
+          <RefreshCw size={16} className="spin" aria-hidden="true" />
+        </span>
+      )}
+      {state === "error" && (
+        <button className="message-photo-status is-error" onClick={retry}>
+          <RotateCcw size={14} aria-hidden="true" /> {t("Photo could not be loaded. Retry")}
+        </button>
+      )}
+      {!url && (
+        <figcaption>
+          {t("Photo")}
+          {media.file?.size_bytes != null ? ` · ${formatBytes(media.file.size_bytes)}` : ""}
+        </figcaption>
+      )}
+      {viewing && url && <PhotoViewer url={url} onClose={() => setViewing(false)} />}
+    </figure>
+  );
+}
+
+function PhotoViewer({ url, onClose }: { url: string; onClose: () => void }) {
+  const { t } = useI18n();
+  useEffect(() => {
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === "Escape") onClose();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [onClose]);
+  // Rendered into <body> so the overlay sits above the sidebar's stacking
+  // context; the theme class is copied so colours still follow the app.
+  return createPortal(
+    <div className="photo-viewer" role="dialog" aria-modal="true" aria-label={t("Photo")} onClick={onClose}>
+      <button className="photo-viewer-close" onClick={onClose} aria-label={t("Close")}>
+        <X size={18} />
+      </button>
+      <img src={url} alt={t("Photo")} onClick={(event) => event.stopPropagation()} />
+    </div>,
+    document.body,
+  );
+}
+
+function AudioMedia({
+  media,
+  voice,
+  mediaName,
+  source,
+}: {
+  media: TelegramMedia;
+  voice: boolean;
+  mediaName: string | null;
+  source: MediaSource;
+}) {
+  const { t } = useI18n();
+  const [requested, setRequested] = useState(false);
+  const { url, state, retry } = useMediaUrl(
+    source,
+    mediaBlobType(voice ? "voice" : "audio", media.mime_type),
+    requested,
+  );
+  const audioRef = useRef<HTMLAudioElement | null>(null);
+  const [playing, setPlaying] = useState(false);
+  const [position, setPosition] = useState(0);
+  const [duration, setDuration] = useState<number | null>(media.duration_seconds);
+  const [playbackError, setPlaybackError] = useState(false);
+  const autoplay = useRef(false);
+
+  useEffect(() => {
+    const audio = audioRef.current;
+    if (!url || !audio || !autoplay.current) return;
+    autoplay.current = false;
+    audio.play().catch(() => setPlaybackError(true));
+  }, [url]);
+
+  const toggle = () => {
+    setPlaybackError(false);
+    const audio = audioRef.current;
+    if (!url) {
+      autoplay.current = true;
+      if (state === "error") retry();
+      setRequested(true);
+      return;
+    }
+    if (!audio) return;
+    if (audio.paused) {
+      audio.play().catch(() => setPlaybackError(true));
+    } else {
+      audio.pause();
+    }
+  };
+
+  const seek = (event: ReactMouseEvent<HTMLElement>) => {
+    const audio = audioRef.current;
+    if (!audio || !url || !duration) return;
+    const rect = event.currentTarget.getBoundingClientRect();
+    const ratio = Math.min(1, Math.max(0, (event.clientX - rect.left) / rect.width));
+    audio.currentTime = ratio * duration;
+    setPosition(audio.currentTime);
+  };
+
   const bars = waveformBars(media.waveform);
-  const title = presentation.voice
-    ? "Voice message"
-    : [media.performer, media.title].filter(Boolean).join(" — ") || mediaName || "Audio";
+  const progress = playbackProgress(position, duration ?? 0);
+  const title = voice
+    ? t("Voice message")
+    : [media.performer, media.title].filter(Boolean).join(" — ") || mediaName || t("Audio");
+  const loading = requested && state === "loading";
   return (
     <div className="message-audio" role="group" aria-label={title}>
       <button
         className="message-audio-play"
-        disabled
-        aria-label="Play (media download is not enabled yet)"
-        title="Media download is not enabled yet"
+        onClick={toggle}
+        disabled={loading}
+        aria-label={playing ? t("Pause") : t("Play")}
+        title={playing ? t("Pause") : t("Play")}
       >
-        <Play size={14} aria-hidden="true" />
+        {loading ? (
+          <RefreshCw size={14} className="spin" aria-hidden="true" />
+        ) : playing ? (
+          <Pause size={14} aria-hidden="true" />
+        ) : (
+          <Play size={14} aria-hidden="true" />
+        )}
       </button>
       <div className="message-audio-body">
-        {presentation.voice && bars.length > 0 ? (
-          <span className="message-audio-wave" aria-hidden="true">
+        {voice && bars.length > 0 ? (
+          <span className="message-audio-wave" aria-hidden="true" onClick={seek}>
             {bars.map((height, index) => (
-              <i key={index} style={{ height: `${Math.round(height * 100)}%` }} />
+              <i
+                key={index}
+                className={(index + 0.5) / bars.length <= progress ? "is-played" : undefined}
+                style={{ height: `${Math.round(height * 100)}%` }}
+              />
             ))}
           </span>
         ) : (
           <>
-            {!presentation.voice && <span className="message-audio-title">{title}</span>}
-            <span className="message-audio-track" aria-hidden="true" />
+            {!voice && <span className="message-audio-title">{title}</span>}
+            <span className="message-audio-track" aria-hidden="true" onClick={seek}>
+              <i style={{ width: `${Math.round(progress * 100)}%` }} />
+            </span>
           </>
         )}
         <small className="mono">
-          {media.duration_seconds != null ? formatDuration(media.duration_seconds) : "--:--"}
+          {playing || position > 0
+            ? `${formatDuration(position)} / ${duration != null ? formatDuration(duration) : "--:--"}`
+            : duration != null
+              ? formatDuration(duration)
+              : "--:--"}
           {media.file?.size_bytes != null ? ` · ${formatBytes(media.file.size_bytes)}` : ""}
         </small>
+        {state === "error" && (
+          <small className="warning-text">{t("Audio could not be loaded. Press play to retry.")}</small>
+        )}
+        {playbackError && (
+          <small className="warning-text">{t("This audio format cannot be played on this system.")}</small>
+        )}
       </div>
+      {url && (
+        <audio
+          ref={audioRef}
+          src={url}
+          preload="metadata"
+          onPlay={() => setPlaying(true)}
+          onPause={() => setPlaying(false)}
+          onEnded={() => {
+            setPlaying(false);
+            setPosition(0);
+          }}
+          onTimeUpdate={(event) => setPosition(event.currentTarget.currentTime)}
+          onLoadedMetadata={(event) => {
+            const next = event.currentTarget.duration;
+            if (Number.isFinite(next) && next > 0) setDuration(next);
+          }}
+          onError={() => setPlaybackError(true)}
+        />
+      )}
+    </div>
+  );
+}
+
+function DocumentMedia({
+  media,
+  name,
+  source,
+}: {
+  media: TelegramMedia;
+  name: string;
+  source: MediaSource;
+}) {
+  const { t, tx } = useI18n();
+  const [state, setState] = useState<"idle" | "saving" | "saved" | "error">("idle");
+  const [error, setError] = useState("");
+  const save = () => {
+    setState("saving");
+    setError("");
+    void saveTelegramDocument(source.accountId, source.chatId, source.messageId)
+      .then((saved) => setState(saved ? "saved" : "idle"))
+      .catch((reason: unknown) => {
+        setState("error");
+        setError(typeof reason === "string" ? reason : t("The document could not be saved."));
+      });
+  };
+  return (
+    <div className="message-document">
+      <span className="message-document-icon" aria-hidden="true">
+        <FileText size={18} />
+      </span>
+      <div className="message-document-body">
+        <strong title={name}>{tx(name)}</strong>
+        <small className="mono">
+          {media.file?.size_bytes != null ? formatBytes(media.file.size_bytes) : t("Document")}
+          {state === "saved" ? ` · ${t("Saved")}` : ""}
+        </small>
+        {state === "error" && <small className="warning-text">{error}</small>}
+      </div>
+      <button
+        className="message-document-save"
+        onClick={save}
+        disabled={state === "saving"}
+        aria-label={t("Save document")}
+        title={t("Save document")}
+      >
+        {state === "saving" ? (
+          <RefreshCw size={14} className="spin" aria-hidden="true" />
+        ) : state === "saved" ? (
+          <Check size={14} aria-hidden="true" />
+        ) : (
+          <Download size={14} aria-hidden="true" />
+        )}
+      </button>
     </div>
   );
 }
 
 function AiSuggestionPanel({
   suggestion,
+  onSend,
   onEdit,
   onReject,
 }: {
-  suggestion: string;
+  suggestion: TelegramReplySuggestion;
+  onSend: () => void;
   onEdit: () => void;
   onReject: () => void;
 }) {
+  const { t } = useI18n();
   return (
-    <section className="ai-suggestion" aria-label="AI suggested reply awaiting approval">
+    <section className="ai-suggestion" aria-label={t("AI suggested reply awaiting approval")}>
       <span className="ai-disclosure">
-        <Sparkles size={12} aria-hidden="true" /> AI suggested reply
+        <Sparkles size={12} aria-hidden="true" /> {t("AI suggested reply")}
+        <small>
+          {" · "}
+          {t("{label} · {model} · read {count} messages", {
+            label: suggestion.connection_label,
+            model: suggestion.model,
+            count: suggestion.context_messages,
+          })}
+        </small>
       </span>
-      <p>{suggestion}</p>
+      <p>{suggestion.text}</p>
       <div className="ai-suggestion-actions">
-        <Button disabled title={AI_TELEGRAM_DISABLED}>
-          Send
-        </Button>
+        <Button onClick={onSend}>{t("Send")}</Button>
         <Button variant="accent-outline" onClick={onEdit}>
-          Edit
+          {t("Edit")}
         </Button>
         <Button variant="ghost" onClick={onReject}>
-          Reject
+          {t("Reject")}
         </Button>
       </div>
     </section>
@@ -1210,19 +1797,20 @@ function TelegramAuthorizationPage({
   onStatusChanged: () => void;
   onOpenChats: () => void;
 }) {
+  const { t } = useI18n();
   return (
     <>
       <PageHeader
-        eyebrow="Telegram authorization"
-        title="Connect Telegram to WALL-E"
-        description="Authorize your own Telegram account inside WALL-E. WALL-E is a third-party client; it does not copy sessions from Telegram or another application."
+        eyebrow={t("Telegram authorization")}
+        title={t("Connect Telegram to WALL-E")}
+        description={t("Authorize your own Telegram account inside WALL-E. WALL-E is a third-party client; it does not copy sessions from Telegram or another application.")}
         action={
           <Button
             variant="ghost"
             icon={<ArrowRight size={16} />}
             onClick={onBack}
           >
-            Back to accounts
+            {t("Back to accounts")}
           </Button>
         }
       />
@@ -1236,25 +1824,14 @@ function TelegramAuthorizationPage({
     </>
   );
 }
-function AiModelsPage() {
-  return (
-    <>
-      <PageHeader
-        eyebrow="AI Models"
-        title="Providers and playground"
-        description="Configure a provider explicitly, test the connection, and experiment with text that you enter yourself. Messenger data is excluded."
-      />
-      <AiProviderPanel />
-    </>
-  );
-}
 function TasksPage() {
+  const { t } = useI18n();
   return (
     <>
       <PageHeader
-        eyebrow="Tasks"
-        title="Scheduled automation"
-        description="Create reminders, standalone AI requests, and synthetic messenger actions that run inside the existing local runtime."
+        eyebrow={t("Tasks")}
+        title={t("Scheduled automation")}
+        description={t("Create reminders, standalone AI requests, and synthetic messenger actions that run inside the existing local runtime.")}
       />
       <TasksPanel />
     </>
@@ -1271,12 +1848,13 @@ function AutomationPage({
   updateSetting: (next: RuntimeSettings) => void;
   updateStatus: (command: RuntimeCommand) => void;
 }) {
+  const { t } = useI18n();
   return (
     <>
       <PageHeader
-        eyebrow="Automation"
-        title="Runtime controls"
-        description="Pause, resume, or stop local automation. Every control is reversible except an in-flight external operation, which is never retried automatically when its outcome is ambiguous."
+        eyebrow={t("Automation")}
+        title={t("Runtime controls")}
+        description={t("Pause, resume, or stop local automation. Every control is reversible except an in-flight external operation, which is never retried automatically when its outcome is ambiguous.")}
       />
       <RuntimeCard
         status={status}
@@ -1286,24 +1864,24 @@ function AutomationPage({
       />
       <section className="section-block">
         <SectionHeading
-          eyebrow="Operational behavior"
-          title="What WALL-E does in the background"
+          eyebrow={t("Operational behavior")}
+          title={t("What WALL-E does in the background")}
         />
         <div className="feature-grid">
           <Feature
             icon={<RefreshCw size={19} />}
-            title="Safe restart recovery"
-            body="The existing runtime resumes persisted tasks and marks unfinished work according to its recovery rules."
+            title={t("Safe restart recovery")}
+            body={t("The existing runtime resumes persisted tasks and marks unfinished work according to its recovery rules.")}
           />
           <Feature
             icon={<Power size={19} />}
-            title="Emergency stop"
-            body="The kill switch blocks new automation dispatch and must be explicitly reset before work resumes."
+            title={t("Emergency stop")}
+            body={t("The kill switch blocks new automation dispatch and must be explicitly reset before work resumes.")}
           />
           <Feature
             icon={<WifiOff size={19} />}
-            title="No detached work"
-            body="Background work is owned by the runtime and follows its cancellation and graceful shutdown path."
+            title={t("No detached work")}
+            body={t("Background work is owned by the runtime and follows its cancellation and graceful shutdown path.")}
           />
         </div>
       </section>
@@ -1311,33 +1889,35 @@ function AutomationPage({
   );
 }
 function WorkflowsPage() {
+  const { t } = useI18n();
   return (
     <>
       <PageHeader
-        eyebrow="Workflows"
-        title="Workflow builder"
-        description="Compose conditional automations when the workflow editor is ready."
+        eyebrow={t("Workflows")}
+        title={t("Workflow builder")}
+        description={t("Compose conditional automations when the workflow editor is ready.")}
       />
       <EmptyState
         icon={<Network size={24} />}
-        title="Workflow editor is not enabled yet"
-        body="The current MVP provides persistent Tasks with safe local actions. This page is reserved for conditional workflow composition."
-        action="Create a task"
+        title={t("Workflow editor is not enabled yet")}
+        body={t("The current MVP provides persistent Tasks with safe local actions. This page is reserved for conditional workflow composition.")}
+        action={t("Create a task")}
       />
     </>
   );
 }
 function ActivityPage({ status }: { status: RuntimeStatus }) {
+  const { t, tx } = useI18n();
   return (
     <>
       <PageHeader
-        eyebrow="Activity"
-        title="Runtime activity"
-        description="A transparent view of what the local runtime is doing."
+        eyebrow={t("Activity")}
+        title={t("Runtime activity")}
+        description={t("A transparent view of what the local runtime is doing.")}
       />
       <div className="activity-grid">
         <section className="panel">
-          <SectionHeading eyebrow="Current state" title="Runtime health" />
+          <SectionHeading eyebrow={t("Current state")} title={t("Runtime health")} />
           <div className="health-row">
             <span
               className={`health-indicator ${status.background_active ? "is-ready" : "is-muted"}`}
@@ -1345,38 +1925,44 @@ function ActivityPage({ status }: { status: RuntimeStatus }) {
             <div>
               <strong>
                 {status.background_active
-                  ? "Background runtime active"
-                  : "Background runtime inactive"}
+                  ? t("Background runtime active")
+                  : t("Background runtime inactive")}
               </strong>
               <p>
-                {status.runtime_state.replaceAll("_", " ")} · {status.message}
+                {tx(status.runtime_state.replaceAll("_", " "))} · {status.message}
               </p>
             </div>
           </div>
           <div className="detail-list">
             <Detail
-              label="Automation"
-              value={status.automation_paused ? "Paused" : "Ready"}
+              label={t("Automation")}
+              value={status.automation_paused ? t("Paused") : t("Ready")}
             />
             <Detail
-              label="Emergency stop"
-              value={status.emergency_stop ? "Enabled" : "Clear"}
+              label={t("Emergency stop")}
+              value={status.emergency_stop ? t("Enabled") : t("Clear")}
             />
             <Detail
-              label="Notifications"
-              value={status.notifications_enabled ? "Enabled" : "Disabled"}
+              label={t("Notifications")}
+              value={status.notifications_enabled ? t("Enabled") : t("Disabled")}
             />
           </div>
         </section>
         <EmptyState
           icon={<Activity size={24} />}
-          title="No activity events yet"
-          body="Event history will appear here as the runtime records task and connection activity. The current backend does not fabricate events."
+          title={t("No activity events yet")}
+          body={t("Event history will appear here as the runtime records task and connection activity. The current backend does not fabricate events.")}
         />
       </div>
     </>
   );
 }
+const THEME_OPTIONS = [
+  { id: "dark", label: "Dark" },
+  { id: "light", label: "Light blue" },
+  { id: "mint", label: "Light green" },
+] as const satisfies readonly { id: Theme; label: MessageKey }[];
+
 function SettingsPage({
   settings,
   updateSetting,
@@ -1384,6 +1970,8 @@ function SettingsPage({
   updateStatus,
   theme,
   setTheme,
+  language,
+  setLanguage,
 }: {
   settings: RuntimeSettings;
   updateSetting: (next: RuntimeSettings) => void;
@@ -1391,55 +1979,75 @@ function SettingsPage({
   updateStatus: (command: RuntimeCommand) => void;
   theme: Theme;
   setTheme: (theme: Theme) => void;
+  language: Language;
+  setLanguage: (language: Language) => void;
 }) {
+  const { t } = useI18n();
   return (
     <>
       <PageHeader
-        eyebrow="Settings"
-        title="Workspace preferences"
-        description="Control how WALL-E starts, stays available, and presents itself on this device."
+        eyebrow={t("Settings")}
+        title={t("Workspace preferences")}
+        description={t("Control how WALL-E starts, stays available, and presents itself on this device.")}
       />
       <section className="settings-grid">
         <section className="panel">
-          <SectionHeading eyebrow="Appearance" title="Theme" />
-          <div className="theme-choice-grid">
-            <button
-              className={`theme-choice ${theme === "dark" ? "is-selected" : ""}`}
-              onClick={() => setTheme("dark")}
-            >
-              <Moon size={19} />
-              <span>Dark</span>
-              {theme === "dark" && <Check size={16} />}
-            </button>
-            <button
-              className={`theme-choice ${theme === "light" ? "is-selected" : ""}`}
-              onClick={() => setTheme("light")}
-            >
-              <Sun size={19} />
-              <span>Light</span>
-              {theme === "light" && <Check size={16} />}
-            </button>
+          <SectionHeading eyebrow={t("Appearance")} title={t("Theme")} />
+          <div className="theme-choice-grid has-three">
+            {THEME_OPTIONS.map((option) => (
+              <button
+                key={option.id}
+                className={`theme-choice ${theme === option.id ? "is-selected" : ""}`}
+                aria-pressed={theme === option.id}
+                onClick={() => setTheme(option.id)}
+              >
+                <span className={`theme-swatch is-${option.id}`} aria-hidden="true" />
+                <span>{t(option.label)}</span>
+                {theme === option.id && <Check size={16} />}
+              </button>
+            ))}
           </div>
         </section>
         <section className="panel">
-          <SectionHeading eyebrow="Runtime" title="Startup and notifications" />
+          <SectionHeading eyebrow={t("Language")} title={t("Interface language")} />
+          <p className="panel-copy">
+            {t("Choose the language used across the WALL-E interface.")}
+          </p>
+          <div className="theme-choice-grid language-choice-grid">
+            {LANGUAGES.map((option) => (
+              <button
+                key={option.id}
+                className={`theme-choice ${language === option.id ? "is-selected" : ""}`}
+                aria-pressed={language === option.id}
+                lang={option.id}
+                onClick={() => setLanguage(option.id)}
+              >
+                <Languages size={19} />
+                <span>{option.nativeName}</span>
+                {language === option.id && <Check size={16} />}
+              </button>
+            ))}
+          </div>
+        </section>
+        <section className="panel">
+          <SectionHeading eyebrow={t("Runtime")} title={t("Startup and notifications")} />
           <div className="toggle-stack">
             <Toggle
-              label="Start with my user session"
+              label={t("Start with my user session")}
               checked={settings.autostart_enabled}
               onChange={(checked) =>
                 updateSetting({ ...settings, autostart_enabled: checked })
               }
             />
             <Toggle
-              label="Close the window to tray"
+              label={t("Close the window to tray")}
               checked={settings.close_to_tray}
               onChange={(checked) =>
                 updateSetting({ ...settings, close_to_tray: checked })
               }
             />
             <Toggle
-              label="Show status notifications"
+              label={t("Show status notifications")}
               checked={settings.notifications_enabled}
               onChange={(checked) =>
                 updateSetting({ ...settings, notifications_enabled: checked })
@@ -1449,10 +2057,9 @@ function SettingsPage({
         </section>
       </section>
       <section className="panel danger-panel">
-        <SectionHeading eyebrow="Safety" title="Emergency controls" />
+        <SectionHeading eyebrow={t("Safety")} title={t("Emergency controls")} />
         <p className="panel-copy">
-          Use the emergency stop when you need to prevent new automation
-          dispatch immediately.
+          {t("Use the emergency stop when you need to prevent new automation dispatch immediately.")}
         </p>
         <Button
           variant={status.emergency_stop ? "warning" : "danger"}
@@ -1465,7 +2072,7 @@ function SettingsPage({
             )
           }
         >
-          {status.emergency_stop ? "Reset emergency stop" : "Emergency stop"}
+          {status.emergency_stop ? t("Reset emergency stop") : t("Emergency stop")}
         </Button>
       </section>
     </>
@@ -1476,18 +2083,18 @@ function DeveloperToolsPage({
 }: {
   telegramStatus: TelegramStatus | null;
 }) {
+  const { t } = useI18n();
   return (
     <>
       <PageHeader
-        eyebrow="Developer Tools"
-        title="Diagnostics and synthetic fixtures"
-        description="Technical readiness checks and deterministic test data live here so the normal workspace stays focused."
+        eyebrow={t("Developer Tools")}
+        title={t("Diagnostics and synthetic fixtures")}
+        description={t("Technical readiness checks and deterministic test data live here so the normal workspace stays focused.")}
       />
       <div className="notice-banner warning">
         <TriangleAlert size={18} />
         <span>
-          Everything in this section is synthetic or diagnostic. It never
-          authorizes a real account by itself.
+          {t("Everything in this section is synthetic or diagnostic. It never authorizes a real account by itself.")}
         </span>
       </div>
       <TelegramDiagnostics status={telegramStatus} />
@@ -1507,28 +2114,29 @@ function RuntimeCard({
   updateSetting: (next: RuntimeSettings) => void;
   updateStatus: (command: RuntimeCommand) => void;
 }) {
+  const { t, tx } = useI18n();
   return (
     <section className="panel runtime-card">
       <div className="panel-heading">
         <div>
-          <span className="eyebrow">Always Active runtime</span>
+          <span className="eyebrow">{t("Always Active runtime")}</span>
           <h2>
             {status.automation_paused
-              ? "Automation is paused"
+              ? t("Automation is paused")
               : status.emergency_stop
-                ? "Automation is stopped"
-                : "Automation is ready"}
+                ? t("Automation is stopped")
+                : t("Automation is ready")}
           </h2>
           <p>
             {status.background_active
-              ? "The Rust supervisor is running in the background."
-              : "The desktop runtime is not reporting an active supervisor."}
+              ? t("The Rust supervisor is running in the background.")
+              : t("The desktop runtime is not reporting an active supervisor.")}
           </p>
         </div>
         <span
           className={`state-badge ${status.emergency_stop ? "danger" : status.automation_paused ? "warning" : "success"}`}
         >
-          {status.runtime_state.replaceAll("_", " ")}
+          {tx(status.runtime_state.replaceAll("_", " "))}
         </span>
       </div>
       <div className="control-row">
@@ -1545,7 +2153,7 @@ function RuntimeCard({
             )
           }
         >
-          {status.automation_paused ? "Resume automation" : "Pause automation"}
+          {status.automation_paused ? t("Resume automation") : t("Pause automation")}
         </Button>
         <Button
           variant={status.emergency_stop ? "warning" : "danger"}
@@ -1558,26 +2166,26 @@ function RuntimeCard({
             )
           }
         >
-          {status.emergency_stop ? "Reset emergency stop" : "Emergency stop"}
+          {status.emergency_stop ? t("Reset emergency stop") : t("Emergency stop")}
         </Button>
       </div>
       <div className="toggle-grid">
         <Toggle
-          label="Start with user session"
+          label={t("Start with user session")}
           checked={settings.autostart_enabled}
           onChange={(checked) =>
             updateSetting({ ...settings, autostart_enabled: checked })
           }
         />
         <Toggle
-          label="Close to tray"
+          label={t("Close to tray")}
           checked={settings.close_to_tray}
           onChange={(checked) =>
             updateSetting({ ...settings, close_to_tray: checked })
           }
         />
         <Toggle
-          label="Status notifications"
+          label={t("Status notifications")}
           checked={settings.notifications_enabled}
           onChange={(checked) =>
             updateSetting({ ...settings, notifications_enabled: checked })
@@ -1595,6 +2203,7 @@ function TelegramPanel({
   status: TelegramStatus | null;
   onConnect: () => void;
 }) {
+  const { t, tx } = useI18n();
   return (
     <section className="panel platform-panel platform-telegram">
       <div className="panel-heading">
@@ -1603,45 +2212,46 @@ function TelegramPanel({
             <Send size={20} />
           </span>
           <div>
-            <span className="eyebrow">Telegram · official TDLib</span>
-            <h2>Telegram account</h2>
+            <span className="eyebrow">{t("Telegram · official TDLib")}</span>
+            <h2>{t("Telegram account")}</h2>
             <p>
-              WALL-E presents TDLib's authorization state without impersonating
-              Telegram or importing browser sessions.
+              {t("WALL-E presents TDLib's authorization state without impersonating Telegram or importing browser sessions.")}
             </p>
           </div>
         </div>
         <StateBadge
           value={
             status?.authenticated
-              ? "Connected"
-              : (status?.state?.replaceAll("_", " ") ?? "Status unavailable")
+              ? t("Connected")
+              : status?.state
+                ? tx(status.state.replaceAll("_", " "))
+                : t("Status unavailable")
           }
         />
       </div>
       <div className="telegram-status-grid">
         <Detail
-          label="Integration"
-          value={status?.integration?.replaceAll("_", " ") ?? "official TDLib"}
+          label={t("Integration")}
+          value={status?.integration?.replaceAll("_", " ") ?? t("official TDLib")}
         />
-        <Detail label="Account" value={status?.account ?? "None connected"} />
+        <Detail label={t("Account")} value={status?.account ?? t("None connected")} />
         <Detail
-          label="Authorization"
-          value={status?.authorization?.replaceAll("_", " ") ?? "Disabled"}
+          label={t("Authorization")}
+          value={status?.authorization?.replaceAll("_", " ") ?? t("Disabled")}
         />
         <Detail
-          label="Security gate"
-          value={status?.security_ready ? "Ready" : "Blocked by default"}
+          label={t("Security gate")}
+          value={status?.security_ready ? t("Ready") : t("Blocked by default")}
         />
       </div>
       <p className="platform-note">
         <ShieldCheck size={16} />
         {status?.authorization_blocked_reason ??
-          "The backend will report when the approved authorization session is ready."}
+          t("The backend will report when the approved authorization session is ready.")}
       </p>
       <div className="control-row secondary-row">
         <Button icon={<Send size={15} />} onClick={onConnect}>
-          Connect Telegram
+          {t("Connect Telegram")}
         </Button>
         <a
           className="button secondary"
@@ -1649,94 +2259,94 @@ function TelegramPanel({
           target="_blank"
           rel="noreferrer"
         >
-          <ExternalLink size={15} /> Read official TDLib authorization guidance
+          <ExternalLink size={15} /> {t("Read official TDLib authorization guidance")}
         </a>
       </div>
       <span className="inline-message">
-        The authorization experience opens on its own page. Account status comes
-        from TDLib.
+        {t("The authorization experience opens on its own page. Account status comes from TDLib.")}
       </span>
     </section>
   );
 }
 function TelegramDiagnostics({ status }: { status: TelegramStatus | null }) {
+  const { t } = useI18n();
   return (
     <section className="panel diagnostic-panel">
-      <SectionHeading eyebrow="Native readiness" title="TDLib diagnostics" />
+      <SectionHeading eyebrow={t("Native readiness")} title={t("TDLib diagnostics")} />
       <div className="detail-grid">
         <Detail
-          label="Build mode"
+          label={t("Build mode")}
           value={status?.debug_build ? "debug" : "release"}
         />
         <Detail
-          label="Debug opt-in variable"
+          label={t("Debug opt-in variable")}
           value={status?.authorization_opt_in_present ? "present" : "absent"}
         />
         <Detail
-          label="Runtime state"
-          value={status?.state?.replaceAll("_", " ") ?? "Unavailable"}
+          label={t("Runtime state")}
+          value={status?.state?.replaceAll("_", " ") ?? t("Unavailable")}
           status={statusTone(status?.state ?? "unavailable")}
         />
         <Detail
-          label="Supervisor"
-          value={status?.supervisor_state?.replaceAll("_", " ") ?? "Unavailable"}
+          label={t("Supervisor")}
+          value={status?.supervisor_state?.replaceAll("_", " ") ?? t("Unavailable")}
           status={statusTone(status?.supervisor_state ?? "unavailable")}
         />
         <Detail
-          label="Last init failure"
-          value={status?.last_initialization_failure_category ?? "None"}
+          label={t("Last init failure")}
+          value={status?.last_initialization_failure_category ?? t("None")}
           mono
           status={status?.last_initialization_failure_category ? "error" : undefined}
         />
         <Detail
-          label="Native transport"
+          label={t("Native transport")}
           value={
-            status?.native_transport?.replaceAll("_", " ") ?? "Unavailable"
+            status?.native_transport?.replaceAll("_", " ") ?? t("Unavailable")
           }
           status={statusTone(status?.native_transport ?? "unavailable")}
         />
         <Detail
-          label="Native client"
-          value={status?.native_client?.replaceAll("_", " ") ?? "Not checked"}
+          label={t("Native client")}
+          value={status?.native_client?.replaceAll("_", " ") ?? t("Not checked")}
           status={statusTone(status?.native_client ?? "not checked")}
         />
         <Detail
-          label="TDLib version"
-          value={status?.tdlib_version ?? "Not verified"}
+          label={t("TDLib version")}
+          value={status?.tdlib_version ?? t("Not verified")}
           mono
         />
         <Detail
-          label="Authorization gate"
+          label={t("Authorization gate")}
           value={
             status?.authorization_enabled
-              ? "open (debug approval detected)"
-              : "closed (explicit approval required)"
+              ? t("open (debug approval detected)")
+              : t("closed (explicit approval required)")
           }
           status={status?.authorization_enabled ? "connected" : "disconnected"}
         />
         <Detail
-          label="Application config"
-          value={status?.application_config?.replaceAll("_", " ") ?? "Unavailable"}
+          label={t("Application config")}
+          value={status?.application_config?.replaceAll("_", " ") ?? t("Unavailable")}
           status={statusTone(status?.application_config ?? "unavailable")}
         />
         <Detail
-          label="Credential vault"
+          label={t("Credential vault")}
           value={
-            status?.credential_vault?.replaceAll("_", " ") ?? "Unavailable"
+            status?.credential_vault?.replaceAll("_", " ") ?? t("Unavailable")
           }
           status={statusTone(status?.credential_vault ?? "unavailable")}
         />
         <Detail
-          label="Protected storage"
+          label={t("Protected storage")}
           value={
-            status?.protected_storage?.replaceAll("_", " ") ?? "Unavailable"
+            status?.protected_storage?.replaceAll("_", " ") ?? t("Unavailable")
           }
           status={statusTone(status?.protected_storage ?? "unavailable")}
         />
       </div>
       <p className="panel-copy">
         {status?.message ??
-          "Telegram status is available only inside the desktop shell."}
+          t("Telegram status is available only inside the desktop shell.")}
       </p>
     </section>
   );
@@ -1755,6 +2365,7 @@ function TelegramAuthorizationFlow({
   onCancel: () => void;
   onOpenChats: () => void;
 }) {
+  const { t, tx } = useI18n();
   const [method, setMethod] = useState<AuthorizationMethod>("qr");
   const [countryCode, setCountryCode] = useState("+998");
   const [phoneNumber, setPhoneNumber] = useState("");
@@ -1788,7 +2399,7 @@ function TelegramAuthorizationFlow({
           if (active) {
             setAuthorization(null);
             setError(true);
-            setMessage(authorizationErrorMessage(next));
+            setMessage(tx(authorizationErrorMessage(next)));
           }
         })
         .finally(() => {
@@ -1801,7 +2412,7 @@ function TelegramAuthorizationFlow({
       active = false;
       window.clearInterval(interval);
     };
-  }, [status?.authorization_ready, account, statusRetry]);
+  }, [status?.authorization_ready, account, statusRetry, tx]);
 
   useEffect(() => {
     if (authorization?.state !== "ready" || !account) {
@@ -1820,13 +2431,13 @@ function TelegramAuthorizationFlow({
           setAccountInfo(null);
           setAccountInfoFor(null);
           setError(true);
-          setMessage(authorizationErrorMessage(next));
+          setMessage(tx(authorizationErrorMessage(next)));
         }
       });
     return () => {
       active = false;
     };
-  }, [authorization?.state, account]);
+  }, [authorization?.state, account, tx]);
 
   const visibleAccountInfo = accountInfoFor === account ? accountInfo : null;
 
@@ -1840,7 +2451,7 @@ function TelegramAuthorizationFlow({
 
   const blockedReason =
     status?.authorization_blocked_reason ??
-    "WALL-E could not read the Rust runtime readiness status. Open Developer Tools and restart the desktop runtime before trying again.";
+    t("WALL-E could not read the Rust runtime readiness status. Open Developer Tools and restart the desktop runtime before trying again.");
 
   const selectMethod = (nextMethod: AuthorizationMethod) => {
     setMethod(nextMethod);
@@ -1869,7 +2480,7 @@ function TelegramAuthorizationFlow({
       })
       .catch((next: unknown) => {
         setError(true);
-        setMessage(authorizationErrorMessage(next));
+        setMessage(tx(authorizationErrorMessage(next)));
       })
       .finally(() => setLoading(false));
   };
@@ -1913,18 +2524,17 @@ function TelegramAuthorizationFlow({
           <Send size={26} />
         </span>
         <div>
-          <span className="eyebrow">WALL-E · third-party client</span>
-          <h2>Authorize Telegram securely</h2>
+          <span className="eyebrow">{t("WALL-E · third-party client")}</span>
+          <h2>{t("Authorize Telegram securely")}</h2>
           <p>
-            Your approval happens here in WALL-E. Telegram remains the service
-            you are connecting to.
+            {t("Your approval happens here in WALL-E. Telegram remains the service you are connecting to.")}
           </p>
         </div>
       </div>
       <div
         className="authorization-methods"
         role="tablist"
-        aria-label="Telegram authorization method"
+        aria-label={t("Telegram authorization method")}
       >
         <button
           role="tab"
@@ -1935,8 +2545,8 @@ function TelegramAuthorizationFlow({
         >
           <span className="method-icon">QR</span>
           <span>
-            <strong>Scan QR code</strong>
-            <small>Recommended</small>
+            <strong>{t("Scan QR code")}</strong>
+            <small>{t("Recommended")}</small>
           </span>
         </button>
         <button
@@ -1948,8 +2558,8 @@ function TelegramAuthorizationFlow({
         >
           <span className="method-icon">+1</span>
           <span>
-            <strong>Phone number</strong>
-            <small>Use a verification code</small>
+            <strong>{t("Phone number")}</strong>
+            <small>{t("Use a verification code")}</small>
           </span>
         </button>
       </div>
@@ -1959,8 +2569,8 @@ function TelegramAuthorizationFlow({
             id="telegram-auth-blocked"
             title={
               status
-                ? "Authorization is unavailable"
-                : "Authorization readiness is unavailable"
+                ? t("Authorization is unavailable")
+                : t("Authorization readiness is unavailable")
             }
             body={
               blockedReason
@@ -1970,8 +2580,8 @@ function TelegramAuthorizationFlow({
         )}
         {view === "loading" && (
           <AuthorizationNotice
-            title="Checking Telegram"
-            body="Waiting for the current authorization state from the Rust runtime."
+            title={t("Checking Telegram")}
+            body={t("Waiting for the current authorization state from the Rust runtime.")}
             tone="loading"
           />
         )}
@@ -1999,20 +2609,20 @@ function TelegramAuthorizationFlow({
         )}
         {view === "code" && (
           <AuthInput
-            label="Telegram authorization code"
+            label={t("Telegram authorization code")}
             value={code}
             setValue={setCode}
-            button="Verify code"
+            button={t("Verify code")}
             disabled={loading || !code.trim()}
             onSubmit={() => run(() => submitTelegramCode(account, code))}
           />
         )}
         {view === "password" && (
           <AuthInput
-            label="Two-step verification password"
+            label={t("Two-step verification password")}
             value={password}
             setValue={setPassword}
-            button="Verify password"
+            button={t("Verify password")}
             disabled={loading || !password}
             onSubmit={() =>
               run(() => submitTelegramPassword(account, password))
@@ -2022,17 +2632,17 @@ function TelegramAuthorizationFlow({
         )}
         {view === "confirmation" && (
           <AuthorizationNotice
-            title="Confirm on another device"
-            body="TDLib is waiting for approval from a Telegram session that is already signed in. Use the QR/link presented by the approved TDLib client when it is available."
+            title={t("Confirm on another device")}
+            body={t("TDLib is waiting for approval from a Telegram session that is already signed in. Use the QR/link presented by the approved TDLib client when it is available.")}
             tone="loading"
           />
         )}
         {view === "additional_verification" && (
           <AuthorizationNotice
-            title="Additional verification required"
+            title={t("Additional verification required")}
             body={
               authorization?.message ??
-              "Telegram requested an email verification step that this MVP does not collect. No account data was accepted."
+              t("Telegram requested an email verification step that this MVP does not collect. No account data was accepted.")
             }
             tone="warning"
           />
@@ -2040,55 +2650,55 @@ function TelegramAuthorizationFlow({
         {view === "ready" && (
           <>
             <AuthorizationNotice
-              title="Telegram is connected"
-              body="TDLib confirmed authorization. WALL-E will not show chats or process messages until the corresponding product permissions are enabled."
+              title={t("Telegram is connected")}
+              body={t("TDLib confirmed authorization. WALL-E will not show chats or process messages until the corresponding product permissions are enabled.")}
               tone="success"
             />
             {visibleAccountInfo && (
-              <div className="authorization-account-info" aria-label="Telegram account information">
+              <div className="authorization-account-info" aria-label={t("Telegram account information")}>
                 <strong>
                   {visibleAccountInfo.first_name} {visibleAccountInfo.last_name ?? ""}
                 </strong>
                 <span>
-                  {visibleAccountInfo.username ? `@${visibleAccountInfo.username}` : "Telegram account"}
+                  {visibleAccountInfo.username ? `@${visibleAccountInfo.username}` : t("Telegram account")}
                   {visibleAccountInfo.phone_number ? ` · ${visibleAccountInfo.phone_number}` : ""}
                 </span>
               </div>
             )}
             <Button icon={<MessageSquare size={15} />} onClick={onOpenChats}>
-              Open Chats
+              {t("Open Chats")}
             </Button>
           </>
         )}
         {view === "cancelled" && (
           <AuthorizationNotice
-            title="Authorization cancelled"
-            body="The account-scoped session was closed without logging out. You can return to this flow and resume later."
+            title={t("Authorization cancelled")}
+            body={t("The account-scoped session was closed without logging out. You can return to this flow and resume later.")}
             tone="neutral"
           />
         )}
         {view === "error" && (
           <>
             <AuthorizationNotice
-              title="Authorization could not continue"
+              title={t("Authorization could not continue")}
               body={
                 message ||
                 authorization?.message ||
-                "The runtime reported a sanitized authorization error."
+                t("The runtime reported a sanitized authorization error.")
               }
               tone="danger"
             />
             <Button variant="secondary" onClick={retryAuthorizationStatus} disabled={loading}>
-              Retry status
+              {t("Retry status")}
             </Button>
           </>
         )}
         {view === "unsupported" && (
           <AuthorizationNotice
-            title="This authorization step is not available"
+            title={t("This authorization step is not available")}
             body={
               authorization?.message ??
-              "TDLib reported a state that this UI does not collect. The flow remains closed rather than guessing."
+              t("TDLib reported a state that this UI does not collect. The flow remains closed rather than guessing.")
             }
             tone="warning"
           />
@@ -2096,24 +2706,24 @@ function TelegramAuthorizationFlow({
       </div>
       {authorization?.initialization_stage && (
         <details className="authorization-diagnostics">
-          <summary>Initialization diagnostics</summary>
+          <summary>{t("Initialization diagnostics")}</summary>
           <div className="detail-grid">
-            <Detail label="Stage" value={authorization.initialization_stage} mono />
+            <Detail label={t("Stage")} value={authorization.initialization_stage} mono />
             <Detail
-              label="Correlation"
-              value={authorization.initialization_correlation_id ?? "None"}
+              label={t("Correlation")}
+              value={authorization.initialization_correlation_id ?? t("None")}
               mono
             />
             <Detail
-              label="TDLib response type"
-              value={authorization.initialization_response_type ?? "None"}
+              label={t("TDLib response type")}
+              value={authorization.initialization_response_type ?? t("None")}
               mono
             />
             <Detail
-              label="TDLib error code"
+              label={t("TDLib error code")}
               value={
                 authorization.initialization_tdlib_error_code === null
-                  ? "None"
+                  ? t("None")
                   : String(authorization.initialization_tdlib_error_code)
               }
               mono
@@ -2123,19 +2733,19 @@ function TelegramAuthorizationFlow({
               }
             />
             <Detail
-              label="Error category"
-              value={authorization.initialization_error_category ?? "None"}
+              label={t("Error category")}
+              value={authorization.initialization_error_category ?? t("None")}
               mono
               status={authorization.initialization_error_category ? "error" : undefined}
             />
             <Detail
-              label="First auth state"
-              value={authorization.initialization_first_authorization_state ?? "None"}
+              label={t("First auth state")}
+              value={authorization.initialization_first_authorization_state ?? t("None")}
               mono
             />
             <Detail
-              label="Next auth state"
-              value={authorization.initialization_next_authorization_state ?? "None"}
+              label={t("Next auth state")}
+              value={authorization.initialization_next_authorization_state ?? t("None")}
               mono
               emphasis
               status={
@@ -2145,22 +2755,22 @@ function TelegramAuthorizationFlow({
               }
             />
             <Detail
-              label="Elapsed"
+              label={t("Elapsed")}
               value={
                 authorization.initialization_elapsed_ms === null
-                  ? "None"
-                  : `${authorization.initialization_elapsed_ms} ms`
+                  ? t("None")
+                  : t("{ms} ms", { ms: authorization.initialization_elapsed_ms })
               }
               mono
             />
             <Detail
-              label="Managed client"
-              value={authorization.client_registered ? "registered" : "not registered"}
+              label={t("Managed client")}
+              value={authorization.client_registered ? "registered" : t("not registered")}
               status={authorization.client_registered ? "connected" : "disconnected"}
             />
             <Detail
-              label="Connection"
-              value={authorization.connection_state.replaceAll("_", " ")}
+              label={t("Connection")}
+              value={tx(authorization.connection_state.replaceAll("_", " "))}
               status={statusTone(authorization.connection_state)}
             />
           </div>
@@ -2172,10 +2782,11 @@ function TelegramAuthorizationFlow({
             text={
               message ||
               authorization?.message ||
-              `${authorizationStateLabel(state)} · ${authorizationStateExplanation(state)}`
+              `${tx(authorizationStateLabel(state))} · ${tx(authorizationStateExplanation(state))}`
             }
           />
-          {authorization && ` · connection: ${authorization.connection_state.replaceAll("_", " ")}`}
+          {authorization &&
+            ` · ${t("connection: {state}", { state: tx(authorization.connection_state.replaceAll("_", " ")) })}`}
         </p>
       )}
       <div className="authorization-footer">
@@ -2189,7 +2800,7 @@ function TelegramAuthorizationFlow({
                 : onCancel
             }
           >
-            <X size={15} /> Cancel
+            <X size={15} /> {t("Cancel")}
           </Button>
         )}
         {view === "ready" && (
@@ -2198,12 +2809,11 @@ function TelegramAuthorizationFlow({
             disabled={loading}
             onClick={() => run(() => logoutTelegramAccount(account))}
           >
-            <LogOut size={15} /> Log out
+            <LogOut size={15} /> {t("Log out")}
           </Button>
         )}
         <span>
-          <LockKeyhole size={14} /> Secrets are handled by the Rust vault
-          boundary.
+          <LockKeyhole size={14} /> {t("Secrets are handled by the Rust vault boundary.")}
         </span>
       </div>
     </section>
@@ -2211,6 +2821,7 @@ function TelegramAuthorizationFlow({
 }
 
 function QrCodeDisplay({ link }: { link: string | null }) {
+  const { t } = useI18n();
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const [renderErrorLink, setRenderErrorLink] = useState<string | null>(null);
 
@@ -2233,21 +2844,21 @@ function QrCodeDisplay({ link }: { link: string | null }) {
 
   if (!link || renderErrorLink === link) {
     return (
-      <div className="qr-placeholder" aria-label="Non-scannable QR placeholder">
+      <div className="qr-placeholder" aria-label={t("Non-scannable QR placeholder")}>
         <span>QR</span>
         <small>
-          Synthetic preview
+          {t("Synthetic preview")}
           <br />
-          not scannable
+          {t("not scannable")}
         </small>
       </div>
     );
   }
 
   return (
-    <div className="qr-placeholder qr-live" aria-label="Telegram QR code">
+    <div className="qr-placeholder qr-live" aria-label={t("Telegram QR code")}>
       <canvas ref={canvasRef} />
-      <small>Current TDLib link</small>
+      <small>{t("Current TDLib link")}</small>
     </div>
   );
 }
@@ -2265,32 +2876,33 @@ function QrAuthorizationView({
   onStart: () => void;
   onUsePhone: () => void;
 }) {
+  const { t } = useI18n();
   return (
     <div className="qr-flow">
       <QrCodeDisplay link={qrLink} />
       <div className="qr-copy">
         <span className="eyebrow">
           {state === "wait_other_device_confirmation"
-            ? "Confirmation required"
-            : "QR authorization"}
+            ? t("Confirmation required")
+            : t("QR authorization")}
         </span>
         <h3>
           {state === "wait_other_device_confirmation"
-            ? "Approve from Telegram"
-            : "Use Telegram on your phone"}
+            ? t("Approve from Telegram")
+            : t("Use Telegram on your phone")}
         </h3>
         <p>
           {state === "wait_other_device_confirmation"
             ? qrLink
-              ? "Scan this current QR code with Telegram on an already authorized device. TDLib refreshes the link frequently."
-              : "TDLib is waiting for a verified QR link. The development UI never creates a token locally."
-            : "Open Telegram on an already authorized device and scan the QR code supplied by the approved TDLib flow."}
+              ? t("Scan this current QR code with Telegram on an already authorized device. TDLib refreshes the link frequently.")
+              : t("TDLib is waiting for a verified QR link. The development UI never creates a token locally.")
+            : t("Open Telegram on an already authorized device and scan the QR code supplied by the approved TDLib flow.")}
         </p>
         <Button disabled={busy} onClick={onStart}>
-          {busy ? "Starting…" : "Start QR authorization"}
+          {busy ? t("Starting…") : t("Start QR authorization")}
         </Button>
         <Button variant="ghost" onClick={onUsePhone}>
-          Use phone number instead
+          {t("Use phone number instead")}
         </Button>
       </div>
     </div>
@@ -2318,30 +2930,30 @@ function PhoneAuthorizationView({
   onStart: () => void;
   onSubmit: () => void;
 }) {
+  const { t } = useI18n();
   return (
     <div className="phone-flow">
-      <span className="eyebrow">Phone authorization</span>
-      <h3>Enter your Telegram number</h3>
+      <span className="eyebrow">{t("Phone authorization")}</span>
+      <h3>{t("Enter your Telegram number")}</h3>
       <p>
-        Use the international format for the account you own. Telegram will
-        deliver the next verification step through its official flow.
+        {t("Use the international format for the account you own. Telegram will deliver the next verification step through its official flow.")}
       </p>
       <div className="phone-input-row">
         <select
-          aria-label="Country calling code"
+          aria-label={t("Country calling code")}
           value={countryCode}
           onChange={(event) => setCountryCode(event.target.value)}
           className="ui-input ui-select"
         >
-          <option value="+998">Uzbekistan (+998)</option>
-          <option value="+1">United States / Canada (+1)</option>
-          <option value="+44">United Kingdom (+44)</option>
-          <option value="+49">Germany (+49)</option>
-          <option value="+7">Kazakhstan / Russia (+7)</option>
-          <option value="+90">Türkiye (+90)</option>
+          <option value="+998">{t("Uzbekistan (+998)")}</option>
+          <option value="+1">{t("United States / Canada (+1)")}</option>
+          <option value="+44">{t("United Kingdom (+44)")}</option>
+          <option value="+49">{t("Germany (+49)")}</option>
+          <option value="+7">{t("Kazakhstan / Russia (+7)")}</option>
+          <option value="+90">{t("Türkiye (+90)")}</option>
         </select>
         <input
-          aria-label="Telegram phone number"
+          aria-label={t("Telegram phone number")}
           inputMode="tel"
           value={phoneNumber}
           onChange={(event) => setPhoneNumber(event.target.value)}
@@ -2353,7 +2965,7 @@ function PhoneAuthorizationView({
         disabled={disabled || (started ? !canSubmit : false)}
         onClick={started ? onSubmit : onStart}
       >
-        {started ? "Continue with phone number" : "Start phone authorization"}
+        {started ? t("Continue with phone number") : t("Start phone authorization")}
       </Button>
     </div>
   );
@@ -2413,6 +3025,7 @@ function MessengerConnectionCard({
   description: string;
   href: string;
 }) {
+  const { t } = useI18n();
   return (
     <section className={`panel platform-panel platform-${tone}`}>
       <div className="panel-heading">
@@ -2433,10 +3046,10 @@ function MessengerConnectionCard({
           target="_blank"
           rel="noreferrer"
         >
-          <ExternalLink size={15} /> Open official documentation
+          <ExternalLink size={15} /> {t("Open official documentation")}
         </a>
         <span className="state-inline">
-          <WifiOff size={15} /> No live connection is created from this card.
+          <WifiOff size={15} /> {t("No live connection is created from this card.")}
         </span>
       </div>
     </section>
@@ -2444,6 +3057,7 @@ function MessengerConnectionCard({
 }
 
 function MaxAccountPanel() {
+  const { t } = useI18n();
   const [accountId, setAccountId] = useState("max-default");
   const [token, setToken] = useState("");
   const [status, setStatus] = useState<MaxAccountStatus | null>(null);
@@ -2452,7 +3066,7 @@ function MaxAccountPanel() {
   const saveAndTest = () => {
     if (!accountId.trim() || !token) {
       setMessage(
-        "Enter an account identifier and token. The token is never shown again.",
+        t("Enter an account identifier and token. The token is never shown again."),
       );
       return;
     }
@@ -2468,7 +3082,7 @@ function MaxAccountPanel() {
         setMessage(
           typeof error === "string"
             ? error
-            : "MAX connection could not be tested.",
+            : t("MAX connection could not be tested."),
         ),
       )
       .finally(() => setBusy(false));
@@ -2482,7 +3096,7 @@ function MaxAccountPanel() {
         setMessage(
           typeof error === "string"
             ? error
-            : "MAX credential could not be removed.",
+            : t("MAX credential could not be removed."),
         ),
       )
       .finally(() => setBusy(false));
@@ -2495,48 +3109,47 @@ function MaxAccountPanel() {
             <Cloud size={20} />
           </span>
           <div>
-            <span className="eyebrow">MAX Bot API</span>
-            <h2>Bot connection</h2>
+            <span className="eyebrow">{t("MAX Bot API")}</span>
+            <h2>{t("Bot connection")}</h2>
             <p>
-              Only user-provided bot credentials are accepted. Tokens are
-              written directly to the native credential vault.
+              {t("Only user-provided bot credentials are accepted. Tokens are written directly to the native credential vault.")}
             </p>
           </div>
         </div>
         <StateBadge
-          value={status?.state.replaceAll("_", " ") ?? "Not configured"}
+          value={status?.state.replaceAll("_", " ") ?? t("Not configured")}
         />
       </div>
       <div className="form-grid three">
-        <Field label="Account identifier">
+        <Field label={t("Account identifier")}>
           <input
-            aria-label="MAX account identifier"
+            aria-label={t("MAX account identifier")}
             value={accountId}
             onChange={(event) => setAccountId(event.target.value)}
             placeholder="max-default"
             className="ui-input"
           />
         </Field>
-        <Field label="Bot token">
+        <Field label={t("Bot token")}>
           <input
-            aria-label="MAX bot token"
+            aria-label={t("MAX bot token")}
             type="password"
             value={token}
             onChange={(event) => setToken(event.target.value)}
-            placeholder="Never stored in the UI"
+            placeholder={t("Never stored in the UI")}
             autoComplete="off"
             className="ui-input"
           />
         </Field>
         <div className="field-action">
           <Button disabled={busy} onClick={saveAndTest}>
-            {busy ? "Working…" : "Save and test"}
+            {busy ? t("Working…") : t("Save and test")}
           </Button>
         </div>
       </div>
       <div className="control-row secondary-row">
         <Button variant="ghost" disabled={busy} onClick={remove}>
-          <X size={15} /> Remove stored credential
+          <X size={15} /> {t("Remove stored credential")}
         </Button>
         {message && (
           <span role="status" className="inline-message warning-text">
@@ -2549,7 +3162,7 @@ function MaxAccountPanel() {
           target="_blank"
           rel="noreferrer"
         >
-          <ExternalLink size={15} /> MAX Bot API documentation
+          <ExternalLink size={15} /> {t("MAX Bot API documentation")}
         </a>
       </div>
     </section>
@@ -2561,6 +3174,7 @@ function SyntheticTelegramPanel({
 }: {
   showAuthorization: boolean;
 }) {
+  const { t } = useI18n();
   const [accounts, setAccounts] = useState<SyntheticTelegramAccount[]>([]);
   const [selectedAccountId, setSelectedAccountId] = useState("");
   const [chats, setChats] = useState<SyntheticChat[]>([]);
@@ -2569,7 +3183,7 @@ function SyntheticTelegramPanel({
   const [phone, setPhone] = useState("");
   const [code, setCode] = useState("");
   const [draft, setDraft] = useState("");
-  const [message, setMessage] = useState("Loading synthetic workspace…");
+  const [message, setMessage] = useState(t("Loading synthetic workspace…"));
   const [busy, setBusy] = useState(false);
   const selectedAccount = accounts.find(
     (account) => account.id === selectedAccountId,
@@ -2585,16 +3199,16 @@ function SyntheticTelegramPanel({
         setAccounts(nextAccounts);
         setSelectedAccountId((current) => current || nextAccounts[0]?.id || "");
         setMessage(
-          "Synthetic data only. No Telegram account or personal messages are accessed.",
+          t("Synthetic data only. No Telegram account or personal messages are accessed."),
         );
       })
       .catch(() =>
         setMessage(
-          "Synthetic workspace is available only inside the desktop shell.",
+          t("Synthetic workspace is available only inside the desktop shell."),
         ),
       );
   };
-  useEffect(refreshAccounts, []);
+  useEffect(refreshAccounts, [t]);
   useEffect(() => {
     if (!selectedAccountId || selectedAuthorization !== "ready") return;
     void getSyntheticChats(selectedAccountId)
@@ -2606,8 +3220,8 @@ function SyntheticTelegramPanel({
             : nextChats[0]?.id || "",
         );
       })
-      .catch(() => setMessage("Synthetic chats could not be loaded."));
-  }, [selectedAccountId, selectedAuthorization]);
+      .catch(() => setMessage(t("Synthetic chats could not be loaded.")));
+  }, [selectedAccountId, selectedAuthorization, t]);
   useEffect(() => {
     if (
       !selectedAccountId ||
@@ -2617,8 +3231,8 @@ function SyntheticTelegramPanel({
       return;
     void getSyntheticMessages(selectedAccountId, selectedChatId)
       .then(setMessages)
-      .catch(() => setMessage("Synthetic messages could not be loaded."));
-  }, [selectedAccountId, selectedChatId, selectedAuthorization]);
+      .catch(() => setMessage(t("Synthetic messages could not be loaded.")));
+  }, [selectedAccountId, selectedChatId, selectedAuthorization, t]);
   const selectAccount = (accountId: string) => {
     setSelectedAccountId(accountId);
     setChats([]);
@@ -2643,7 +3257,7 @@ function SyntheticTelegramPanel({
         setMessage(
           typeof error === "string"
             ? error
-            : "Synthetic authorization could not be updated.",
+            : t("Synthetic authorization could not be updated."),
         ),
       )
       .finally(() => setBusy(false));
@@ -2656,25 +3270,24 @@ function SyntheticTelegramPanel({
         setMessages((current) => [...current, sent]);
         setDraft("");
       })
-      .catch(() => setMessage("Synthetic message could not be sent."))
+      .catch(() => setMessage(t("Synthetic message could not be sent.")))
       .finally(() => setBusy(false));
   };
   return (
     <section className="panel synthetic-panel">
       <div className="panel-heading">
         <div>
-          <span className="eyebrow">Mock adapter</span>
-          <h2>Local chat workspace</h2>
+          <span className="eyebrow">{t("Mock adapter")}</span>
+          <h2>{t("Local chat workspace")}</h2>
           <p>
-            Deterministic in-memory fixtures for product testing. This panel
-            never calls TDLib, a network, or a live account.
+            {t("Deterministic in-memory fixtures for product testing. This panel never calls TDLib, a network, or a live account.")}
           </p>
         </div>
         <StateBadge value="Synthetic only" />
       </div>
       <div className="chat-layout">
         <div className="chat-column account-column">
-          <h3>Accounts</h3>
+          <h3>{t("Accounts")}</h3>
           {accounts.map((account) => (
             <button
               key={account.id}
@@ -2693,9 +3306,9 @@ function SyntheticTelegramPanel({
             selectedAccount &&
             selectedAccount.authorization !== "ready" && (
               <div className="subpanel synthetic-auth">
-                <h3>Synthetic authorization</h3>
+                <h3>{t("Synthetic authorization")}</h3>
                 <p>
-                  Demo values: phone <code>+15550001111</code>, code{" "}
+                  {t("Demo values:")} {t("phone")} <code>+15550001111</code>, {t("code")}{" "}
                   <code>12345</code>.
                 </p>
                 {selectedAccount.authorization === "not_configured" ||
@@ -2708,15 +3321,15 @@ function SyntheticTelegramPanel({
                       )
                     }
                   >
-                    Start demo flow
+                    {t("Start demo flow")}
                   </Button>
                 ) : selectedAccount.authorization === "waiting_phone_number" ? (
                   <>
                     <input
-                      aria-label="Synthetic phone number"
+                      aria-label={t("Synthetic phone number")}
                       value={phone}
                       onChange={(event) => setPhone(event.target.value)}
-                      placeholder="Synthetic phone number"
+                      placeholder={t("Synthetic phone number")}
                       className="ui-input"
                     />
                     <Button
@@ -2730,16 +3343,16 @@ function SyntheticTelegramPanel({
                         )
                       }
                     >
-                      Submit phone
+                      {t("Submit phone")}
                     </Button>
                   </>
                 ) : (
                   <>
                     <input
-                      aria-label="Synthetic authorization code"
+                      aria-label={t("Synthetic authorization code")}
                       value={code}
                       onChange={(event) => setCode(event.target.value)}
-                      placeholder="Synthetic authorization code"
+                      placeholder={t("Synthetic authorization code")}
                       className="ui-input"
                     />
                     <Button
@@ -2750,7 +3363,7 @@ function SyntheticTelegramPanel({
                         )
                       }
                     >
-                      Submit code
+                      {t("Submit code")}
                     </Button>
                   </>
                 )}
@@ -2766,17 +3379,17 @@ function SyntheticTelegramPanel({
                 )
               }
             >
-              Disconnect demo account
+              {t("Disconnect demo account")}
             </Button>
           )}
         </div>
         <div className="chat-column chat-list-column">
-          <h3>Chats</h3>
+          <h3>{t("Chats")}</h3>
           {visibleChats.length === 0 ? (
             <EmptyState
               icon={<MessageSquare size={20} />}
-              title="No authorized chats"
-              body="Authorize a synthetic account in Developer Tools to view fixture chats."
+              title={t("No authorized chats")}
+              body={t("Authorize a synthetic account in Developer Tools to view fixture chats.")}
             />
           ) : (
             visibleChats.map((chat) => (
@@ -2799,10 +3412,10 @@ function SyntheticTelegramPanel({
         <div className="conversation-column">
           <div className="conversation-header">
             <div>
-              <h3>{selectedChat?.title ?? "Select a chat"}</h3>
-              <span>Mock adapter · synthetic data</span>
+              <h3>{selectedChat?.title ?? t("Select a chat")}</h3>
+              <span>{t("Mock adapter · synthetic data")}</span>
             </div>
-            <span className="state-badge success">isolated</span>
+            <span className="state-badge success">{t("isolated")}</span>
           </div>
           <div className="message-list">
             {visibleMessages.map((item) => (
@@ -2815,12 +3428,12 @@ function SyntheticTelegramPanel({
               </div>
             ))}
             {selectedChat && visibleMessages.length === 0 && (
-              <p className="empty-copy">No synthetic messages yet.</p>
+              <p className="empty-copy">{t("No synthetic messages yet.")}</p>
             )}
           </div>
           <div className="message-compose">
             <input
-              aria-label="Synthetic message"
+              aria-label={t("Synthetic message")}
               disabled={
                 !selectedChat ||
                 selectedAccount?.authorization !== "ready" ||
@@ -2831,7 +3444,7 @@ function SyntheticTelegramPanel({
               onKeyDown={(event) => {
                 if (event.key === "Enter") sendMessage();
               }}
-              placeholder="Write a synthetic message"
+              placeholder={t("Write a synthetic message")}
               className="ui-input"
             />
             <Button
@@ -2844,7 +3457,7 @@ function SyntheticTelegramPanel({
               icon={<Send size={15} />}
               onClick={sendMessage}
             >
-              Send
+              {t("Send")}
             </Button>
           </div>
         </div>
@@ -2857,6 +3470,7 @@ function SyntheticTelegramPanel({
 }
 
 function TasksPanel() {
+  const { t } = useI18n();
   const [tasks, setTasks] = useState<ScheduledTask[]>([]);
   const [editing, setEditing] = useState<ScheduledTask | null>(null);
   const [name, setName] = useState("Synthetic reminder");
@@ -2879,22 +3493,22 @@ function TasksPanel() {
     () => Intl.DateTimeFormat().resolvedOptions().timeZone || "Asia/Tashkent",
   );
   const [enabled, setEnabled] = useState(true);
-  const [message, setMessage] = useState("Loading tasks…");
+  const [message, setMessage] = useState(t("Loading tasks…"));
   const [history, setHistory] = useState<Record<string, TaskRun[]>>({});
   const [busy, setBusy] = useState(false);
   const refresh = () => {
     void getTasks()
       .then((next) => {
         setTasks(next);
-        setMessage("Tasks are stored in protected local SQLite storage.");
+        setMessage(t("Tasks are stored in protected local SQLite storage."));
       })
       .catch(() =>
         setMessage(
-          "Task storage is not ready yet; keep the desktop runtime running.",
+          t("Task storage is not ready yet; keep the desktop runtime running."),
         ),
       );
   };
-  useEffect(refresh, []);
+  useEffect(refresh, [t]);
   const clearForm = () => {
     setEditing(null);
     setName("Synthetic reminder");
@@ -2939,38 +3553,38 @@ function TasksPanel() {
     }
   };
   const validate = () => {
-    if (!name.trim()) return "Add a task name.";
+    if (!name.trim()) return t("Add a task name.");
     if (!timezone.trim())
-      return "Add an IANA timezone, for example Asia/Tashkent.";
+      return t("Add an IANA timezone, for example Asia/Tashkent.");
     if (
       scheduleType === "one_time" &&
       Number.isNaN(new Date(firstDue).getTime())
     )
-      return "Choose a valid date and time.";
+      return t("Choose a valid date and time.");
     if (
       scheduleType === "interval" &&
       (!Number.isFinite(Number(intervalSeconds)) || Number(intervalSeconds) < 1)
     )
-      return "Interval must be at least one second.";
+      return t("Interval must be at least one second.");
     if (
       (scheduleType === "daily" || scheduleType === "weekly") &&
       !/^([01]\d|2[0-3]):[0-5]\d$/.test(localTime)
     )
-      return "Choose a valid local execution time.";
+      return t("Choose a valid local execution time.");
     if (
       scheduleType === "weekly" &&
       (Number(weekday) < 1 || Number(weekday) > 7)
     )
-      return "Choose a weekday.";
+      return t("Choose a weekday.");
     if (actionType === "notification" && (!title.trim() || !body.trim()))
-      return "Add a notification title and message.";
+      return t("Add a notification title and message.");
     if (actionType === "ai_prompt" && !prompt.trim())
-      return "Add an AI prompt.";
+      return t("Add an AI prompt.");
     if (
       actionType === "synthetic_messenger" &&
       (!accountId.trim() || !chatId.trim() || !body.trim())
     )
-      return "Add the synthetic account, chat, and message.";
+      return t("Add the synthetic account, chat, and message.");
     return null;
   };
   const makeSchedule = (): TaskSchedule => {
@@ -3022,13 +3636,13 @@ function TasksPanel() {
       : createTask(draft);
     void request
       .then(() => {
-        setMessage(editing ? "Task updated." : "Task created.");
+        setMessage(editing ? t("Task updated.") : t("Task created."));
         clearForm();
         refresh();
       })
       .catch((error: unknown) =>
         setMessage(
-          typeof error === "string" ? error : "Task could not be saved.",
+          typeof error === "string" ? error : t("Task could not be saved."),
         ),
       )
       .finally(() => setBusy(false));
@@ -3039,21 +3653,21 @@ function TasksPanel() {
       task.state === "enabled" ? "disabled" : "enabled",
     )
       .then(refresh)
-      .catch(() => setMessage("Task state could not be changed."));
+      .catch(() => setMessage(t("Task state could not be changed.")));
   };
   const run = (task: ScheduledTask) => {
-    setMessage(`Running ${task.name} now…`);
+    setMessage(t("Running {name} now…", { name: task.name }));
     void runTaskNow(task.id)
       .then((ran) =>
         setMessage(
           ran
-            ? "Task run completed; see execution history."
-            : "Task was not available for execution.",
+            ? t("Task run completed; see execution history.")
+            : t("Task was not available for execution."),
         ),
       )
       .then(refresh)
       .catch((error: unknown) =>
-        setMessage(typeof error === "string" ? error : "Task could not run."),
+        setMessage(typeof error === "string" ? error : t("Task could not run.")),
       );
   };
   const showHistory = (task: ScheduledTask) => {
@@ -3061,61 +3675,60 @@ function TasksPanel() {
       .then((runs) =>
         setHistory((current) => ({ ...current, [task.id]: runs })),
       )
-      .catch(() => setMessage("Task history could not be loaded."));
+      .catch(() => setMessage(t("Task history could not be loaded.")));
   };
   return (
     <section className="panel">
       <div className="panel-heading">
         <div>
-          <span className="eyebrow">Task scheduler</span>
-          <h2>{editing ? "Edit task" : "Create a task"}</h2>
+          <span className="eyebrow">{t("Task scheduler")}</span>
+          <h2>{editing ? t("Edit task") : t("Create a task")}</h2>
           <p>
-            Persisted locally. Missed recurring occurrences are skipped safely
-            and unfinished runs are recovered by the runtime.
+            {t("Persisted locally. Missed recurring occurrences are skipped safely and unfinished runs are recovered by the runtime.")}
           </p>
         </div>
         <Button variant="secondary" onClick={clearForm}>
-          New task
+          {t("New task")}
         </Button>
       </div>
       <div className="form-grid two">
-        <Field label="Task name">
+        <Field label={t("Task name")}>
           <input
-            aria-label="Task name"
+            aria-label={t("Task name")}
             value={name}
             onChange={(event) => setName(event.target.value)}
-            placeholder="Task name"
+            placeholder={t("Task name")}
             className="ui-input"
           />
         </Field>
-        <Field label="Timezone">
+        <Field label={t("Timezone")}>
           <input
-            aria-label="Task timezone"
+            aria-label={t("Task timezone")}
             value={timezone}
             onChange={(event) => setTimezone(event.target.value)}
             placeholder="Asia/Tashkent"
             className="ui-input"
           />
         </Field>
-        <Field label="Schedule">
+        <Field label={t("Schedule")}>
           <select
-            aria-label="Schedule type"
+            aria-label={t("Schedule type")}
             value={scheduleType}
             onChange={(event) =>
               setScheduleType(event.target.value as TaskSchedule["type"])
             }
             className="ui-input ui-select"
           >
-            <option value="one_time">One-time</option>
-            <option value="interval">Recurring interval</option>
-            <option value="daily">Daily</option>
-            <option value="weekly">Weekly</option>
+            <option value="one_time">{t("One-time")}</option>
+            <option value="interval">{t("Recurring interval")}</option>
+            <option value="daily">{t("Daily")}</option>
+            <option value="weekly">{t("Weekly")}</option>
           </select>
         </Field>
         {scheduleType === "interval" ? (
-          <Field label="Interval (seconds)">
+          <Field label={t("Interval (seconds)")}>
             <input
-              aria-label="Interval seconds"
+              aria-label={t("Interval seconds")}
               type="number"
               min="1"
               value={intervalSeconds}
@@ -3124,9 +3737,9 @@ function TasksPanel() {
             />
           </Field>
         ) : (
-          <Field label="First execution">
+          <Field label={t("First execution")}>
             <input
-              aria-label="First execution"
+              aria-label={t("First execution")}
               type="datetime-local"
               value={firstDue}
               onChange={(event) => setFirstDue(event.target.value)}
@@ -3135,9 +3748,9 @@ function TasksPanel() {
           </Field>
         )}
         {(scheduleType === "daily" || scheduleType === "weekly") && (
-          <Field label="Local time">
+          <Field label={t("Local time")}>
             <input
-              aria-label="Local execution time"
+              aria-label={t("Local execution time")}
               type="time"
               value={localTime}
               onChange={(event) => setLocalTime(event.target.value)}
@@ -3146,43 +3759,43 @@ function TasksPanel() {
           </Field>
         )}
         {scheduleType === "weekly" && (
-          <Field label="Weekday">
+          <Field label={t("Weekday")}>
             <select
-              aria-label="Weekday"
+              aria-label={t("Weekday")}
               value={weekday}
               onChange={(event) => setWeekday(event.target.value)}
               className="ui-input ui-select"
             >
-              <option value="1">Monday</option>
-              <option value="2">Tuesday</option>
-              <option value="3">Wednesday</option>
-              <option value="4">Thursday</option>
-              <option value="5">Friday</option>
-              <option value="6">Saturday</option>
-              <option value="7">Sunday</option>
+              <option value="1">{t("Monday")}</option>
+              <option value="2">{t("Tuesday")}</option>
+              <option value="3">{t("Wednesday")}</option>
+              <option value="4">{t("Thursday")}</option>
+              <option value="5">{t("Friday")}</option>
+              <option value="6">{t("Saturday")}</option>
+              <option value="7">{t("Sunday")}</option>
             </select>
           </Field>
         )}
-        <Field label="Action">
+        <Field label={t("Action")}>
           <select
-            aria-label="Task action"
+            aria-label={t("Task action")}
             value={actionType}
             onChange={(event) =>
               setActionType(event.target.value as TaskAction["type"])
             }
             className="ui-input ui-select"
           >
-            <option value="notification">Desktop notification</option>
-            <option value="ai_prompt">Standalone AI prompt</option>
+            <option value="notification">{t("Desktop notification")}</option>
+            <option value="ai_prompt">{t("Standalone AI prompt")}</option>
             <option value="synthetic_messenger">
-              Synthetic messenger action
+              {t("Synthetic messenger action")}
             </option>
           </select>
         </Field>
         {actionType === "ai_prompt" ? (
-          <Field label="Prompt">
+          <Field label={t("Prompt")}>
             <textarea
-              aria-label="Task AI prompt"
+              aria-label={t("Task AI prompt")}
               value={prompt}
               onChange={(event) => setPrompt(event.target.value)}
               rows={3}
@@ -3192,11 +3805,11 @@ function TasksPanel() {
         ) : (
           <Field
             label={
-              actionType === "notification" ? "Message" : "Synthetic message"
+              actionType === "notification" ? t("Message") : t("Synthetic message")
             }
           >
             <textarea
-              aria-label="Task body"
+              aria-label={t("Task body")}
               value={body}
               onChange={(event) => setBody(event.target.value)}
               rows={3}
@@ -3205,29 +3818,29 @@ function TasksPanel() {
           </Field>
         )}
         {actionType === "notification" && (
-          <Field label="Notification title">
+          <Field label={t("Notification title")}>
             <input
-              aria-label="Notification title"
+              aria-label={t("Notification title")}
               value={title}
               onChange={(event) => setTitle(event.target.value)}
-              placeholder="Notification title"
+              placeholder={t("Notification title")}
               className="ui-input"
             />
           </Field>
         )}
         {actionType === "synthetic_messenger" && (
           <>
-            <Field label="Synthetic account">
+            <Field label={t("Synthetic account")}>
               <input
-                aria-label="Synthetic account"
+                aria-label={t("Synthetic account")}
                 value={accountId}
                 onChange={(event) => setAccountId(event.target.value)}
                 className="ui-input"
               />
             </Field>
-            <Field label="Synthetic chat">
+            <Field label={t("Synthetic chat")}>
               <input
-                aria-label="Synthetic chat"
+                aria-label={t("Synthetic chat")}
                 value={chatId}
                 onChange={(event) => setChatId(event.target.value)}
                 className="ui-input"
@@ -3237,13 +3850,13 @@ function TasksPanel() {
         )}
       </div>
       <div className="control-row form-actions">
-        <Toggle label="Enabled" checked={enabled} onChange={setEnabled} />
+        <Toggle label={t("Enabled")} checked={enabled} onChange={setEnabled} />
         <Button disabled={busy} onClick={save}>
-          {busy ? "Saving…" : editing ? "Save changes" : "Create task"}
+          {busy ? t("Saving…") : editing ? t("Save changes") : t("Create task")}
         </Button>
         {editing && (
           <Button variant="ghost" onClick={clearForm}>
-            Cancel edit
+            {t("Cancel edit")}
           </Button>
         )}
       </div>
@@ -3251,8 +3864,8 @@ function TasksPanel() {
         {tasks.length === 0 ? (
           <EmptyState
             icon={<ListTodo size={22} />}
-            title="No tasks yet"
-            body="Create a task to schedule a local notification or synthetic action."
+            title={t("No tasks yet")}
+            body={t("Create a task to schedule a local notification or synthetic action.")}
           />
         ) : (
           tasks.map((task) => (
@@ -3268,7 +3881,7 @@ function TasksPanel() {
                 void setTaskState(task.id, "cancelled").then(refresh)
               }
               onDelete={() => {
-                if (window.confirm("Delete this task?"))
+                if (window.confirm(t("Delete this task?")))
                   void deleteTask(task.id).then(refresh);
               }}
             />
@@ -3300,6 +3913,7 @@ function TaskRow({
   onCancel: () => void;
   onDelete: () => void;
 }) {
+  const { t, tx, locale } = useI18n();
   return (
     <article className="task-row" data-status={statusTone(task.state)}>
       <div>
@@ -3308,17 +3922,17 @@ function TaskRow({
           <StateBadge value={task.state} />
         </div>
         <p>
-          {task.action.type.replaceAll("_", " ")} · next{" "}
+          {tx(task.action.type.replaceAll("_", " "))} · {t("next")}{" "}
           {task.next_due_at
-            ? formatTaskTime(task.next_due_at)
-            : "not scheduled"}{" "}
+            ? formatTaskTime(task.next_due_at, locale)
+            : t("not scheduled")}{" "}
           · {task.timezone}
         </p>
       </div>
       <div className="task-actions">
         {task.state !== "cancelled" && (
           <Button variant="link" onClick={() => onToggle(task)}>
-            {task.state === "enabled" ? "Disable" : "Enable"}
+            {task.state === "enabled" ? t("Disable") : t("Enable")}
           </Button>
         )}
         <Button
@@ -3326,35 +3940,35 @@ function TaskRow({
           disabled={task.state !== "enabled"}
           onClick={() => onRun(task)}
         >
-          Run now
+          {t("Run now")}
         </Button>
         <Button variant="link" onClick={() => onHistory(task)}>
-          History
+          {t("History")}
         </Button>
         <Button
           variant="link"
           disabled={task.state === "cancelled"}
           onClick={() => onEdit(task)}
         >
-          Edit
+          {t("Edit")}
         </Button>
         {task.state !== "cancelled" && (
           <Button variant="link" onClick={onCancel}>
-            Cancel
+            {t("Cancel")}
           </Button>
         )}
         <Button variant="link-danger" onClick={onDelete}>
-          Delete
+          {t("Delete")}
         </Button>
       </div>
       {history && (
         <div className="history-list">
           {history.length === 0 ? (
-            <span>No executions yet.</span>
+            <span>{t("No executions yet.")}</span>
           ) : (
             history.map((run) => (
               <span className="status-entry" data-status={taskRunTone(run.state)} key={run.id}>
-                {formatTaskTime(run.scheduled_at)} · <span className="mono">{run.state}</span>
+                {formatTaskTime(run.scheduled_at, locale)} · <span className="mono">{run.state}</span>
                 {run.error ? (
                   <>
                     {" · "}
@@ -3372,266 +3986,11 @@ function TaskRow({
 function defaultTaskDateTime() {
   return new Date(Date.now() + 60_000).toISOString().slice(0, 16);
 }
-function formatTaskTime(value: string) {
-  return new Date(value).toLocaleString();
+function formatTaskTime(value: string, locale: string) {
+  return new Date(value).toLocaleString(locale);
 }
 
-function AiProviderPanel() {
-  const [settings, setSettings] = useState<AiProviderSettings>({
-    provider: "mock",
-    endpoint: "",
-    model: "synthetic-demo",
-    enabled: false,
-    api_key_configured: false,
-  });
-  const [apiKey, setApiKey] = useState("");
-  const [prompt, setPrompt] = useState(
-    "Summarize this synthetic note in one sentence.",
-  );
-  const [response, setResponse] = useState<AiResponse | null>(null);
-  const [message, setMessage] = useState("Loading provider settings…");
-  const [busy, setBusy] = useState(false);
-  useEffect(() => {
-    void getAiProviderSettings()
-      .then((next) => {
-        setSettings(next);
-        setMessage(
-          "Provider settings are local and disabled until explicitly authorized.",
-        );
-      })
-      .catch(() =>
-        setMessage("AI settings are available only inside the desktop shell."),
-      );
-  }, []);
-  const save = () => {
-    setBusy(true);
-    void saveAiProviderSettings(
-      { ...settings, api_key_configured: false },
-      apiKey,
-    )
-      .then((next) => {
-        setSettings(next);
-        setApiKey("");
-        setMessage(
-          "Saved locally. No Telegram or other messenger data is sent to the provider.",
-        );
-      })
-      .catch((error: unknown) =>
-        setMessage(
-          typeof error === "string"
-            ? error
-            : "Provider settings could not be saved.",
-        ),
-      )
-      .finally(() => setBusy(false));
-  };
-  const testConnection = () => {
-    setBusy(true);
-    setMessage("Testing the explicitly configured provider…");
-    void testAiProviderConnection()
-      .then((next) => setMessage(next.message))
-      .catch(() => setMessage("Provider connection could not be tested."))
-      .finally(() => setBusy(false));
-  };
-  const generate = () => {
-    setBusy(true);
-    setResponse(null);
-    setMessage("Generating from standalone playground text…");
-    void completeAiPrompt(prompt)
-      .then((next) => {
-        setResponse(next);
-        setMessage(
-          "Completed. This request was independent of Telegram and messenger data.",
-        );
-      })
-      .catch(() => setMessage("AI request could not be completed."))
-      .finally(() => setBusy(false));
-  };
-  const cancel = () => {
-    void cancelAiRequest()
-      .then((next) => setMessage(next.message))
-      .catch(() =>
-        setMessage("AI request cancellation could not be requested."),
-      );
-  };
-  const externalProvider = settings.provider !== "mock";
-  return (
-    <section className="panel">
-      <div className="panel-heading">
-        <div>
-          <span className="eyebrow">Provider configuration</span>
-          <h2>Standalone AI playground</h2>
-          <p>
-            Use synthetic or user-entered text only. External providers require
-            explicit configuration and authorization.
-          </p>
-        </div>
-        <StateBadge
-          value={
-            settings.enabled ? "Explicitly enabled" : "Disabled by default"
-          }
-        />
-      </div>
-      <div className="form-grid three">
-        <Field label="Provider">
-          <select
-            aria-label="AI provider"
-            value={settings.provider}
-            onChange={(event) =>
-              setSettings({
-                ...settings,
-                provider: event.target.value as AiProviderSettings["provider"],
-              })
-            }
-            className="ui-input ui-select"
-          >
-            <option value="mock">Mock provider</option>
-            <option value="ollama">Local Ollama</option>
-            <option value="open_ai_compatible">
-              OpenAI-compatible endpoint
-            </option>
-          </select>
-        </Field>
-        <Field label="Endpoint">
-          <input
-            aria-label="AI provider endpoint"
-            value={settings.endpoint}
-            onChange={(event) =>
-              setSettings({ ...settings, endpoint: event.target.value })
-            }
-            placeholder={
-              settings.provider === "ollama"
-                ? "Optional: http://127.0.0.1:11434"
-                : settings.provider === "mock"
-                  ? "Not used by mock provider"
-                  : "https://provider.example/v1"
-            }
-            className="ui-input"
-          />
-        </Field>
-        <Field label="Model">
-          <input
-            aria-label="AI provider model"
-            value={settings.model}
-            onChange={(event) =>
-              setSettings({ ...settings, model: event.target.value })
-            }
-            placeholder="Model name"
-            className="ui-input"
-          />
-        </Field>
-      </div>
-      <div className="control-row provider-actions">
-        <input
-          aria-label="AI provider API key"
-          type="password"
-          autoComplete="off"
-          value={apiKey}
-          onChange={(event) => setApiKey(event.target.value)}
-          placeholder={
-            externalProvider
-              ? settings.api_key_configured
-                ? "API key stored in OS vault (blank keeps it)"
-                : "API key (stored only in OS vault)"
-              : "No key required for mock provider"
-          }
-          disabled={!externalProvider}
-          className="ui-input"
-        />
-        <label className="checkbox-label">
-          <input
-            type="checkbox"
-            checked={settings.enabled}
-            onChange={(event) =>
-              setSettings({ ...settings, enabled: event.target.checked })
-            }
-          />{" "}
-          Allow provider use
-        </label>
-        <Button disabled={busy} onClick={save}>
-          {busy ? "Saving…" : "Save"}
-        </Button>
-        <Button
-          variant="secondary"
-          disabled={busy || !settings.enabled}
-          onClick={testConnection}
-        >
-          Test connection
-        </Button>
-      </div>
-      <div className="credential-row">
-        <span>
-          <KeyRound size={14} /> Credential:{" "}
-          {settings.api_key_configured
-            ? "stored in OS vault"
-            : "not configured"}
-        </span>
-        {externalProvider && (
-          <Button
-            variant="link-danger"
-            disabled={busy || !settings.api_key_configured}
-            onClick={() => {
-              setBusy(true);
-              void removeAiProviderKey()
-                .then(setSettings)
-                .then(() =>
-                  setMessage("Provider API key removed from the OS vault."),
-                )
-                .catch(() =>
-                  setMessage("Provider API key could not be removed."),
-                )
-                .finally(() => setBusy(false));
-            }}
-          >
-            Remove stored key
-          </Button>
-        )}
-      </div>
-      <div className="subpanel playground">
-        <div className="panel-heading compact">
-          <div>
-            <span className="eyebrow">Playground</span>
-            <h3>Try a prompt</h3>
-          </div>
-          <span className="privacy-label">
-            <LockKeyhole size={14} /> Messenger data excluded
-          </span>
-        </div>
-        <textarea
-          aria-label="AI playground prompt"
-          value={prompt}
-          onChange={(event) => setPrompt(event.target.value)}
-          rows={5}
-          className="ui-input"
-        />
-        <div className="control-row">
-          <Button
-            disabled={busy || !settings.enabled || !prompt.trim()}
-            onClick={generate}
-          >
-            {busy ? "Working…" : "Generate response"}
-          </Button>
-          <Button variant="secondary" disabled={!busy} onClick={cancel}>
-            Cancel request
-          </Button>
-        </div>
-        {response && (
-          <div className="response-box">
-            <span>
-              {response.provider} · {response.model}
-            </span>
-            <p>{response.text}</p>
-          </div>
-        )}
-      </div>
-      <p role="status" className="inline-message warning-text">
-        {message}
-      </p>
-    </section>
-  );
-}
-
-function Button({
+export function Button({
   children,
   variant = "primary",
   icon,
@@ -3667,7 +4026,7 @@ function Button({
     </button>
   );
 }
-function Field({ label, children }: { label: string; children: ReactNode }) {
+export function Field({ label, children }: { label: string; children: ReactNode }) {
   return (
     <label className="field">
       <span>{label}</span>
@@ -3675,7 +4034,7 @@ function Field({ label, children }: { label: string; children: ReactNode }) {
     </label>
   );
 }
-function Toggle({
+export function Toggle({
   label,
   checked,
   onChange,
@@ -3695,7 +4054,7 @@ function Toggle({
     </label>
   );
 }
-function PageHeader({
+export function PageHeader({
   eyebrow,
   title,
   description,
@@ -3717,7 +4076,7 @@ function PageHeader({
     </div>
   );
 }
-function SectionHeading({
+export function SectionHeading({
   eyebrow,
   title,
   action,
@@ -3737,9 +4096,10 @@ function SectionHeading({
   );
 }
 function StateBadge({ value }: { value: string }) {
+  const { tx } = useI18n();
   return (
     <span className="state-badge" data-status={statusTone(value)}>
-      {value}
+      {tx(value)}
     </span>
   );
 }
@@ -3802,12 +4162,13 @@ function ConnectionSummary({
   status: string;
   icon: ReactNode;
 }) {
+  const { tx } = useI18n();
   return (
     <div className={`connection-summary ${tone}`} data-status={statusTone(status)}>
       <span className="summary-icon">{icon}</span>
       <div>
         <strong>{name}</strong>
-        <span>{status}</span>
+        <span>{tx(status)}</span>
       </div>
       <ArrowRight size={15} />
     </div>
@@ -3832,7 +4193,7 @@ function Feature({
     </article>
   );
 }
-function EmptyState({
+export function EmptyState({
   icon,
   title,
   body,

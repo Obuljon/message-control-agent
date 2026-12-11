@@ -1,8 +1,8 @@
 # ADR-0025: Telegram photo and audio display
 
-- Status: proposed. The metadata and inline-preview slice is implemented. The
-  file-download slice is awaiting an owner decision.
-- Date: 2026-12-11
+- Status: accepted. The metadata and inline-preview slice and the download
+  slice (option B, see "Decision: download slice") are implemented.
+- Date: 2026-12-11 (download slice accepted by the owner on 2026-12-11)
 - Amends: ADR-0022. That ADR deferred binary media until a "secure platform
   file-selection and TDLib content contract is approved". This ADR defines the
   download contract. Upload stays out of scope.
@@ -101,3 +101,63 @@ Every option shares the following rules:
   review.
 - **Live testing.** A live download test against a real account needs explicit
   owner approval, as live sign-in did.
+
+## Decision: download slice (accepted)
+
+The owner chose automatic photo display, playable voice/audio and saving
+documents to disk. Video, video notes, GIFs and stickers remain placeholders.
+
+1. **Storage: option B.** `downloadFile` runs asynchronously and WALL-E polls
+   `getFile` with short requests, so the per-session request lock is never
+   held for the whole transfer. After `readFilePart`, `deleteFile` removes
+   TDLib's unencrypted copy on success and on failure (`cancelDownloadFile`
+   first when the download did not finish).
+2. Photo, voice and audio bytes are cached in the SQLCipher table
+   `message_media` (migration `0003`), keyed by chat and message and bound to
+   the account through the existing chat foreign key, so removing an account
+   or chat removes its media. The cache is capped at 512 MiB and evicts
+   least-recently-used entries.
+3. **Limits.** Inline media is limited to 20 MiB, documents to 50 MiB. The
+   limit is checked against TDLib's declared size before download, during
+   polling and after decoding.
+4. **No UI-supplied file IDs.** The IPC commands take account, chat and
+   message IDs. Rust checks chat ownership in protected storage, re-reads the
+   message with `getMessage` and derives the file ID from it.
+   `plan_media_download` allows only photo/voice/audio inline and only
+   documents for saving.
+5. **Content types.** Photos must sniff as JPEG, PNG, WebP or GIF. Audio keeps
+   its declared MIME type only if it is a well-formed `audio/*` type.
+6. **Transport to the webview.** Bytes return as a binary IPC response and
+   become `blob:` URLs held in a bounded in-memory cache. The CSP adds
+   `blob:` to `img-src` and `media-src 'self' blob:`. There is no asset
+   protocol and no filesystem scope.
+7. **Automatic photo download** replaces the "explicit action only" rule for
+   photos: a photo downloads when its bubble scrolls near the viewport. Audio
+   still downloads only when the user presses play.
+8. **Documents** are saved only after the user picks a path in the native
+   save dialog (`tauri-plugin-dialog`, Rust side only; no JS permission is
+   granted). The suggested file name is stripped of separators and control
+   characters. Documents are not cached.
+
+New dependency: `tauri-plugin-dialog` 2.x (official Tauri plugin; pulls in
+`rfd` and `tauri-plugin-fs`). No frontend package is added.
+
+Open risk: Ogg/Opus voice notes play on Linux only when the GStreamer Opus
+plugins are installed; playback errors are shown in the bubble. No live
+download test has been run against a real account.
+
+## Addendum: chat profile photos
+
+Chat list and chat header avatars show the chat's profile photo.
+
+- `parse_chat` maps TDLib `chatPhotoInfo`: the small (160px) file ID, the
+  photo's `remote.unique_id` (only `[A-Za-z0-9_-]`, at most 128 characters)
+  and the inline minithumbnail. The file ID is never serialized to the UI.
+- `get_telegram_chat_photo` checks chat ownership, re-reads the chat with
+  `getChat` and downloads only the small photo (at most 1 MiB, must sniff as
+  an image). TDLib's local copy is deleted as for message media.
+- Photos are cached in the SQLCipher table `chat_photos` (migration `0004`),
+  one row per chat, replaced when `unique_id` changes and removed with the
+  chat or account. Photos without a `unique_id` are not cached.
+- The UI shows the minithumbnail immediately, loads the photo when the row
+  scrolls into view, and falls back to the title initial.

@@ -3,7 +3,7 @@ use serde::Serialize;
 use sqlx::{FromRow, Sqlite, SqlitePool, Transaction};
 
 use wall_e_core::events::{EventDisposition, InboundEvent, SyncCursor};
-use wall_e_core::ids::{AccountId, ChatId, TaskId, TaskRunId};
+use wall_e_core::ids::{AccountId, ChatId, RemoteId, TaskId, TaskRunId};
 use wall_e_core::models::{Account, AccountState, AuditEvent, Chat, OutboxItem, UnifiedMessage};
 use wall_e_core::policy::{ChatPolicy, TargetScope};
 use wall_e_core::ports::{
@@ -82,6 +82,195 @@ impl SqliteRepositories {
 
     async fn load_message_row(&self, row: MessageRow) -> PortResult<UnifiedMessage> {
         row.try_into()
+    }
+}
+
+/// Media bytes cached for one message. The bytes are untrusted remote
+/// content; callers must not forward them to AI, automation or outbound paths.
+#[derive(Clone, PartialEq, Eq)]
+pub struct CachedMessageMedia {
+    pub mime_type: String,
+    pub bytes: Vec<u8>,
+}
+
+impl std::fmt::Debug for CachedMessageMedia {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("CachedMessageMedia")
+            .field("mime_type", &self.mime_type)
+            .field("byte_len", &self.bytes.len())
+            .finish()
+    }
+}
+
+impl SqliteRepositories {
+    /// Returns cached media for a message and marks it as recently used.
+    pub async fn load_message_media(
+        &self,
+        account_id: &AccountId,
+        chat_id: &ChatId,
+        remote_message_id: &RemoteId,
+        now_ms: i64,
+    ) -> PortResult<Option<CachedMessageMedia>> {
+        let row = sqlx::query_as::<_, (String, Vec<u8>)>(
+            "SELECT mime_type, data FROM message_media
+             WHERE account_id = ? AND chat_id = ? AND remote_message_id = ?",
+        )
+        .bind(account_id.as_str())
+        .bind(chat_id.as_str())
+        .bind(remote_message_id.as_str())
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(Self::map_db_error)?;
+        let Some((mime_type, bytes)) = row else {
+            return Ok(None);
+        };
+        sqlx::query(
+            "UPDATE message_media SET last_access_ms = ?
+             WHERE account_id = ? AND chat_id = ? AND remote_message_id = ?",
+        )
+        .bind(now_ms)
+        .bind(account_id.as_str())
+        .bind(chat_id.as_str())
+        .bind(remote_message_id.as_str())
+        .execute(&self.pool)
+        .await
+        .map_err(Self::map_db_error)?;
+        Ok(Some(CachedMessageMedia { mime_type, bytes }))
+    }
+
+    /// Stores media for a message, then evicts least-recently-used entries
+    /// until the whole cache fits in `total_cap_bytes`. The new entry is kept
+    /// unless it alone exceeds the cap, in which case nothing is stored.
+    pub async fn store_message_media(
+        &self,
+        account_id: &AccountId,
+        chat_id: &ChatId,
+        remote_message_id: &RemoteId,
+        media: &CachedMessageMedia,
+        now_ms: i64,
+        total_cap_bytes: u64,
+    ) -> PortResult<()> {
+        let byte_len = i64::try_from(media.bytes.len()).map_err(|_| PortError::Internal)?;
+        let cap = i64::try_from(total_cap_bytes).unwrap_or(i64::MAX);
+        if byte_len > cap {
+            return Ok(());
+        }
+        let mut transaction = self.pool.begin().await.map_err(Self::map_db_error)?;
+        Self::ensure_chat_account(&mut transaction, chat_id, account_id).await?;
+        sqlx::query(
+            "INSERT INTO message_media (
+                account_id, chat_id, remote_message_id, mime_type, byte_len, data,
+                created_at_ms, last_access_ms
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+             ON CONFLICT (chat_id, remote_message_id) DO UPDATE SET
+                mime_type = excluded.mime_type,
+                byte_len = excluded.byte_len,
+                data = excluded.data,
+                last_access_ms = excluded.last_access_ms",
+        )
+        .bind(account_id.as_str())
+        .bind(chat_id.as_str())
+        .bind(remote_message_id.as_str())
+        .bind(&media.mime_type)
+        .bind(byte_len)
+        .bind(&media.bytes)
+        .bind(now_ms)
+        .bind(now_ms)
+        .execute(&mut *transaction)
+        .await
+        .map_err(Self::map_db_error)?;
+        loop {
+            let total = sqlx::query_scalar::<_, i64>(
+                "SELECT COALESCE(SUM(byte_len), 0) FROM message_media",
+            )
+            .fetch_one(&mut *transaction)
+            .await
+            .map_err(Self::map_db_error)?;
+            if total <= cap {
+                break;
+            }
+            let evicted = sqlx::query(
+                "DELETE FROM message_media WHERE rowid = (
+                    SELECT rowid FROM message_media
+                    WHERE NOT (chat_id = ? AND remote_message_id = ?)
+                    ORDER BY last_access_ms ASC, rowid ASC LIMIT 1
+                 )",
+            )
+            .bind(chat_id.as_str())
+            .bind(remote_message_id.as_str())
+            .execute(&mut *transaction)
+            .await
+            .map_err(Self::map_db_error)?;
+            if evicted.rows_affected() == 0 {
+                break;
+            }
+        }
+        transaction.commit().await.map_err(Self::map_db_error)
+    }
+
+    /// Returns the cached profile photo of a chat if it is still the photo
+    /// identified by `photo_unique_id`.
+    pub async fn load_chat_photo(
+        &self,
+        account_id: &AccountId,
+        chat_id: &ChatId,
+        photo_unique_id: &str,
+    ) -> PortResult<Option<CachedMessageMedia>> {
+        let row = sqlx::query_as::<_, (String, Vec<u8>)>(
+            "SELECT mime_type, data FROM chat_photos
+             WHERE account_id = ? AND chat_id = ? AND photo_unique_id = ?",
+        )
+        .bind(account_id.as_str())
+        .bind(chat_id.as_str())
+        .bind(photo_unique_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(Self::map_db_error)?;
+        Ok(row.map(|(mime_type, bytes)| CachedMessageMedia { mime_type, bytes }))
+    }
+
+    /// Stores (or replaces) the profile photo of a chat.
+    pub async fn store_chat_photo(
+        &self,
+        account_id: &AccountId,
+        chat_id: &ChatId,
+        photo_unique_id: &str,
+        media: &CachedMessageMedia,
+        now_ms: i64,
+    ) -> PortResult<()> {
+        let mut transaction = self.pool.begin().await.map_err(Self::map_db_error)?;
+        Self::ensure_chat_account(&mut transaction, chat_id, account_id).await?;
+        sqlx::query(
+            "INSERT INTO chat_photos (
+                account_id, chat_id, photo_unique_id, mime_type, data, updated_at_ms
+             ) VALUES (?, ?, ?, ?, ?, ?)
+             ON CONFLICT (chat_id) DO UPDATE SET
+                photo_unique_id = excluded.photo_unique_id,
+                mime_type = excluded.mime_type,
+                data = excluded.data,
+                updated_at_ms = excluded.updated_at_ms",
+        )
+        .bind(account_id.as_str())
+        .bind(chat_id.as_str())
+        .bind(photo_unique_id)
+        .bind(&media.mime_type)
+        .bind(&media.bytes)
+        .bind(now_ms)
+        .execute(&mut *transaction)
+        .await
+        .map_err(Self::map_db_error)?;
+        transaction.commit().await.map_err(Self::map_db_error)
+    }
+
+    /// Total bytes currently held by the media cache.
+    pub async fn message_media_cache_bytes(&self) -> PortResult<u64> {
+        let total =
+            sqlx::query_scalar::<_, i64>("SELECT COALESCE(SUM(byte_len), 0) FROM message_media")
+                .fetch_one(&self.pool)
+                .await
+                .map_err(Self::map_db_error)?;
+        u64::try_from(total).map_err(|_| PortError::Internal)
     }
 }
 

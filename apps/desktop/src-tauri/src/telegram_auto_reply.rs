@@ -1,0 +1,398 @@
+//! Automatic Telegram replies written by AI on the owner's behalf (ADR-0027).
+//!
+//! Every reply requires, at the moment it is sent: owner-enabled Telegram AI
+//! access, the auto-reply switch, the chat in auto mode, a direct (one-to-one)
+//! chat, the runtime automation gate open (not paused, no emergency stop),
+//! and the rate limits below. Replies wait for a quiet period after the last
+//! incoming message and are skipped when the owner answered personally.
+
+use std::collections::{HashMap, VecDeque};
+use std::sync::Mutex;
+use std::time::Duration;
+
+use serde::Serialize;
+use tauri::{AppHandle, Emitter, Manager};
+use wall_e_core::models::ChatKind;
+use wall_e_core::ports::ChatRepository;
+use wall_e_core::{AccountId, RemoteId};
+
+use crate::AppRuntime;
+use crate::telegram_lifecycle::TelegramIncomingMessages;
+
+pub(crate) const AUTO_REPLY_EVENT: &str = "telegram-auto-reply";
+
+const MIN_INTERVAL_PER_CHAT_MS: i64 = 15_000;
+const MAX_PER_CHAT_PER_HOUR: usize = 20;
+const MAX_PER_HOUR: usize = 60;
+const HOUR_MS: i64 = 3_600_000;
+const MAX_LOG_ENTRIES: usize = 100;
+const MAX_REPLY_CHARS: usize = 4_000;
+const AI_BUSY_RETRIES: u32 = 3;
+const AI_BUSY_RETRY_DELAY: Duration = Duration::from_secs(5);
+/// Prefix that tells recipients the message was written by WALL-E's AI.
+pub(crate) const AI_MARKER: &str = "WALL-E:";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum AutoReplyOutcome {
+    Sent,
+    AskedOwner,
+    Skipped,
+    Failed,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct AutoReplyLogEntry {
+    pub(crate) at_ms: i64,
+    pub(crate) account_id: String,
+    pub(crate) chat_id: String,
+    pub(crate) chat_title: Option<String>,
+    pub(crate) outcome: AutoReplyOutcome,
+    pub(crate) detail: String,
+    pub(crate) text: Option<String>,
+    pub(crate) connection_label: Option<String>,
+    pub(crate) model: Option<String>,
+}
+
+/// Shared state managed by Tauri: debounced jobs per chat, sent history for
+/// rate limiting, and a bounded activity log shown in the UI.
+#[derive(Default)]
+pub(crate) struct AutoReplies {
+    pending: Mutex<HashMap<String, tokio::task::AbortHandle>>,
+    sent: Mutex<VecDeque<(i64, String)>>,
+    log: Mutex<VecDeque<AutoReplyLogEntry>>,
+}
+
+impl AutoReplies {
+    pub(crate) fn log(&self) -> Vec<AutoReplyLogEntry> {
+        self.log.lock().map(|log| log.iter().rev().cloned().collect()).unwrap_or_default()
+    }
+
+    fn record(&self, app: &AppHandle, entry: AutoReplyLogEntry) {
+        if let Ok(mut log) = self.log.lock() {
+            log.push_back(entry.clone());
+            while log.len() > MAX_LOG_ENTRIES {
+                log.pop_front();
+            }
+        }
+        let _ = app.emit(AUTO_REPLY_EVENT, entry);
+    }
+
+    fn reserve(&self, chat: &str, now_ms: i64) -> Result<(), &'static str> {
+        let mut sent = self.sent.lock().map_err(|_| "auto-reply state is unavailable")?;
+        check_rate(&mut sent, chat, now_ms)?;
+        sent.push_back((now_ms, chat.to_owned()));
+        Ok(())
+    }
+}
+
+/// Drops entries older than an hour and checks the per-chat interval, the
+/// per-chat hourly cap and the overall hourly cap.
+pub(crate) fn check_rate(
+    sent: &mut VecDeque<(i64, String)>,
+    chat: &str,
+    now_ms: i64,
+) -> Result<(), &'static str> {
+    while sent.front().is_some_and(|(at, _)| now_ms - at >= HOUR_MS) {
+        sent.pop_front();
+    }
+    if sent.len() >= MAX_PER_HOUR {
+        return Err("hourly auto-reply limit reached");
+    }
+    let mut in_chat = sent.iter().filter(|(_, key)| key == chat);
+    if in_chat.clone().count() >= MAX_PER_CHAT_PER_HOUR {
+        return Err("hourly auto-reply limit for this chat reached");
+    }
+    if in_chat.any(|(at, _)| now_ms - at < MIN_INTERVAL_PER_CHAT_MS) {
+        return Err("a reply was sent to this chat moments ago");
+    }
+    Ok(())
+}
+
+/// Reply text as sent: trimmed, control characters other than line breaks
+/// and tabs removed, bounded, and optionally marked as written by AI.
+pub(crate) fn prepare_reply_text(text: &str, marker: bool) -> Option<String> {
+    let cleaned: String = text
+        .trim()
+        .chars()
+        .filter(|c| !c.is_control() || *c == '\n' || *c == '\t')
+        .take(MAX_REPLY_CHARS)
+        .collect();
+    let cleaned = cleaned.trim();
+    if cleaned.is_empty() {
+        return None;
+    }
+    Some(if marker { format!("{AI_MARKER} {cleaned}") } else { cleaned.to_owned() })
+}
+
+/// Called for every batch of incoming messages. Schedules (or reschedules) a
+/// reply for each chat in auto mode that received a message from someone else.
+pub(crate) fn offer(app: &AppHandle, batch: &TelegramIncomingMessages) {
+    let Some(replies) = app.try_state::<AutoReplies>() else {
+        return;
+    };
+    let state = app.state::<Mutex<AppRuntime>>();
+    let Ok(ai) = state.lock().map(|runtime| runtime.ai.clone()) else {
+        return;
+    };
+    let Ok(access) = ai.lock().map(|runtime| runtime.store.telegram.clone()) else {
+        return;
+    };
+    let account = batch.account_id.as_str();
+    crate::telegram_decisions::offer_owner_messages(app, batch);
+    let decisions = app.try_state::<crate::telegram_decisions::Decisions>();
+    let mut chats: Vec<&RemoteId> = batch
+        .messages
+        .iter()
+        .filter(|message| !message.outgoing)
+        .map(|message| &message.chat_id)
+        .filter(|chat| access.allows_auto_reply(account, chat.as_str()))
+        // Chats where the owner is asked for decisions never get auto-replies.
+        .filter(|chat| {
+            !decisions.as_ref().is_some_and(|d| d.is_target_chat(account, chat.as_str()))
+        })
+        .collect();
+    chats.sort();
+    chats.dedup();
+    let delay = Duration::from_secs(u64::from(access.auto_reply.delay_seconds));
+    for chat in chats {
+        let key = crate::ai_connections::TelegramAiAccess::chat_key(account, chat.as_str());
+        let task_app = app.clone();
+        let account_id = batch.account_id.clone();
+        let chat_id = chat.clone();
+        let task = tauri::async_runtime::spawn(async move {
+            tokio::time::sleep(delay).await;
+            reply(&task_app, account_id, chat_id).await;
+        });
+        let previous = replies
+            .pending
+            .lock()
+            .ok()
+            .and_then(|mut pending| pending.insert(key, task.inner().abort_handle()));
+        if let Some(previous) = previous {
+            previous.abort();
+        }
+    }
+}
+
+async fn reply(app: &AppHandle, account_id: AccountId, chat_id: RemoteId) {
+    let Some(replies) = app.try_state::<AutoReplies>() else {
+        return;
+    };
+    let key =
+        crate::ai_connections::TelegramAiAccess::chat_key(account_id.as_str(), chat_id.as_str());
+    if let Ok(mut pending) = replies.pending.lock() {
+        pending.remove(&key);
+    }
+    let mut entry = AutoReplyLogEntry {
+        at_ms: crate::telegram_now_ms(),
+        account_id: account_id.as_str().to_owned(),
+        chat_id: chat_id.as_str().to_owned(),
+        chat_title: None,
+        outcome: AutoReplyOutcome::Skipped,
+        detail: String::new(),
+        text: None,
+        connection_label: None,
+        model: None,
+    };
+    match attempt(app, &replies, &account_id, &chat_id, &key, &mut entry).await {
+        Ok(Done::Sent) => entry.outcome = AutoReplyOutcome::Sent,
+        Ok(Done::AskedOwner(detail)) => {
+            entry.outcome = AutoReplyOutcome::AskedOwner;
+            entry.detail = detail;
+        }
+        Err(Stop::Skip(reason)) => {
+            entry.outcome = AutoReplyOutcome::Skipped;
+            entry.detail = reason;
+        }
+        Err(Stop::Fail(reason)) => {
+            entry.outcome = AutoReplyOutcome::Failed;
+            entry.detail = reason;
+        }
+    }
+    entry.at_ms = crate::telegram_now_ms();
+    replies.record(app, entry);
+}
+
+enum Stop {
+    Skip(String),
+    Fail(String),
+}
+
+enum Done {
+    Sent,
+    AskedOwner(String),
+}
+
+async fn attempt(
+    app: &AppHandle,
+    replies: &AutoReplies,
+    account_id: &AccountId,
+    chat_id: &RemoteId,
+    key: &str,
+    entry: &mut AutoReplyLogEntry,
+) -> Result<Done, Stop> {
+    let state = app.state::<Mutex<AppRuntime>>();
+    let (ai, gate) = {
+        let runtime =
+            state.lock().map_err(|_| Stop::Fail("runtime state is unavailable".to_owned()))?;
+        (runtime.ai.clone(), runtime.service.execution_gate())
+    };
+    let access = ai
+        .lock()
+        .map(|runtime| runtime.store.telegram.clone())
+        .map_err(|_| Stop::Fail("AI state is unavailable".to_owned()))?;
+    if !access.allows_auto_reply(account_id.as_str(), chat_id.as_str()) {
+        return Err(Stop::Skip("automatic replies were turned off for this chat".to_owned()));
+    }
+    if !gate.permits_execution() {
+        return Err(Stop::Skip(
+            "automation is paused or stopped; resume it on the Automation page".to_owned(),
+        ));
+    }
+    if let Some(code) = app
+        .try_state::<crate::telegram_decisions::Decisions>()
+        .and_then(|decisions| decisions.open_code_for(account_id.as_str(), chat_id.as_str()))
+    {
+        return Err(Stop::Skip(format!("waiting for your decision #D{code}")));
+    }
+    let repositories = crate::telegram_repositories(&state).map_err(Stop::Fail)?;
+    let chat = repositories
+        .load_chat(&crate::telegram_chat_id(account_id, chat_id).map_err(Stop::Fail)?)
+        .await
+        .map_err(|error| Stop::Fail(format!("Telegram chat could not be loaded: {error}")))?
+        .ok_or_else(|| Stop::Skip("the chat is not stored yet".to_owned()))?;
+    entry.chat_title = Some(chat.title.as_str().to_owned());
+    if chat.account_id != *account_id {
+        return Err(Stop::Fail("Telegram chat is not part of the selected account".to_owned()));
+    }
+    if chat.kind != ChatKind::Direct {
+        return Err(Stop::Skip("automatic replies are only sent in one-to-one chats".to_owned()));
+    }
+    let handle = crate::telegram_client_gate(&state).map_err(Stop::Fail)?;
+    let history = handle
+        .list_chat_history(account_id, chat_id, None)
+        .await
+        .map_err(|error| Stop::Fail(crate::map_telegram_transport_error(error)))?;
+    match history.iter().max_by_key(|message| message.timestamp_ms) {
+        None => return Err(Stop::Skip("the chat has no messages".to_owned())),
+        Some(newest) if newest.outgoing => {
+            return Err(Stop::Skip("you already replied in this chat".to_owned()));
+        }
+        Some(_) => {}
+    }
+    let decision_settings = access.decisions.clone();
+    let ask_owner = decision_settings.enabled && !decision_settings.targets.is_empty();
+    let messages = if ask_owner {
+        crate::telegram_context_messages(
+            &history,
+            false,
+            crate::telegram_decisions::decision_instructions(&decision_settings),
+        )
+    } else {
+        crate::telegram_reply_messages(&history, false)
+    };
+    if messages.len() < 2 {
+        return Err(Stop::Skip("this chat has no text messages to reply to".to_owned()));
+    }
+
+    let mut retries = 0;
+    let completion = loop {
+        match crate::run_ai_request(&ai, None, messages.clone()).await {
+            Ok(completion) => break completion,
+            Err(error) if error.contains("already running") && retries < AI_BUSY_RETRIES => {
+                retries += 1;
+                tokio::time::sleep(AI_BUSY_RETRY_DELAY).await;
+            }
+            Err(error) => return Err(Stop::Fail(error)),
+        }
+    };
+    entry.connection_label = Some(completion.connection_label.clone());
+    entry.model = Some(completion.model.clone());
+    let reply = if ask_owner {
+        match crate::telegram_decisions::parse_ai_plan(&completion.text) {
+            Some(crate::telegram_decisions::AiPlan::Reply(text)) => text,
+            Some(crate::telegram_decisions::AiPlan::AskOwner { question, options }) => {
+                entry.text = Some(question.clone());
+                let detail = crate::telegram_decisions::request_decision(
+                    app,
+                    crate::telegram_decisions::DecisionRequest {
+                        account_id,
+                        chat_id,
+                        chat_title: chat.title.as_str(),
+                        history: &history,
+                        question,
+                        options,
+                        settings: &decision_settings,
+                        marker: access.auto_reply.marker,
+                    },
+                )
+                .await
+                .map_err(Stop::Fail)?;
+                return Ok(Done::AskedOwner(detail));
+            }
+            None => return Err(Stop::Skip("the AI returned an unreadable answer".to_owned())),
+        }
+    } else {
+        completion.text.clone()
+    };
+    let text = prepare_reply_text(&reply, access.auto_reply.marker)
+        .ok_or_else(|| Stop::Skip("the AI returned an empty reply".to_owned()))?;
+    entry.text = Some(text.clone());
+
+    // Re-check the switches after the AI call, which can take a while.
+    let access = ai
+        .lock()
+        .map(|runtime| runtime.store.telegram.clone())
+        .map_err(|_| Stop::Fail("AI state is unavailable".to_owned()))?;
+    if !access.allows_auto_reply(account_id.as_str(), chat_id.as_str()) || !gate.permits_execution()
+    {
+        return Err(Stop::Skip("automatic replies were turned off before sending".to_owned()));
+    }
+    replies
+        .reserve(key, crate::telegram_now_ms())
+        .map_err(|reason| Stop::Skip(reason.to_owned()))?;
+    handle
+        .send_text(account_id, chat_id, &text, None)
+        .await
+        .map_err(|error| Stop::Fail(crate::map_telegram_transport_error(error)))?;
+    entry.detail = "reply sent".to_owned();
+    Ok(Done::Sent)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn replies_are_spaced_and_capped_per_chat_and_overall() {
+        let mut sent = VecDeque::new();
+        assert!(check_rate(&mut sent, "a", 0).is_ok());
+        sent.push_back((0, "a".to_owned()));
+        assert!(check_rate(&mut sent, "a", 10_000).is_err(), "too soon in the same chat");
+        assert!(check_rate(&mut sent, "b", 10_000).is_ok(), "other chats are independent");
+        assert!(check_rate(&mut sent, "a", MIN_INTERVAL_PER_CHAT_MS).is_ok());
+
+        let mut sent: VecDeque<_> =
+            (0..MAX_PER_CHAT_PER_HOUR as i64).map(|i| (i * 60_000, "a".to_owned())).collect();
+        let now = MAX_PER_CHAT_PER_HOUR as i64 * 60_000;
+        assert!(check_rate(&mut sent, "a", now).is_err(), "per-chat hourly cap");
+        assert!(check_rate(&mut sent, "a", HOUR_MS + 60_000).is_ok(), "old entries expire");
+
+        let mut sent: VecDeque<_> =
+            (0..MAX_PER_HOUR).map(|i| (i as i64, format!("chat-{i}"))).collect();
+        assert!(check_rate(&mut sent, "new", 1_000).is_err(), "overall hourly cap");
+    }
+
+    #[test]
+    fn reply_text_is_cleaned_bounded_and_marked() {
+        assert_eq!(
+            prepare_reply_text("  Salom!\u{0007}  ", true).as_deref(),
+            Some("WALL-E: Salom!")
+        );
+        assert_eq!(prepare_reply_text("Bir\nIkki", false).as_deref(), Some("Bir\nIkki"));
+        assert_eq!(prepare_reply_text(" \u{0000} ", true), None);
+        let long = prepare_reply_text(&"x".repeat(10_000), false).unwrap();
+        assert_eq!(long.chars().count(), MAX_REPLY_CHARS);
+    }
+}
