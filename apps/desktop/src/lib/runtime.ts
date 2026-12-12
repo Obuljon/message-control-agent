@@ -214,6 +214,8 @@ export type AiProviderPreset = {
   pricing: AiPricingTier;
   free_tier_data_use_warning: boolean;
   suggested_model: string;
+  /** Set when the provider shut the service down; it cannot be added or used. */
+  retired: string | null;
 };
 
 export type AiHealthState = "ready" | "rate_limited" | "key_rejected" | "unreachable" | "error";
@@ -233,6 +235,8 @@ export type AiConnection = {
   api_key_configured: boolean;
   free_tier_data_use_warning: boolean;
   health: { state: AiHealthState; message: string; checked_at_ms: number } | null;
+  /** Set when the provider shut the service down; only deletion is possible. */
+  retired: string | null;
 };
 
 export type AiConnectionInput = {
@@ -251,7 +255,13 @@ export type AiCompletion = {
   skipped: { label: string; reason: string }[];
 };
 
-export type AutoReplySettings = { enabled: boolean; delay_seconds: number; marker: boolean };
+export type AutoReplySettings = {
+  enabled: boolean;
+  delay_seconds: number;
+  marker: boolean;
+  /** The owner's extra instructions about tone and style (ADR-0030). */
+  custom_prompt: string;
+};
 
 export type DecisionSettings = {
   enabled: boolean;
@@ -703,8 +713,54 @@ export function fetchAiModels(
 
 /** Runs a prompt on one connection, or on all enabled ones in priority order
  * when `connectionId` is omitted. */
-export function completeAiPrompt(prompt: string, connectionId?: string): Promise<AiCompletion> {
-  return invoke<AiCompletion>("complete_ai_prompt", { prompt, connectionId: connectionId ?? null });
+/** One earlier playground turn; there is no system role by design. */
+export type AiChatTurn = { role: "user" | "assistant"; content: string };
+
+export function completeAiPrompt(
+  prompt: string,
+  connectionId?: string,
+  history: AiChatTurn[] = [],
+): Promise<AiCompletion> {
+  return invoke<AiCompletion>("complete_ai_prompt", { prompt, connectionId: connectionId ?? null, history });
+}
+
+/** The owner's about.md (ADR-0031) and where the file is. */
+export type OwnerAbout = { text: string; path: string };
+
+export function getOwnerAbout(): Promise<OwnerAbout> {
+  return invoke<OwnerAbout>("get_owner_about");
+}
+
+/** Replaces about.md; empty text removes the file. */
+export function setOwnerAbout(text: string): Promise<OwnerAbout> {
+  return invoke<OwnerAbout>("set_owner_about", { text });
+}
+
+/** Picks a .md/.txt file and copies it into about.md; null when cancelled. */
+export function importOwnerAbout(): Promise<OwnerAbout | null> {
+  return invoke<OwnerAbout | null>("import_owner_about");
+}
+
+/** The owner's note about the person in a chat (ADR-0030); "" when none. */
+export function getTelegramChatAiNote(accountId: string, chatId: string): Promise<string> {
+  return invoke<string>("get_telegram_chat_ai_note", { accountId, chatId });
+}
+
+/** Saves the note; an empty note removes it. Resolves with the stored text. */
+export function setTelegramChatAiNote(accountId: string, chatId: string, note: string): Promise<string> {
+  return invoke<string>("set_telegram_chat_ai_note", { accountId, chatId, note });
+}
+
+/** One item of the owner's answer list for automatic replies (ADR-0029). */
+export type AiAnswerEntry = { question: string; answer: string };
+
+export function getAiAnswers(): Promise<AiAnswerEntry[]> {
+  return invoke<AiAnswerEntry[]>("get_ai_answers");
+}
+
+/** Replaces the whole list; resolves with what was stored (trimmed). */
+export function setAiAnswers(entries: AiAnswerEntry[]): Promise<AiAnswerEntry[]> {
+  return invoke<AiAnswerEntry[]>("set_ai_answers", { entries });
 }
 
 export function getTelegramAiAccess(): Promise<TelegramAiAccess> {

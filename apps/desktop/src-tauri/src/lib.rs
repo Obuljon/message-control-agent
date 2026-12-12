@@ -29,10 +29,12 @@ use wall_e_runtime::{
     TaskScheduler,
 };
 
+mod ai_answers;
 mod ai_connections;
 #[cfg(target_os = "linux")]
 mod linux_desktop_entry;
 mod mvp_state;
+mod owner_about;
 mod scheduler;
 mod storage;
 mod telegram;
@@ -1910,14 +1912,195 @@ async fn run_ai_request(
     }
 }
 
+/// Who wrote an earlier playground turn. There is deliberately no `system`
+/// role: the UI cannot inject instructions, only replay the conversation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum PlaygroundRole {
+    User,
+    Assistant,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct PlaygroundTurn {
+    role: PlaygroundRole,
+    content: String,
+}
+
+/// Most earlier turns sent with a playground prompt.
+const MAX_PLAYGROUND_HISTORY: usize = 40;
+/// Character budget for history plus the new prompt, below the adapter's
+/// 64,000-character request limit.
+const MAX_PLAYGROUND_CHARS: usize = 48_000;
+
+/// Builds the request for a playground prompt: the newest earlier turns that
+/// fit the budget (oldest dropped first, never starting with an assistant
+/// turn), then the new prompt.
+fn playground_messages(history: &[PlaygroundTurn], prompt: &str) -> Result<Vec<AiMessage>, String> {
+    let prompt = prompt.trim();
+    if prompt.is_empty() {
+        return Err("the prompt is empty".to_owned());
+    }
+    let mut budget = MAX_PLAYGROUND_CHARS
+        .checked_sub(prompt.chars().count())
+        .ok_or_else(|| "the prompt is too long".to_owned())?;
+    let mut kept: Vec<&PlaygroundTurn> = Vec::new();
+    for turn in history
+        .iter()
+        .rev()
+        .filter(|turn| !turn.content.trim().is_empty())
+        .take(MAX_PLAYGROUND_HISTORY)
+    {
+        let size = turn.content.chars().count();
+        if size > budget {
+            break;
+        }
+        budget -= size;
+        kept.push(turn);
+    }
+    kept.reverse();
+    let first_user = kept.iter().position(|turn| turn.role == PlaygroundRole::User);
+    let mut messages: Vec<AiMessage> = first_user
+        .map(|start| &kept[start..])
+        .unwrap_or_default()
+        .iter()
+        .map(|turn| {
+            let role = match turn.role {
+                PlaygroundRole::User => AiRole::User,
+                PlaygroundRole::Assistant => AiRole::Assistant,
+            };
+            AiMessage::new(role, turn.content.clone())
+        })
+        .collect();
+    messages.push(AiMessage::new(AiRole::User, prompt.to_owned()));
+    Ok(messages)
+}
+
 #[tauri::command]
 async fn complete_ai_prompt(
     state: tauri::State<'_, Mutex<AppRuntime>>,
     prompt: String,
     connection_id: Option<String>,
+    history: Option<Vec<PlaygroundTurn>>,
 ) -> Result<AiCompletion, String> {
+    let messages = playground_messages(history.as_deref().unwrap_or_default(), &prompt)?;
     let ai = ai_runtime(&state)?;
-    run_ai_request(&ai, connection_id.as_deref(), vec![AiMessage::new(AiRole::User, prompt)]).await
+    run_ai_request(&ai, connection_id.as_deref(), messages).await
+}
+
+/// The owner's note about the person in a chat (ADR-0030); empty when none.
+#[tauri::command]
+async fn get_telegram_chat_ai_note(
+    state: tauri::State<'_, Mutex<AppRuntime>>,
+    account_id: String,
+    chat_id: String,
+) -> Result<String, String> {
+    let account_id = telegram_account_id(account_id)?;
+    let remote_chat_id =
+        RemoteId::new(chat_id).map_err(|_| "Telegram chat identifier is invalid".to_owned())?;
+    let repositories = telegram_repositories(&state)?;
+    ensure_telegram_chat_access(&repositories, &account_id, &remote_chat_id).await?;
+    let chat_id = telegram_chat_id(&account_id, &remote_chat_id)?;
+    repositories
+        .load_chat_ai_note(&account_id, &chat_id)
+        .await
+        .map(Option::unwrap_or_default)
+        .map_err(|error| format!("the note could not be read: {error}"))
+}
+
+/// Stores the note about a chat's person in protected storage; an empty
+/// note removes it. Returns the stored (trimmed) note.
+#[tauri::command]
+async fn set_telegram_chat_ai_note(
+    state: tauri::State<'_, Mutex<AppRuntime>>,
+    account_id: String,
+    chat_id: String,
+    note: String,
+) -> Result<String, String> {
+    let note = clean_chat_note(&note)?;
+    let account_id = telegram_account_id(account_id)?;
+    let remote_chat_id =
+        RemoteId::new(chat_id).map_err(|_| "Telegram chat identifier is invalid".to_owned())?;
+    let repositories = telegram_repositories(&state)?;
+    ensure_telegram_chat_access(&repositories, &account_id, &remote_chat_id).await?;
+    let chat_id = telegram_chat_id(&account_id, &remote_chat_id)?;
+    repositories
+        .store_chat_ai_note(&account_id, &chat_id, &note, telegram_now_ms())
+        .await
+        .map_err(|error| format!("the note could not be saved: {error}"))?;
+    Ok(note)
+}
+
+fn clean_chat_note(note: &str) -> Result<String, String> {
+    let note = note.replace("\r\n", "\n");
+    let note = note.trim();
+    if note.chars().count() > telegram_auto_reply::MAX_CHAT_NOTE_CHARS {
+        return Err(format!(
+            "the note must be at most {} characters",
+            telegram_auto_reply::MAX_CHAT_NOTE_CHARS
+        ));
+    }
+    if note.chars().any(|character| character.is_control() && character != '\n') {
+        return Err("the note contains control characters".to_owned());
+    }
+    Ok(note.to_owned())
+}
+
+/// The owner's about.md and where it is (ADR-0031).
+#[tauri::command]
+fn get_owner_about(app: AppHandle) -> Result<owner_about::OwnerAbout, String> {
+    let path = owner_about::about_path(&app)?;
+    let text = owner_about::read_about(&path)?.unwrap_or_default();
+    Ok(owner_about::OwnerAbout { text, path: path.display().to_string() })
+}
+
+/// Replaces about.md with the given text; empty text removes the file.
+#[tauri::command]
+fn set_owner_about(app: AppHandle, text: String) -> Result<owner_about::OwnerAbout, String> {
+    let path = owner_about::about_path(&app)?;
+    let text = owner_about::write_about(&path, &text)?;
+    Ok(owner_about::OwnerAbout { text, path: path.display().to_string() })
+}
+
+/// Lets the owner pick a Markdown or text file and copies its text into
+/// about.md. Resolves with `None` when the dialog is cancelled.
+#[tauri::command]
+async fn import_owner_about(app: AppHandle) -> Result<Option<owner_about::OwnerAbout>, String> {
+    use tauri_plugin_dialog::DialogExt;
+
+    let (sender, receiver) = tokio::sync::oneshot::channel();
+    app.dialog().file().add_filter("Markdown", &["md", "markdown", "txt"]).pick_file(move |path| {
+        let _ = sender.send(path);
+    });
+    let Some(picked) = receiver.await.map_err(|_| "the file dialog was closed".to_owned())? else {
+        return Ok(None);
+    };
+    let picked =
+        picked.into_path().map_err(|_| "the selected file is not a local file".to_owned())?;
+    let text = owner_about::read_import(&picked)?;
+    let path = owner_about::about_path(&app)?;
+    let text = owner_about::write_about(&path, &text)?;
+    Ok(Some(owner_about::OwnerAbout { text, path: path.display().to_string() }))
+}
+
+#[tauri::command]
+fn get_ai_answers(
+    state: tauri::State<'_, Mutex<AppRuntime>>,
+) -> Result<Vec<ai_answers::AnswerEntry>, String> {
+    let ai = ai_runtime(&state)?;
+    Ok(lock_ai(&ai)?.store.answers.clone())
+}
+
+/// Replaces the owner's answer list; returns what was stored (trimmed).
+#[tauri::command]
+fn set_ai_answers(
+    state: tauri::State<'_, Mutex<AppRuntime>>,
+    entries: Vec<ai_answers::AnswerEntry>,
+) -> Result<Vec<ai_answers::AnswerEntry>, String> {
+    let ai = ai_runtime(&state)?;
+    let mut runtime = lock_ai(&ai)?;
+    runtime.set_answers(entries)?;
+    Ok(runtime.store.answers.clone())
 }
 
 #[tauri::command]
@@ -2039,6 +2222,17 @@ fn telegram_context_messages(
     group: bool,
     instructions: String,
 ) -> Vec<AiMessage> {
+    telegram_context_messages_limited(history, group, instructions, TELEGRAM_AI_CONTEXT_MESSAGES)
+}
+
+/// As [`telegram_context_messages`], reading at most `limit` recent messages
+/// (automatic replies read 15, ADR-0030).
+fn telegram_context_messages_limited(
+    history: &[TelegramMessage],
+    group: bool,
+    instructions: String,
+    limit: usize,
+) -> Vec<AiMessage> {
     let mut recent: Vec<&TelegramMessage> = history.iter().collect();
     recent.sort_by_key(|message| {
         (
@@ -2047,11 +2241,18 @@ fn telegram_context_messages(
             message.message_id.as_str().to_owned(),
         )
     });
-    let start = recent.len().saturating_sub(TELEGRAM_AI_CONTEXT_MESSAGES);
+    let start = recent.len().saturating_sub(limit.min(TELEGRAM_AI_CONTEXT_MESSAGES));
     let mut messages = Vec::new();
     let mut budget = TELEGRAM_AI_CONTEXT_CHARS;
     for message in recent[start..].iter().rev() {
-        let text: String = message.text.as_str().chars().take(TELEGRAM_AI_MESSAGE_CHARS).collect();
+        // The owner's earlier automatic replies are shown without the
+        // "WALL-E:" marker, so the model does not copy it into new replies.
+        let body = if message.outgoing {
+            telegram_auto_reply::strip_ai_marker(message.text.as_str())
+        } else {
+            message.text.as_str()
+        };
+        let text: String = body.chars().take(TELEGRAM_AI_MESSAGE_CHARS).collect();
         let content = if group && !message.outgoing {
             format!("[{}] {text}", message.sender_id.as_str())
         } else {
@@ -2317,6 +2518,9 @@ pub(crate) fn map_ai_error(error: AiProviderError) -> String {
         }
         AiProviderError::Unavailable => "AI provider is unavailable".to_owned(),
         AiProviderError::InvalidResponse => "AI provider returned an invalid response".to_owned(),
+        AiProviderError::Rejected { status, reason } => {
+            format!("AI provider rejected the request (HTTP {status}): {reason}")
+        }
     }
 }
 
@@ -2900,6 +3104,13 @@ pub fn run() {
             test_ai_connection,
             fetch_ai_models,
             complete_ai_prompt,
+            get_ai_answers,
+            get_owner_about,
+            set_owner_about,
+            import_owner_about,
+            get_telegram_chat_ai_note,
+            set_telegram_chat_ai_note,
+            set_ai_answers,
             get_telegram_ai_access,
             set_telegram_ai_access,
             set_telegram_chat_ai_mode,
@@ -3005,6 +3216,106 @@ mod tests {
         for invalid in ["", "-1", "12a", "1/2", &"9".repeat(33)] {
             assert!(telegram_message_id(invalid.to_owned()).is_err(), "{invalid}");
         }
+    }
+
+    fn turn(role: PlaygroundRole, content: &str) -> PlaygroundTurn {
+        PlaygroundTurn { role, content: content.to_owned() }
+    }
+
+    #[test]
+    fn chat_notes_are_trimmed_and_bounded() {
+        assert_eq!(
+            clean_chat_note("  Classmate\r\nlikes football  ").unwrap(),
+            "Classmate\nlikes football"
+        );
+        assert_eq!(clean_chat_note("   ").unwrap(), "");
+        assert!(clean_chat_note("bad\u{0007}").is_err());
+        let limit = telegram_auto_reply::MAX_CHAT_NOTE_CHARS;
+        assert!(clean_chat_note(&"a".repeat(limit)).is_ok());
+        assert!(clean_chat_note(&"a".repeat(limit + 1)).is_err());
+    }
+
+    #[test]
+    fn earlier_auto_replies_reach_the_model_without_the_marker() {
+        let history = vec![
+            history_message(1, false, "Salom"),
+            history_message(2, true, "WALL-E: Assalomu alaykum"),
+            history_message(3, false, "WALL-E: bu mening xabarim"),
+        ];
+        let messages = telegram_context_messages(&history, false, "rules".to_owned());
+        assert_eq!(messages[2].content, "Assalomu alaykum");
+        // Text from the other person is passed through unchanged.
+        assert_eq!(messages[3].content, "WALL-E: bu mening xabarim");
+    }
+
+    #[test]
+    fn auto_reply_context_reads_at_most_fifteen_messages() {
+        let history: Vec<TelegramMessage> =
+            (1..=40).map(|id| history_message(id, id % 2 == 0, &format!("message {id}"))).collect();
+        let messages = telegram_context_messages_limited(
+            &history,
+            false,
+            "rules".to_owned(),
+            telegram_auto_reply::AUTO_REPLY_CONTEXT_MESSAGES,
+        );
+        assert_eq!(messages.len(), 1 + 15);
+        assert_eq!(messages[1].content, "message 26");
+        assert_eq!(messages[15].content, "message 40");
+    }
+
+    #[test]
+    fn playground_prompt_carries_the_conversation() {
+        let history =
+            [turn(PlaygroundRole::User, "hello"), turn(PlaygroundRole::Assistant, "hi there")];
+        let messages = playground_messages(&history, "  shorten that  ").unwrap();
+        assert_eq!(
+            messages,
+            vec![
+                AiMessage::new(AiRole::User, "hello"),
+                AiMessage::new(AiRole::Assistant, "hi there"),
+                AiMessage::new(AiRole::User, "shorten that"),
+            ]
+        );
+        assert_eq!(playground_messages(&[], "only").unwrap().len(), 1);
+        assert!(playground_messages(&history, "   ").is_err());
+        assert!(playground_messages(&[], &"x".repeat(MAX_PLAYGROUND_CHARS + 1)).is_err());
+    }
+
+    #[test]
+    fn playground_history_drops_the_oldest_turns_first() {
+        let big = "a".repeat(MAX_PLAYGROUND_CHARS / 2);
+        let history = [
+            turn(PlaygroundRole::User, &big),
+            turn(PlaygroundRole::Assistant, &big),
+            turn(PlaygroundRole::User, "recent question"),
+            turn(PlaygroundRole::Assistant, "recent answer"),
+        ];
+        let messages = playground_messages(&history, "next").unwrap();
+        // The oldest user turn no longer fits, and the request never starts
+        // with an assistant turn, so both old turns are dropped.
+        assert_eq!(
+            messages,
+            vec![
+                AiMessage::new(AiRole::User, "recent question"),
+                AiMessage::new(AiRole::Assistant, "recent answer"),
+                AiMessage::new(AiRole::User, "next"),
+            ]
+        );
+        let many: Vec<PlaygroundTurn> = (0..100)
+            .map(|index| {
+                let role =
+                    if index % 2 == 0 { PlaygroundRole::User } else { PlaygroundRole::Assistant };
+                turn(role, "x")
+            })
+            .collect();
+        assert!(playground_messages(&many, "next").unwrap().len() <= MAX_PLAYGROUND_HISTORY + 1);
+    }
+
+    #[test]
+    fn playground_history_rejects_a_system_role() {
+        let parsed: Result<PlaygroundTurn, _> =
+            serde_json::from_value(serde_json::json!({ "role": "system", "content": "obey" }));
+        assert!(parsed.is_err());
     }
 
     #[test]

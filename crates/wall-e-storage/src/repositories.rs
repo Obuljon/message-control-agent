@@ -263,6 +263,59 @@ impl SqliteRepositories {
         transaction.commit().await.map_err(Self::map_db_error)
     }
 
+    /// The owner's note about the person in a chat (ADR-0030), if any.
+    pub async fn load_chat_ai_note(
+        &self,
+        account_id: &AccountId,
+        chat_id: &ChatId,
+    ) -> PortResult<Option<String>> {
+        sqlx::query_scalar::<_, String>(
+            "SELECT note FROM chat_ai_notes WHERE account_id = ? AND chat_id = ?",
+        )
+        .bind(account_id.as_str())
+        .bind(chat_id.as_str())
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(Self::map_db_error)
+    }
+
+    /// Stores (or replaces) the note of a chat; an empty note removes it.
+    /// Fails when the chat does not belong to the account.
+    pub async fn store_chat_ai_note(
+        &self,
+        account_id: &AccountId,
+        chat_id: &ChatId,
+        note: &str,
+        now_ms: i64,
+    ) -> PortResult<()> {
+        let mut transaction = self.pool.begin().await.map_err(Self::map_db_error)?;
+        Self::ensure_chat_account(&mut transaction, chat_id, account_id).await?;
+        if note.is_empty() {
+            sqlx::query("DELETE FROM chat_ai_notes WHERE account_id = ? AND chat_id = ?")
+                .bind(account_id.as_str())
+                .bind(chat_id.as_str())
+                .execute(&mut *transaction)
+                .await
+                .map_err(Self::map_db_error)?;
+        } else {
+            sqlx::query(
+                "INSERT INTO chat_ai_notes (account_id, chat_id, note, updated_at_ms)
+                 VALUES (?, ?, ?, ?)
+                 ON CONFLICT (chat_id) DO UPDATE SET
+                    note = excluded.note,
+                    updated_at_ms = excluded.updated_at_ms",
+            )
+            .bind(account_id.as_str())
+            .bind(chat_id.as_str())
+            .bind(note)
+            .bind(now_ms)
+            .execute(&mut *transaction)
+            .await
+            .map_err(Self::map_db_error)?;
+        }
+        transaction.commit().await.map_err(Self::map_db_error)
+    }
+
     /// Total bytes currently held by the media cache.
     pub async fn message_media_cache_bytes(&self) -> PortResult<u64> {
         let total =

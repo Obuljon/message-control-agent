@@ -40,6 +40,10 @@ pub struct ProviderPreset {
     pub free_tier_data_use_warning: bool,
     /// A suggested model ID; the model list loaded from the provider wins.
     pub suggested_model: &'static str,
+    /// Set when the provider shut the service down. A retired preset is kept
+    /// only so existing connections stay visible and can be deleted (with
+    /// their vault key); it cannot be added, edited or used.
+    pub retired: Option<&'static str>,
 }
 
 const fn preset(
@@ -62,6 +66,7 @@ const fn preset(
         pricing,
         free_tier_data_use_warning: false,
         suggested_model,
+        retired: None,
     }
 }
 
@@ -82,7 +87,7 @@ pub const PROVIDER_PRESETS: &[ProviderPreset] = &[
             "https://generativelanguage.googleapis.com/v1beta/openai",
             "https://aistudio.google.com/apikey",
             PricingTier::Free,
-            "gemini-2.5-flash",
+            "gemini-3.5-flash-lite",
         )
     },
     ProviderPreset {
@@ -117,6 +122,9 @@ pub const PROVIDER_PRESETS: &[ProviderPreset] = &[
     ),
     ProviderPreset {
         models_url: Some("https://models.github.ai/catalog/models"),
+        retired: Some(
+            "GitHub retired GitHub Models on 2026-07-30 and its API no longer answers; delete this connection and use another provider",
+        ),
         ..preset(
             "github",
             "GitHub Models",
@@ -259,5 +267,11 @@ mod tests {
         assert_eq!(provider_preset("groq").map(|preset| preset.name), Some("Groq"));
         assert_eq!(provider_preset("ollama").map(|preset| preset.kind), Some(ProviderKind::Ollama));
         assert!(provider_preset("unknown").is_none());
+    }
+
+    #[test]
+    fn github_models_is_marked_retired() {
+        assert!(provider_preset("github").is_some_and(|preset| preset.retired.is_some()));
+        assert!(provider_preset("groq").is_some_and(|preset| preset.retired.is_none()));
     }
 }

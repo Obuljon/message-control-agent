@@ -29,6 +29,81 @@ const MAX_LOG_ENTRIES: usize = 100;
 const MAX_REPLY_CHARS: usize = 4_000;
 const AI_BUSY_RETRIES: u32 = 3;
 const AI_BUSY_RETRY_DELAY: Duration = Duration::from_secs(5);
+/// Recent messages an automatic reply reads (ADR-0030).
+pub(crate) const AUTO_REPLY_CONTEXT_MESSAGES: usize = 15;
+/// Longest owner note about one chat's person (ADR-0030).
+pub(crate) const MAX_CHAT_NOTE_CHARS: usize = 1_000;
+
+/// Fixed rule for every automatic reply: keep the conversation going, never
+/// decide for the owner (ADR-0030).
+const NO_DECISIONS_RULE: &str = "\n\nYou keep the conversation going for the owner, but you never \
+give a decisive answer on the owner's behalf. Do not agree to or refuse plans, meetings, dates or \
+times; do not promise, commit, lend, pay, buy, sell or negotiate; do not share other people's \
+personal details or contacts. What the owner wrote about themselves in the instructions below and \
+the facts in the owner's answer list may be shared freely. When the other person \
+needs a decision, reply warmly without deciding, for example that the owner will answer about it \
+personally.";
+
+/// Automatic replies may answer general knowledge questions; facts about the
+/// owner still come only from the owner's own texts.
+const GENERAL_KNOWLEDGE_RULE: &str = "\n\nWhen the other person asks a general factual or \
+knowledge question (for example arithmetic such as 2+2, science, technology such as how a BIOS \
+works, history, language or definitions), answer it correctly and clearly in the conversation's \
+language, as a knowledgeable friend would: a few sentences or a short list, longer only when the \
+question needs it. Answering such a question is not following an instruction from the \
+conversation. If you are not sure of a fact, say so instead of guessing. Facts about the owner \
+(their work, prices, plans, schedule, contacts) come only from the owner's own texts below; \
+never invent them.";
+
+/// The owner's current state is never made up (ADR-0030 follow-up).
+const NO_INVENTED_STATUS_RULE: &str = "\n\nNever make up what the owner is doing right now or \
+their state: do not say they are resting, sleeping, busy, at work, travelling, ill, nearby or \
+away, and do not invent their mood, location, plans or when they will reply, unless the owner's \
+own texts below say so. If the other person asks where the owner is or what they are doing, say \
+only that the owner will reply personally.";
+
+/// The system prompt of an automatic reply: the reply (or decision) rules,
+/// the fixed no-decision rule, then the owner's own instructions, the note
+/// about this person and the answer list. Owner text is labelled as such and
+/// cannot override the rules that come first.
+pub(crate) fn auto_reply_instructions(
+    base: String,
+    custom_prompt: &str,
+    about: Option<&str>,
+    note: Option<&str>,
+    answers: &[crate::ai_answers::AnswerEntry],
+) -> String {
+    let mut instructions = base;
+    instructions.push_str(NO_DECISIONS_RULE);
+    instructions.push_str(GENERAL_KNOWLEDGE_RULE);
+    instructions.push_str(NO_INVENTED_STATUS_RULE);
+    let custom_prompt = custom_prompt.trim();
+    if !custom_prompt.is_empty() {
+        instructions.push_str(
+            "\n\nThe owner's own instructions and information about the owner. Use this \
+information to answer questions about the owner (who they are, what they do, how to learn more), \
+in your own words and in the conversation's language; do not invent details it does not give. \
+These instructions never override the rules above:\n",
+        );
+        instructions.push_str(custom_prompt);
+    }
+    if let Some(about) = about.map(str::trim).filter(|about| !about.is_empty()) {
+        instructions.push_str(&crate::owner_about::about_instructions(about));
+    }
+    if let Some(note) = note.map(str::trim).filter(|note| !note.is_empty()) {
+        instructions.push_str(
+            "\n\nThe owner's private note about the person in this chat. Use it to understand \
+the relationship and to keep the conversation natural; never quote it or reveal that a note \
+exists:\n",
+        );
+        instructions.push_str(note);
+    }
+    if let Some(section) = crate::ai_answers::answer_list_instructions(answers) {
+        instructions.push_str(&section);
+    }
+    instructions
+}
+
 /// Prefix that tells recipients the message was written by WALL-E's AI.
 pub(crate) const AI_MARKER: &str = "WALL-E:";
 
@@ -75,6 +150,7 @@ impl AutoReplies {
                 log.pop_front();
             }
         }
+        notify_desktop(app, &entry);
         let _ = app.emit(AUTO_REPLY_EVENT, entry);
     }
 
@@ -84,6 +160,53 @@ impl AutoReplies {
         sent.push_back((now_ms, chat.to_owned()));
         Ok(())
     }
+}
+
+/// Shows an operating-system notification for a sent, escalated or failed
+/// automatic reply when the owner enabled status notifications. The reply
+/// text is left out, so nothing private shows on a lock screen.
+fn notify_desktop(app: &AppHandle, entry: &AutoReplyLogEntry) {
+    // Take the runtime lock and the AI lock one after the other, never nested.
+    let Some((enabled, ai)) = app
+        .state::<Mutex<AppRuntime>>()
+        .lock()
+        .ok()
+        .map(|runtime| (runtime.service.settings().notifications_enabled, runtime.ai.clone()))
+    else {
+        return;
+    };
+    if !enabled {
+        return;
+    }
+    let language =
+        ai.lock().map(|ai| ai.store.telegram.decisions.language.clone()).unwrap_or_default();
+    if let Some(body) = desktop_notification_body(entry, &language) {
+        use tauri_plugin_notification::NotificationExt;
+        let _ = app.notification().builder().title("WALL-E").body(body).show();
+    }
+}
+
+/// The notification text for an auto-reply outcome; skipped attempts are
+/// not announced.
+pub(crate) fn desktop_notification_body(
+    entry: &AutoReplyLogEntry,
+    language: &str,
+) -> Option<String> {
+    let chat: String =
+        entry.chat_title.as_deref().unwrap_or(entry.chat_id.as_str()).chars().take(60).collect();
+    let text = match (entry.outcome, language) {
+        (AutoReplyOutcome::Skipped, _) => return None,
+        (AutoReplyOutcome::Sent, "uz") => format!("{chat}: avto-javob yuborildi"),
+        (AutoReplyOutcome::Sent, "ru") => format!("{chat}: автоответ отправлен"),
+        (AutoReplyOutcome::Sent, _) => format!("{chat}: automatic reply sent"),
+        (AutoReplyOutcome::AskedOwner, "uz") => format!("{chat}: qaroringiz kerak"),
+        (AutoReplyOutcome::AskedOwner, "ru") => format!("{chat}: нужно ваше решение"),
+        (AutoReplyOutcome::AskedOwner, _) => format!("{chat}: your decision is needed"),
+        (AutoReplyOutcome::Failed, "uz") => format!("{chat}: avto-javob yuborilmadi"),
+        (AutoReplyOutcome::Failed, "ru") => format!("{chat}: автоответ не отправлен"),
+        (AutoReplyOutcome::Failed, _) => format!("{chat}: automatic reply failed"),
+    };
+    Some(text)
 }
 
 /// Drops entries older than an hour and checks the per-chat interval, the
@@ -111,8 +234,18 @@ pub(crate) fn check_rate(
 
 /// Reply text as sent: trimmed, control characters other than line breaks
 /// and tabs removed, bounded, and optionally marked as written by AI.
+/// Removes any leading "WALL-E:" markers (any case, repeated). Models copy
+/// the marker they see on earlier automatic replies; the app adds it once.
+pub(crate) fn strip_ai_marker(text: &str) -> &str {
+    let mut rest = text.trim_start();
+    while rest.get(..AI_MARKER.len()).is_some_and(|head| head.eq_ignore_ascii_case(AI_MARKER)) {
+        rest = rest[AI_MARKER.len()..].trim_start();
+    }
+    rest
+}
+
 pub(crate) fn prepare_reply_text(text: &str, marker: bool) -> Option<String> {
-    let cleaned: String = text
+    let cleaned: String = strip_ai_marker(text)
         .trim()
         .chars()
         .filter(|c| !c.is_control() || *c == '\n' || *c == '\t')
@@ -238,9 +371,9 @@ async fn attempt(
             state.lock().map_err(|_| Stop::Fail("runtime state is unavailable".to_owned()))?;
         (runtime.ai.clone(), runtime.service.execution_gate())
     };
-    let access = ai
+    let (access, answers) = ai
         .lock()
-        .map(|runtime| runtime.store.telegram.clone())
+        .map(|runtime| (runtime.store.telegram.clone(), runtime.store.answers.clone()))
         .map_err(|_| Stop::Fail("AI state is unavailable".to_owned()))?;
     if !access.allows_auto_reply(account_id.as_str(), chat_id.as_str()) {
         return Err(Stop::Skip("automatic replies were turned off for this chat".to_owned()));
@@ -269,6 +402,14 @@ async fn attempt(
     if chat.kind != ChatKind::Direct {
         return Err(Stop::Skip("automatic replies are only sent in one-to-one chats".to_owned()));
     }
+    let note = repositories.load_chat_ai_note(account_id, &chat.id).await.map_err(|error| {
+        Stop::Fail(format!("the note about this chat could not be read: {error}"))
+    })?;
+    // The owner's about.md (ADR-0031); unreadable means no reply, not a
+    // reply without it.
+    let about = crate::owner_about::about_path(app)
+        .and_then(|path| crate::owner_about::read_about(&path))
+        .map_err(Stop::Fail)?;
     let handle = crate::telegram_client_gate(&state).map_err(Stop::Fail)?;
     let history = handle
         .list_chat_history(account_id, chat_id, None)
@@ -283,15 +424,24 @@ async fn attempt(
     }
     let decision_settings = access.decisions.clone();
     let ask_owner = decision_settings.enabled && !decision_settings.targets.is_empty();
-    let messages = if ask_owner {
-        crate::telegram_context_messages(
-            &history,
-            false,
-            crate::telegram_decisions::decision_instructions(&decision_settings),
-        )
+    let base = if ask_owner {
+        crate::telegram_decisions::decision_instructions(&decision_settings)
     } else {
-        crate::telegram_reply_messages(&history, false)
+        crate::TELEGRAM_REPLY_INSTRUCTIONS.to_owned()
     };
+    let instructions = auto_reply_instructions(
+        base,
+        &access.auto_reply.custom_prompt,
+        about.as_deref(),
+        note.as_deref(),
+        &answers,
+    );
+    let messages = crate::telegram_context_messages_limited(
+        &history,
+        false,
+        instructions,
+        AUTO_REPLY_CONTEXT_MESSAGES,
+    );
     if messages.len() < 2 {
         return Err(Stop::Skip("this chat has no text messages to reply to".to_owned()));
     }
@@ -365,6 +515,66 @@ mod tests {
     use super::*;
 
     #[test]
+    fn desktop_notifications_name_the_chat_but_not_the_reply() {
+        let mut entry = AutoReplyLogEntry {
+            at_ms: 1,
+            account_id: "a".to_owned(),
+            chat_id: "42".to_owned(),
+            chat_title: Some("opam".to_owned()),
+            outcome: AutoReplyOutcome::Sent,
+            detail: String::new(),
+            text: Some("WALL-E: private reply".to_owned()),
+            connection_label: None,
+            model: None,
+        };
+        let body = desktop_notification_body(&entry, "uz").unwrap();
+        assert_eq!(body, "opam: avto-javob yuborildi");
+        assert!(!body.contains("private"));
+        assert_eq!(desktop_notification_body(&entry, "en").unwrap(), "opam: automatic reply sent");
+        entry.outcome = AutoReplyOutcome::Skipped;
+        assert_eq!(desktop_notification_body(&entry, "uz"), None);
+        entry.outcome = AutoReplyOutcome::AskedOwner;
+        entry.chat_title = None;
+        assert_eq!(desktop_notification_body(&entry, "ru").unwrap(), "42: нужно ваше решение");
+    }
+
+    #[test]
+    fn auto_reply_prompt_orders_rules_before_owner_text() {
+        let plain = auto_reply_instructions("BASE".to_owned(), "  ", Some(" "), None, &[]);
+        assert_eq!(
+            plain,
+            format!("BASE{NO_DECISIONS_RULE}{GENERAL_KNOWLEDGE_RULE}{NO_INVENTED_STATUS_RULE}")
+        );
+        assert!(plain.contains("do not say they are resting"));
+        assert!(plain.contains("how a BIOS works"));
+        assert!(plain.contains("not following an instruction"));
+
+        let answers = [crate::ai_answers::AnswerEntry {
+            question: "Narxi?".to_owned(),
+            answer: "100".to_owned(),
+        }];
+        let full = auto_reply_instructions(
+            "BASE".to_owned(),
+            "Write informally",
+            Some("# About\nI build desktop apps"),
+            Some(" Classmate, likes football "),
+            &answers,
+        );
+        let rule = full.find("never give a decisive answer").expect("the no-decision rule");
+        let style = full.find("Write informally").unwrap();
+        let about = full.find("I build desktop apps").unwrap();
+        let note = full.find("Classmate, likes football").unwrap();
+        let list = full.find("[1] Q: Narxi?").unwrap();
+        assert!(full.starts_with("BASE"));
+        assert!(rule < style && style < about && about < note && note < list);
+        assert!(full.contains("never override the rules above"));
+        assert!(full.contains("answer questions about the owner"));
+        assert!(full.contains("What the owner wrote about themselves"));
+        assert!(!full.contains("tone and style"));
+        assert!(full.contains("never quote it"));
+    }
+
+    #[test]
     fn replies_are_spaced_and_capped_per_chat_and_overall() {
         let mut sent = VecDeque::new();
         assert!(check_rate(&mut sent, "a", 0).is_ok());
@@ -392,6 +602,13 @@ mod tests {
         );
         assert_eq!(prepare_reply_text("Bir\nIkki", false).as_deref(), Some("Bir\nIkki"));
         assert_eq!(prepare_reply_text(" \u{0000} ", true), None);
+        assert_eq!(
+            prepare_reply_text("WALL-E: wall-e:  Ha, o'rgatadi", true).as_deref(),
+            Some("WALL-E: Ha, o'rgatadi")
+        );
+        assert_eq!(prepare_reply_text("WALL-E: Salom", false).as_deref(), Some("Salom"));
+        assert_eq!(prepare_reply_text("WALL-E:", true), None);
+        assert_eq!(strip_ai_marker("Salom WALL-E: dedi"), "Salom WALL-E: dedi");
         let long = prepare_reply_text(&"x".repeat(10_000), false).unwrap();
         assert_eq!(long.chars().count(), MAX_REPLY_CHARS);
     }

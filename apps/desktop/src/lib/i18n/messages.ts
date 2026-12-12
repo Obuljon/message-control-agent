@@ -849,6 +849,85 @@ export const MESSAGES = {
   "AI playground prompt": ["AI maydoncha so'rovi", "Запрос в AI-песочнице"],
   "Generate response": ["Javob yaratish", "Сгенерировать ответ"],
   "Cancel request": ["So'rovni bekor qilish", "Отменить запрос"],
+  "Clear chat": ["Suhbatni tozalash", "Очистить чат"],
+  "About me": ["Men haqimda", "Обо мне"],
+  "Write about yourself in Markdown: who you are, what you do, which technologies you use, how people can reach or learn more about you. Automatic replies use it to answer questions about you. The AI cannot open links, so write the facts themselves.": [
+    "O'zingiz haqingizda Markdown'da yozing: kimsiz, nima bilan shug'ullanasiz, qaysi texnologiyalarni ishlatasiz, odamlar siz bilan qanday bog'lanishi yoki siz haqingizda qayerdan bilib olishi mumkin. Avto-javoblar siz haqingizdagi savollarga shu matn asosida javob beradi. AI havolalarni ocha olmaydi, shuning uchun faktlarning o'zini yozing.",
+    "Напишите о себе в Markdown: кто вы, чем занимаетесь, какие технологии используете, как с вами связаться или узнать о вас больше. Автоответы используют это, чтобы отвечать на вопросы о вас. AI не открывает ссылки, поэтому пишите сами факты.",
+  ],
+  "# About me\n\nI am a developer. I build desktop apps and automate work for people and companies...": [
+    "# Men haqimda\n\nMen dasturchiman. Desktop ilovalar yarataman, odamlar va korxonalarga ishni avtomatlashtirishda yordam beraman...",
+    "# Обо мне\n\nЯ разработчик. Делаю десктопные приложения и помогаю людям и компаниям автоматизировать работу...",
+  ],
+  File: ["Fayl", "Файл"],
+  "Save about.md": ["about.md ni saqlash", "Сохранить about.md"],
+  "Import .md file": [".md fayldan import qilish", "Импорт из .md файла"],
+  "about.md saved.": ["about.md saqlandi.", "about.md сохранён."],
+  "about.md imported.": ["about.md import qilindi.", "about.md импортирован."],
+  "about.md could not be read.": ["about.md ni o'qib bo'lmadi.", "Не удалось прочитать about.md."],
+  "about.md could not be saved.": ["about.md ni saqlab bo'lmadi.", "Не удалось сохранить about.md."],
+  "You can also edit the file in any text editor; the next automatic reply reads the new text. It is sent to the AI provider with every automatic reply, so do not put passwords or private data in it.": [
+    "Faylni istalgan matn muharririda ham tahrirlashingiz mumkin, keyingi avto-javob yangi matnni o'qiydi. U har bir avto-javob bilan AI provayderiga yuboriladi, shuning uchun unga parol yoki maxfiy ma'lumot yozmang.",
+    "Файл можно редактировать и в любом текстовом редакторе — следующий автоответ прочитает новый текст. Он отправляется AI-провайдеру с каждым автоответом, поэтому не пишите туда пароли и личные данные.",
+  ],
+  "Notifications: {count} new": ["Bildirishnomalar: {count} ta yangi", "Уведомления: новых {count}"],
+  "Automatic replies": ["Avto-javoblar", "Автоответы"],
+  "Every automatic reply appears under the bell at the top of the window. With status notifications on (Settings), you also get a system notification.": [
+    "Har bir avto-javob oynaning yuqorisidagi qo'ng'iroqcha ostida chiqadi. Sozlamalarda holat bildirishnomalari yoqilgan bo'lsa, tizim bildirishnomasi ham keladi.",
+    "Каждый автоответ появляется под колокольчиком вверху окна. Если в настройках включены уведомления о состоянии, приходит и системное уведомление.",
+  ],
+  "Extra instructions for the AI": ["AI uchun qo'shimcha ko'rsatmalar", "Дополнительные инструкции для AI"],
+  'For example: write informally and briefly, use "sen" with friends, no emoji.': [
+    "Masalan: norasmiy va qisqa yoz, do'stlarga \"sen\" deb murojaat qil, emoji ishlatma.",
+    "Например: пиши неформально и коротко, с друзьями на «ты», без эмодзи.",
+  ],
+  "About you and how to reply. The AI cannot open websites or links, so write the facts here (for example what kind of developer you are and which technologies you use). Automatic replies read the last 15 messages and your note about the person, and never give a decisive answer for you (no agreeing, promising or money); these rules cannot be changed here.": [
+    "Siz haqingizda va qanday javob berish kerakligi haqida. AI saytlar va havolalarni ocha olmaydi, shuning uchun faktlarni shu yerga yozing (masalan, qanday dasturchi ekaningiz va qaysi texnologiyalar bilan ishlashingiz). Avto-javoblar oxirgi 15 ta xabarni va odam haqidagi eslatmangizni o'qiydi, siz uchun hal qiluvchi javob bermaydi (rozilik, va'da, pul masalalari yo'q); bu qoidalarni bu yerda o'zgartirib bo'lmaydi.",
+    "О вас и о том, как отвечать. AI не может открывать сайты и ссылки, поэтому напишите факты здесь (например, какой вы разработчик и с какими технологиями работаете). Автоответы читают последние 15 сообщений и вашу заметку о человеке и никогда не дают решающий ответ за вас (никаких согласий, обещаний и денег); эти правила здесь не меняются.",
+  ],
+  "Save instructions": ["Ko'rsatmalarni saqlash", "Сохранить инструкции"],
+  "About this person (for AI)": ["Bu odam haqida (AI uchun)", "Об этом человеке (для AI)"],
+  "For example: classmate from school, we talk informally, he likes football.": [
+    "Masalan: maktabdagi sinfdoshim, norasmiy gaplashamiz, futbolni yaxshi ko'radi.",
+    "Например: одноклассник, общаемся неформально, любит футбол.",
+  ],
+  "Only you see this note. It is kept in encrypted storage and sent to the AI provider with automatic replies in this chat, together with the last 15 messages.": [
+    "Bu eslatmani faqat siz ko'rasiz. U shifrlangan xotirada saqlanadi va shu chatdagi avto-javoblarda oxirgi 15 ta xabar bilan birga AI provayderiga yuboriladi.",
+    "Эту заметку видите только вы. Она хранится в зашифрованном хранилище и отправляется AI-провайдеру вместе с последними 15 сообщениями при автоответах в этом чате.",
+  ],
+  "Save note": ["Eslatmani saqlash", "Сохранить заметку"],
+  "Note saved.": ["Eslatma saqlandi.", "Заметка сохранена."],
+  "The note could not be saved.": ["Eslatmani saqlab bo'lmadi.", "Не удалось сохранить заметку."],
+  Knowledge: ["Bilim", "Знания"],
+  "Answer list": ["Javoblar ro'yxati", "Список ответов"],
+  "Questions people often ask you, with your standard answers. Automatic replies use them as facts: the AI recognises a question even when it is worded differently and answers from your text in the chat's language. It does not change who gets automatic replies.": [
+    "Sizga tez-tez beriladigan savollar va ularga standart javoblaringiz. Avto-javoblar ularni fakt sifatida ishlatadi: AI savolni boshqacha so'zlar bilan berilsa ham taniydi va sizning matningiz asosida suhbat tilida javob beradi. Avto-javob kimga yuborilishini bu o'zgartirmaydi.",
+    "Вопросы, которые вам часто задают, и ваши стандартные ответы. Автоответы используют их как факты: AI узнаёт вопрос, даже если он сформулирован иначе, и отвечает на основе вашего текста на языке чата. Это не меняет, кому отправляются автоответы.",
+  ],
+  "No answers yet.": ["Hali javoblar yo'q.", "Ответов пока нет."],
+  "Question, e.g. How much does it cost?": ["Savol, masalan: Narxi qancha?", "Вопрос, например: Сколько стоит?"],
+  "Your standard answer": ["Sizning standart javobingiz", "Ваш стандартный ответ"],
+  "Question {number}": ["{number}-savol", "Вопрос {number}"],
+  "Answer {number}": ["{number}-javob", "Ответ {number}"],
+  "Remove answer {number}": ["{number}-javobni o'chirish", "Удалить ответ {number}"],
+  "Add answer": ["Javob qo'shish", "Добавить ответ"],
+  "Save answer list": ["Ro'yxatni saqlash", "Сохранить список"],
+  "Discard changes": ["O'zgarishlarni bekor qilish", "Отменить изменения"],
+  "Answer list saved.": ["Javoblar ro'yxati saqlandi.", "Список ответов сохранён."],
+  "The answer list could not be saved.": ["Javoblar ro'yxatini saqlab bo'lmadi.", "Не удалось сохранить список ответов."],
+  "Fill in both the question and the answer, or remove the empty item.": [
+    "Savol va javobni to'ldiring yoki bo'sh bandni o'chiring.",
+    "Заполните вопрос и ответ или удалите пустой пункт.",
+  ],
+  "Service shut down": ["Xizmat yopilgan", "Сервис закрыт"],
+  "The provider has shut this service down. Delete this connection; its stored key is removed with it.": [
+    "Provayder bu xizmatni yopgan. Ulanishni o'chiring; saqlangan kaliti ham birga o'chiriladi.",
+    "Провайдер закрыл этот сервис. Удалите подключение — сохранённый ключ удалится вместе с ним.",
+  ],
+  "Enter to send, Shift+Enter for a new line. The AI remembers this conversation until you clear it.": [
+    "Yuborish uchun Enter, yangi qator uchun Shift+Enter. AI suhbatni tozalamaguningizcha eslab qoladi.",
+    "Enter — отправить, Shift+Enter — новая строка. AI помнит этот разговор, пока вы его не очистите.",
+  ],
 
   // AI connections
   "AI connections": ["AI ulanishlari", "AI-подключения"],
@@ -965,9 +1044,9 @@ export const MESSAGES = {
   ],
 
   // Automatic replies
-  "When enabled, you choose per chat on the Chats page: off, suggestions only, or automatic replies. AI reads the last 30 messages of a chat only for that chat's mode.": [
-    "Yoqilganda, Chatlar sahifasida har bir chat uchun tanlaysiz: o'chiq, faqat taklif yoki avtomatik javob. AI chatning oxirgi 30 ta xabarini faqat shu chat rejimi uchun o'qiydi.",
-    "Когда включено, на странице «Чаты» вы выбираете для каждого чата: выкл., только предложения или автоответ. AI читает последние 30 сообщений чата только в рамках его режима.",
+  "When enabled, you choose per chat on the Chats page: off, suggestions only, or automatic replies. AI reads a chat only for that chat's mode: the last 30 messages for suggestions, the last 15 for automatic replies.": [
+    "Yoqilganda, Chatlar sahifasida har bir chat uchun tanlaysiz: o'chiq, faqat taklif yoki avtomatik javob. AI chatni faqat uning rejimi uchun o'qiydi: taklif uchun oxirgi 30 ta, avto-javob uchun oxirgi 15 ta xabarni.",
+    "Когда включено, на странице «Чаты» вы выбираете для каждого чата: выкл., только предложения или автоответ. AI читает чат только в рамках его режима: последние 30 сообщений для предложений, 15 — для автоответов.",
   ],
   "Automatic replies: {count}": ["Avtomatik javob: {count}", "Автоответ: {count}"],
   "Automatic replies on my behalf": ["Men nomimdan avtomatik javob", "Автоответы от моего имени"],

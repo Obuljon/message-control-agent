@@ -14,6 +14,7 @@ const preset = (overrides: Partial<AiProviderPreset>): AiProviderPreset => ({
   pricing: "free",
   free_tier_data_use_warning: false,
   suggested_model: "llama-3.3-70b-versatile",
+  retired: null,
   ...overrides,
 });
 

@@ -43,7 +43,7 @@ const GROUP_ORDER: { pricing: AiPricingTier; title: MessageKey }[] = [
 export function groupPresets(presets: AiProviderPreset[]) {
   return GROUP_ORDER.map((group) => ({
     ...group,
-    presets: presets.filter((preset) => preset.pricing === group.pricing),
+    presets: presets.filter((preset) => !preset.retired && preset.pricing === group.pricing),
   })).filter((group) => group.presets.length > 0);
 }
 

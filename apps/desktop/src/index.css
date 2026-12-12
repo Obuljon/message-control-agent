@@ -1393,25 +1393,236 @@ code {
 .playground {
   margin-top: 20px;
 }
-.playground .ui-input {
+.custom-prompt {
   margin-top: 14px;
 }
-.response-box {
-  border: 1px solid var(--border);
-  border-radius: 9px;
-  background: var(--surface-0);
-  margin-top: 13px;
-  padding: 12px;
+.custom-prompt textarea {
+  resize: vertical;
 }
-.response-box span {
+.chat-ai-note {
+  border-top: 1px solid var(--border);
+  padding: 6px 14px;
+}
+.chat-ai-note-toggle {
+  display: flex;
+  width: 100%;
+  min-width: 0;
+  align-items: center;
+  gap: 6px;
+  border: 0;
+  background: transparent;
   color: var(--text-muted);
-  font-size: 11px;
+  cursor: pointer;
+  font: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  padding: 4px 0;
+  text-align: left;
 }
-.response-box p {
-  margin: 8px 0 0;
+.chat-ai-note-toggle svg {
+  flex: none;
+  transform: rotate(-90deg);
+  transition: transform 0.15s ease;
+}
+.chat-ai-note-toggle svg.is-open {
+  transform: none;
+}
+.chat-ai-note-preview {
+  overflow: hidden;
+  font-weight: 400;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.chat-ai-note-body {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 4px 0 6px;
+}
+.chat-ai-note-body textarea {
+  resize: vertical;
+}
+.owner-about {
+  margin-top: 20px;
+}
+.owner-about-editor {
+  margin-top: 12px;
+  resize: vertical;
+  font-family: var(--font-mono, ui-monospace, monospace);
+  font-size: 13px;
+  line-height: 1.5;
+}
+.owner-about .field-hint {
+  display: block;
+  margin-top: 6px;
+  overflow-wrap: anywhere;
+}
+.answer-list {
+  margin-top: 20px;
+}
+.answer-list-items {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  margin: 14px 0;
+  padding: 0;
+  list-style: none;
+}
+.answer-list-item {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--surface-0);
+  padding: 10px;
+}
+.answer-list-number {
+  min-width: 22px;
+  padding-top: 8px;
+  color: var(--text-muted);
+  font-size: 12px;
+  font-weight: 700;
+  text-align: center;
+}
+.answer-list-fields {
+  display: flex;
+  flex: 1;
+  min-width: 0;
+  flex-direction: column;
+  gap: 8px;
+}
+.answer-list-fields textarea {
+  resize: vertical;
+}
+.playground-thread {
+  display: flex;
+  max-height: 420px;
+  flex-direction: column;
+  gap: 14px;
+  margin-top: 16px;
+  overflow-y: auto;
+  padding-right: 4px;
+}
+.playground-turn {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.playground-bubble {
+  max-width: 82%;
   white-space: pre-wrap;
+  overflow-wrap: anywhere;
   font-size: 13px;
   line-height: 1.55;
+}
+.playground-bubble.is-user {
+  align-self: flex-end;
+  border-radius: 16px 16px 4px 16px;
+  background: var(--accent-fill);
+  color: var(--text);
+  padding: 9px 13px;
+}
+.playground-bubble.is-ai {
+  align-self: flex-start;
+  padding: 2px 2px 0;
+}
+.playground-bubble.is-ai p {
+  margin: 0 0 6px;
+}
+.typing-dots {
+  display: inline-flex;
+  gap: 4px;
+  padding: 8px 2px;
+}
+.typing-dots i {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--text-muted);
+  animation: typing-dot 1.2s infinite ease-in-out;
+}
+.typing-dots i:nth-child(2) {
+  animation-delay: 0.15s;
+}
+.typing-dots i:nth-child(3) {
+  animation-delay: 0.3s;
+}
+@keyframes typing-dot {
+  0%,
+  80%,
+  100% {
+    opacity: 0.3;
+    transform: translateY(0);
+  }
+  40% {
+    opacity: 1;
+    transform: translateY(-3px);
+  }
+}
+.playground-composer {
+  display: flex;
+  align-items: flex-end;
+  gap: 8px;
+  margin-top: 16px;
+  border: 1px solid var(--border);
+  border-radius: 22px;
+  background: var(--surface-0);
+  padding: 8px 8px 8px 16px;
+  transition: border-color 0.15s ease;
+}
+.playground-composer:focus-within {
+  border-color: var(--accent-border-strong);
+}
+.playground-composer textarea {
+  flex: 1;
+  min-height: 24px;
+  resize: none;
+  border: 0;
+  outline: none;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  font-size: 14px;
+  line-height: 1.5;
+  padding: 5px 0;
+}
+.playground-composer textarea:focus-visible {
+  outline: none;
+}
+.composer-send {
+  display: inline-flex;
+  width: 34px;
+  height: 34px;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  border: 0;
+  border-radius: 50%;
+  background: var(--accent);
+  color: #fff;
+  cursor: pointer;
+  transition:
+    opacity 0.15s ease,
+    background 0.15s ease;
+}
+.composer-send:hover:not(:disabled) {
+  background: var(--accent-strong);
+}
+.composer-send:disabled {
+  cursor: default;
+  opacity: 0.35;
+}
+.composer-send.is-stop {
+  background: var(--text);
+  color: var(--surface-0);
+}
+.playground-hint {
+  display: block;
+  margin-top: 6px;
+  color: var(--text-muted);
+  font-size: 11px;
+  text-align: center;
 }
 .empty-state {
   display: flex;
@@ -2977,6 +3188,63 @@ code.mono {
   border-radius: 9px;
   background: var(--surface-2);
   padding: 9px 12px;
+}
+.auto-reply-log li.is-new {
+  background: var(--accent-fill-subtle);
+}
+.auto-reply-log li[data-outcome="asked_owner"] {
+  border-left-color: var(--warning);
+}
+.notification-bell {
+  position: relative;
+}
+.notification-bell > .icon-button {
+  position: relative;
+}
+.notification-badge {
+  position: absolute;
+  top: -4px;
+  right: -4px;
+  min-width: 17px;
+  height: 17px;
+  border-radius: 9px;
+  background: var(--danger);
+  color: #fff;
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 17px;
+  padding: 0 4px;
+  text-align: center;
+}
+.notification-panel {
+  position: absolute;
+  z-index: 50;
+  top: calc(100% + 8px);
+  right: 0;
+  display: flex;
+  width: min(380px, calc(100vw - 32px));
+  max-height: min(480px, calc(100vh - 90px));
+  flex-direction: column;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--surface-1);
+  box-shadow: 0 16px 40px rgb(0 0 0 / 0.35);
+  padding: 12px;
+}
+.notification-panel-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 0 2px 8px;
+}
+.notification-panel .auto-reply-log {
+  margin: 0;
+  overflow-y: auto;
+  padding-right: 2px;
+}
+.notification-panel .empty-copy {
+  margin: 12px 0;
 }
 .auto-reply-log li[data-outcome="sent"] {
   border-left-color: var(--success);

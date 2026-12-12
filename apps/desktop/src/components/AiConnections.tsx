@@ -1,8 +1,9 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowDown,
   ArrowLeft,
   ArrowUp,
+  Bell,
   Bot,
   MessageCircleQuestion,
   ExternalLink,
@@ -10,7 +11,7 @@ import {
   KeyRound,
   Plus,
   RefreshCw,
-  Sparkles,
+  Square,
   Trash2,
   TriangleAlert,
 } from "lucide-react";
@@ -23,25 +24,29 @@ import {
   createAiConnection,
   deleteAiConnection,
   fetchAiModels,
+  getAiAnswers,
+  getOwnerAbout,
+  importOwnerAbout,
+  setOwnerAbout,
+  setAiAnswers,
   listAiConnections,
   listAiProviderPresets,
   moveAiConnection,
   answerTelegramDecision,
-  getTelegramAutoReplyLog,
   getTelegramDecisions,
   onTelegramDecision,
   setTelegramDecisionSettings,
-  onTelegramAutoReply,
   setTelegramAiAccess,
   setTelegramAutoReply,
   testAiConnection,
   updateAiConnection,
+  type AiAnswerEntry,
+  type AiChatTurn,
   type AiCompletion,
   type AiConnection,
   type AiHealthState,
   type AiPricingTier,
   type AiProviderPreset,
-  type AutoReplyLogEntry,
   type AutoReplySettings,
   type DecisionSettings,
   type TelegramDecision,
@@ -141,6 +146,8 @@ export function AiModelsPage() {
         onAdd={() => setView({ type: "add" })}
       />
       <TelegramAiAccessPanel access={access} onChange={setAccess} />
+      <OwnerAboutPanel />
+      <AnswerListPanel />
       <PlaygroundPanel connections={connections} onHealthChange={() => void listAiConnections().then(setConnections)} />
     </>
   );
@@ -206,7 +213,12 @@ function ConnectionList({
                 {connection.requires_api_key && !connection.api_key_configured && (
                   <span className="state-badge" data-status="error">{t("Key missing")}</span>
                 )}
-                {connection.health && (
+                {connection.retired && (
+                  <span className="state-badge" data-status="error" title={connection.retired}>
+                    {t("Service shut down")}
+                  </span>
+                )}
+                {connection.health && !connection.retired && (
                   <span
                     className="state-badge"
                     data-status={HEALTH_STATUS[connection.health.state]}
@@ -405,6 +417,12 @@ function ConnectionEditor({
         action={back}
       />
       <section className="panel ai-editor">
+        {preset.retired && (
+          <p className="notice-inline warning-text">
+            <TriangleAlert size={15} aria-hidden="true" />
+            {t("The provider has shut this service down. Delete this connection; its stored key is removed with it.")}
+          </p>
+        )}
         {preset.free_tier_data_use_warning && (
           <p className="notice-inline">
             <TriangleAlert size={15} aria-hidden="true" />
@@ -519,7 +537,7 @@ function TelegramAiAccessPanel({
     <section className={`panel ai-telegram-access${access.enabled ? " is-on" : ""}`}>
       <SectionHeading eyebrow={t("Transparency")} title={t("AI access to Telegram messages")} />
       <p className="panel-copy">
-        {t("When enabled, you choose per chat on the Chats page: off, suggestions only, or automatic replies. AI reads the last 30 messages of a chat only for that chat's mode.")}
+        {t("When enabled, you choose per chat on the Chats page: off, suggestions only, or automatic replies. AI reads a chat only for that chat's mode: the last 30 messages for suggestions, the last 15 for automatic replies.")}
       </p>
       <Toggle
         label={t("Allow AI to read messages of chats I choose")}
@@ -574,7 +592,13 @@ function TelegramAiAccessPanel({
         <p className="inline-message">
           {t("If you reply yourself during the wait, AI stays silent. Limits: one reply per chat every 15 seconds, 20 per chat and 60 in total per hour.")}
         </p>
-        <AutoReplyLog />
+        <CustomPromptField
+          value={access.auto_reply.custom_prompt}
+          onSave={(custom_prompt) => saveAutoReply({ ...access.auto_reply, custom_prompt })}
+        />
+        <p className="inline-message">
+          <Bell size={13} aria-hidden="true" /> {t("Every automatic reply appears under the bell at the top of the window. With status notifications on (Settings), you also get a system notification.")}
+        </p>
       </div>
       <DecisionPanel access={access} onChange={onChange} />
       {error && <p className="inline-message warning-text">{error}</p>}
@@ -582,51 +606,44 @@ function TelegramAiAccessPanel({
   );
 }
 
-function AutoReplyLog() {
-  const { t, tx, locale } = useI18n();
-  const [entries, setEntries] = useState<AutoReplyLogEntry[]>([]);
-  useEffect(() => {
-    let active = true;
-    void getTelegramAutoReplyLog()
-      .then((next) => {
-        if (active) setEntries(next);
-      })
-      .catch(() => undefined);
-    const unlisten = onTelegramAutoReply((entry) => {
-      if (active) setEntries((current) => [entry, ...current].slice(0, 100));
-    }).catch(() => undefined);
-    return () => {
-      active = false;
-      void unlisten.then((stop) => stop?.());
-    };
-  }, []);
-  if (entries.length === 0) {
-    return <p className="empty-copy">{t("No automatic replies yet.")}</p>;
+const MAX_CUSTOM_PROMPT_CHARS = 2_000;
+
+/** Extra owner instructions for automatic replies (ADR-0030). */
+function CustomPromptField({ value, onSave }: { value: string; onSave: (next: string) => void }) {
+  const { t } = useI18n();
+  const [draft, setDraft] = useState(value);
+  const [savedFrom, setSavedFrom] = useState(value);
+  if (savedFrom !== value) {
+    setSavedFrom(value);
+    setDraft(value);
   }
+  const dirty = draft.trim() !== value.trim();
   return (
-    <ol className="auto-reply-log">
-      {entries.slice(0, 20).map((entry) => (
-        <li key={`${entry.at_ms}-${entry.chat_id}`} data-outcome={entry.outcome}>
-          <div>
-            <strong>{entry.chat_title ?? entry.chat_id}</strong>
-            <small>
-              {new Date(entry.at_ms).toLocaleString(locale)} · {t(OUTCOME_LABEL[entry.outcome])}
-              {entry.connection_label ? ` · ${entry.connection_label}` : ""}
-            </small>
-          </div>
-          {entry.text ? <p>{entry.text}</p> : <p className="muted">{tx(entry.detail)}</p>}
-        </li>
-      ))}
-    </ol>
+    <div className="custom-prompt">
+      <Field label={t("Extra instructions for the AI")}>
+        <textarea
+          className="ui-input"
+          rows={3}
+          value={draft}
+          maxLength={MAX_CUSTOM_PROMPT_CHARS}
+          placeholder={t("For example: write informally and briefly, use \"sen\" with friends, no emoji.")}
+          onChange={(event) => setDraft(event.target.value)}
+        />
+      </Field>
+      <small className="field-hint">
+        {t("About you and how to reply. The AI cannot open websites or links, so write the facts here (for example what kind of developer you are and which technologies you use). Automatic replies read the last 15 messages and your note about the person, and never give a decisive answer for you (no agreeing, promising or money); these rules cannot be changed here.")}
+      </small>
+      {dirty && (
+        <div className="control-row">
+          <Button onClick={() => onSave(draft)}>{t("Save instructions")}</Button>
+          <Button variant="ghost" onClick={() => setDraft(value)}>
+            {t("Discard changes")}
+          </Button>
+        </div>
+      )}
+    </div>
   );
 }
-
-const OUTCOME_LABEL: Record<AutoReplyLogEntry["outcome"], MessageKey> = {
-  sent: "Sent",
-  asked_owner: "Asked you",
-  skipped: "Skipped",
-  failed: "Failed",
-};
 
 const DECISION_STATUS: Record<TelegramDecision["status"], { label: MessageKey; tone: string }> = {
   open: { label: "Waiting for you", tone: "pending" },
@@ -833,6 +850,234 @@ function DecisionList() {
   );
 }
 
+const MAX_ABOUT_CHARS = 8_000;
+
+/** The owner's about.md: information about the owner for automatic replies (ADR-0031). */
+function OwnerAboutPanel() {
+  const { t } = useI18n();
+  const [saved, setSaved] = useState("");
+  const [draft, setDraft] = useState("");
+  const [path, setPath] = useState("");
+  const [status, setStatus] = useState("");
+  const [busy, setBusy] = useState(false);
+
+  const apply = (about: { text: string; path: string }) => {
+    setSaved(about.text);
+    setDraft(about.text);
+    setPath(about.path);
+  };
+
+  useEffect(() => {
+    let active = true;
+    void getOwnerAbout()
+      .then((about) => {
+        if (active) apply(about);
+      })
+      .catch((reason: unknown) => {
+        if (active) setStatus(errorText(reason, t("about.md could not be read.")));
+      });
+    return () => {
+      active = false;
+    };
+  }, [t]);
+
+  const run = (action: () => Promise<{ text: string; path: string } | null>, done: string) => {
+    setBusy(true);
+    setStatus("");
+    void action()
+      .then((about) => {
+        if (!about) return;
+        apply(about);
+        setStatus(done);
+      })
+      .catch((reason: unknown) => setStatus(errorText(reason, t("about.md could not be saved."))))
+      .finally(() => setBusy(false));
+  };
+
+  const dirty = draft.trim() !== saved;
+  const length = draft.trim().length;
+
+  return (
+    <section className="panel subpanel owner-about">
+      <SectionHeading eyebrow="about.md" title={t("About me")} />
+      <p className="panel-copy">
+        {t("Write about yourself in Markdown: who you are, what you do, which technologies you use, how people can reach or learn more about you. Automatic replies use it to answer questions about you. The AI cannot open links, so write the facts themselves.")}
+      </p>
+      <textarea
+        className="ui-input owner-about-editor"
+        rows={10}
+        value={draft}
+        maxLength={MAX_ABOUT_CHARS}
+        spellCheck={false}
+        placeholder={t("# About me\n\nI am a developer. I build desktop apps and automate work for people and companies...")}
+        aria-label={t("About me")}
+        onChange={(event) => {
+          setStatus("");
+          setDraft(event.target.value);
+        }}
+      />
+      <small className="field-hint">
+        {length} / {MAX_ABOUT_CHARS}
+        {path ? ` · ${t("File")}: ${path}` : ""}
+      </small>
+      <div className="control-row">
+        <Button disabled={busy || !dirty} onClick={() => run(() => setOwnerAbout(draft), t("about.md saved."))}>
+          {busy ? t("Working…") : t("Save about.md")}
+        </Button>
+        <Button variant="ghost" disabled={busy} onClick={() => run(importOwnerAbout, t("about.md imported."))}>
+          {t("Import .md file")}
+        </Button>
+        {dirty && (
+          <Button variant="ghost" disabled={busy} onClick={() => setDraft(saved)}>
+            {t("Discard changes")}
+          </Button>
+        )}
+      </div>
+      <small className="field-hint">
+        {t("You can also edit the file in any text editor; the next automatic reply reads the new text. It is sent to the AI provider with every automatic reply, so do not put passwords or private data in it.")}
+      </small>
+      {status && <p role="status" className="inline-message">{status}</p>}
+    </section>
+  );
+}
+
+const MAX_ANSWER_ENTRIES = 100;
+const MAX_QUESTION_CHARS = 300;
+const MAX_ANSWER_CHARS = 1_500;
+
+function sameEntries(left: AiAnswerEntry[], right: AiAnswerEntry[]): boolean {
+  return (
+    left.length === right.length &&
+    left.every((entry, index) => entry.question === right[index].question && entry.answer === right[index].answer)
+  );
+}
+
+/** The owner's answer list: knowledge for automatic replies (ADR-0029). */
+function AnswerListPanel() {
+  const { t } = useI18n();
+  const [saved, setSaved] = useState<AiAnswerEntry[]>([]);
+  const [draft, setDraft] = useState<AiAnswerEntry[]>([]);
+  const [status, setStatus] = useState("");
+  const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    let active = true;
+    void getAiAnswers()
+      .then((entries) => {
+        if (!active) return;
+        setSaved(entries);
+        setDraft(entries);
+      })
+      .catch(() => undefined);
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  const dirty = !sameEntries(saved, draft);
+  const incomplete = draft.some((entry) => !entry.question.trim() || !entry.answer.trim());
+
+  const change = (index: number, patch: Partial<AiAnswerEntry>) => {
+    setStatus("");
+    setDraft((current) => current.map((entry, at) => (at === index ? { ...entry, ...patch } : entry)));
+  };
+
+  const save = () => {
+    setBusy(true);
+    setStatus("");
+    void setAiAnswers(draft)
+      .then((stored) => {
+        setSaved(stored);
+        setDraft(stored);
+        setStatus(t("Answer list saved."));
+      })
+      .catch((reason: unknown) => setStatus(errorText(reason, t("The answer list could not be saved."))))
+      .finally(() => setBusy(false));
+  };
+
+  return (
+    <section className="panel subpanel answer-list">
+      <SectionHeading eyebrow={t("Knowledge")} title={t("Answer list")} />
+      <p className="panel-copy">
+        {t("Questions people often ask you, with your standard answers. Automatic replies use them as facts: the AI recognises a question even when it is worded differently and answers from your text in the chat's language. It does not change who gets automatic replies.")}
+      </p>
+      {draft.length === 0 ? (
+        <p className="inline-message">{t("No answers yet.")}</p>
+      ) : (
+        <ol className="answer-list-items">
+          {draft.map((entry, index) => (
+            <li key={index} className="answer-list-item">
+              <span className="answer-list-number">{index + 1}</span>
+              <div className="answer-list-fields">
+                <input
+                  className="ui-input"
+                  value={entry.question}
+                  maxLength={MAX_QUESTION_CHARS}
+                  placeholder={t("Question, e.g. How much does it cost?")}
+                  aria-label={t("Question {number}", { number: index + 1 })}
+                  onChange={(event) => change(index, { question: event.target.value })}
+                />
+                <textarea
+                  className="ui-input"
+                  rows={2}
+                  value={entry.answer}
+                  maxLength={MAX_ANSWER_CHARS}
+                  placeholder={t("Your standard answer")}
+                  aria-label={t("Answer {number}", { number: index + 1 })}
+                  onChange={(event) => change(index, { answer: event.target.value })}
+                />
+              </div>
+              <button
+                className="icon-button"
+                aria-label={t("Remove answer {number}", { number: index + 1 })}
+                title={t("Remove")}
+                onClick={() => {
+                  setStatus("");
+                  setDraft((current) => current.filter((_, at) => at !== index));
+                }}
+              >
+                <Trash2 size={15} />
+              </button>
+            </li>
+          ))}
+        </ol>
+      )}
+      <div className="control-row">
+        <Button
+          variant="ghost"
+          icon={<Plus size={15} />}
+          disabled={draft.length >= MAX_ANSWER_ENTRIES}
+          onClick={() => {
+            setStatus("");
+            setDraft((current) => [...current, { question: "", answer: "" }]);
+          }}
+        >
+          {t("Add answer")}
+        </Button>
+        <Button disabled={!dirty || incomplete || busy} onClick={save}>
+          {busy ? t("Working…") : t("Save answer list")}
+        </Button>
+        {dirty && (
+          <Button variant="ghost" disabled={busy} onClick={() => setDraft(saved)}>
+            {t("Discard changes")}
+          </Button>
+        )}
+      </div>
+      {incomplete && <p className="inline-message warning-text">{t("Fill in both the question and the answer, or remove the empty item.")}</p>}
+      {status && <p role="status" className="inline-message">{status}</p>}
+    </section>
+  );
+}
+
+type PlaygroundTurn = {
+  id: number;
+  prompt: string;
+  result?: AiCompletion;
+  error?: string;
+};
+
+const COMPOSER_MAX_HEIGHT_PX = 200;
+
 function PlaygroundPanel({
   connections,
   onHealthChange,
@@ -843,21 +1088,51 @@ function PlaygroundPanel({
   const { t } = useI18n();
   const [connectionId, setConnectionId] = useState("");
   const [prompt, setPrompt] = useState("");
-  const [result, setResult] = useState<AiCompletion | null>(null);
-  const [error, setError] = useState("");
+  const [turns, setTurns] = useState<PlaygroundTurn[]>([]);
   const [busy, setBusy] = useState(false);
+  const nextId = useRef(1);
+  const composerRef = useRef<HTMLTextAreaElement>(null);
+  const endRef = useRef<HTMLDivElement>(null);
   const enabled = useMemo(() => connections.filter((connection) => connection.enabled), [connections]);
+  const canSend = !busy && prompt.trim().length > 0 && (connectionId !== "" || enabled.length > 0);
 
-  const generate = () => {
+  // Grow the composer with its text, up to a cap, like a chat input.
+  useLayoutEffect(() => {
+    const element = composerRef.current;
+    if (!element) return;
+    element.style.height = "auto";
+    element.style.height = `${Math.min(element.scrollHeight, COMPOSER_MAX_HEIGHT_PX)}px`;
+  }, [prompt]);
+
+  useEffect(() => {
+    endRef.current?.scrollIntoView({ block: "nearest" });
+  }, [turns, busy]);
+
+  const send = () => {
+    if (!canSend) return;
+    const text = prompt.trim();
+    // Answered turns only: a failed prompt is not part of the conversation.
+    const history: AiChatTurn[] = turns.flatMap((turn) =>
+      turn.result
+        ? [
+            { role: "user" as const, content: turn.prompt },
+            { role: "assistant" as const, content: turn.result.text },
+          ]
+        : [],
+    );
+    const id = nextId.current++;
+    setTurns((current) => [...current, { id, prompt: text }]);
+    setPrompt("");
     setBusy(true);
-    setResult(null);
-    setError("");
-    void completeAiPrompt(prompt, connectionId || undefined)
-      .then(setResult)
-      .catch((reason: unknown) => setError(errorText(reason, t("AI request could not be completed."))))
+    const update = (patch: Partial<PlaygroundTurn>) =>
+      setTurns((current) => current.map((turn) => (turn.id === id ? { ...turn, ...patch } : turn)));
+    void completeAiPrompt(text, connectionId || undefined, history)
+      .then((result) => update({ result }))
+      .catch((reason: unknown) => update({ error: errorText(reason, t("AI request could not be completed.")) }))
       .finally(() => {
         setBusy(false);
         onHealthChange();
+        composerRef.current?.focus();
       });
   };
 
@@ -868,6 +1143,11 @@ function PlaygroundPanel({
           <span className="eyebrow">{t("Playground")}</span>
           <h2>{t("Try a prompt")}</h2>
         </div>
+        {turns.length > 0 && !busy && (
+          <Button variant="ghost" onClick={() => setTurns([])}>
+            {t("Clear chat")}
+          </Button>
+        )}
       </div>
       <div className="form-grid two">
         <Field label={t("Connection")}>
@@ -885,42 +1165,88 @@ function PlaygroundPanel({
           </select>
         </Field>
       </div>
-      <textarea
-        className="ui-input"
-        rows={4}
-        value={prompt}
-        placeholder={t("Write a prompt")}
-        aria-label={t("AI playground prompt")}
-        onChange={(event) => setPrompt(event.target.value)}
-      />
-      <div className="control-row">
-        <Button
-          icon={<Sparkles size={15} />}
-          disabled={busy || !prompt.trim() || (!connectionId && enabled.length === 0)}
-          onClick={generate}
-        >
-          {busy ? t("Working…") : t("Generate response")}
-        </Button>
-        {busy && (
-          <Button variant="ghost" onClick={() => void cancelAiRequest()}>
-            {t("Cancel request")}
-          </Button>
-        )}
-      </div>
-      {result && (
-        <div className="response-box">
-          <small className="ai-answer-source">
-            {t("Answered by {label} · {model}", { label: result.connection_label, model: result.model })}
-          </small>
-          <p>{result.text}</p>
-          {result.skipped.length > 0 && (
-            <small className="ai-skipped">
-              {t("Skipped")}: {result.skipped.map((item) => `${item.label} (${item.reason})`).join("; ")}
-            </small>
-          )}
+      {turns.length > 0 && (
+        <div className="playground-thread" aria-live="polite">
+          {turns.map((turn) => (
+            <div key={turn.id} className="playground-turn">
+              <div className="playground-bubble is-user">{turn.prompt}</div>
+              {turn.result ? (
+                <div className="playground-bubble is-ai">
+                  <p>{turn.result.text}</p>
+                  <small className="ai-answer-source">
+                    {t("Answered by {label} · {model}", {
+                      label: turn.result.connection_label,
+                      model: turn.result.model,
+                    })}
+                  </small>
+                  {turn.result.skipped.length > 0 && (
+                    <small className="ai-skipped">
+                      {t("Skipped")}: {turn.result.skipped.map((item) => `${item.label} (${item.reason})`).join("; ")}
+                    </small>
+                  )}
+                </div>
+              ) : turn.error ? (
+                <div className="playground-bubble is-ai is-error">
+                  <p className="warning-text">{turn.error}</p>
+                </div>
+              ) : (
+                <div className="playground-bubble is-ai is-pending" aria-label={t("Working…")}>
+                  <span className="typing-dots" aria-hidden="true">
+                    <i />
+                    <i />
+                    <i />
+                  </span>
+                </div>
+              )}
+            </div>
+          ))}
+          <div ref={endRef} />
         </div>
       )}
-      {error && <p className="inline-message warning-text">{error}</p>}
+      <form
+        className="playground-composer"
+        onSubmit={(event) => {
+          event.preventDefault();
+          send();
+        }}
+      >
+        <textarea
+          ref={composerRef}
+          rows={1}
+          value={prompt}
+          placeholder={t("Write a prompt")}
+          aria-label={t("AI playground prompt")}
+          onChange={(event) => setPrompt(event.target.value)}
+          onKeyDown={(event) => {
+            if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) {
+              event.preventDefault();
+              send();
+            }
+          }}
+        />
+        {busy ? (
+          <button
+            type="button"
+            className="composer-send is-stop"
+            title={t("Cancel request")}
+            aria-label={t("Cancel request")}
+            onClick={() => void cancelAiRequest()}
+          >
+            <Square size={13} fill="currentColor" />
+          </button>
+        ) : (
+          <button
+            type="submit"
+            className="composer-send"
+            disabled={!canSend}
+            title={t("Generate response")}
+            aria-label={t("Generate response")}
+          >
+            <ArrowUp size={17} strokeWidth={2.4} />
+          </button>
+        )}
+      </form>
+      <small className="playground-hint">{t("Enter to send, Shift+Enter for a new line. The AI remembers this conversation until you clear it.")}</small>
     </section>
   );
 }

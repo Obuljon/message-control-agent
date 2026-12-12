@@ -59,11 +59,22 @@ pub(crate) struct AutoReplySettings {
     /// Prefix automatic replies with "WALL-E:" so recipients know AI wrote them.
     #[serde(default = "default_true")]
     pub(crate) marker: bool,
+    /// The owner's extra instructions for automatic replies (ADR-0030), such
+    /// as tone or style. They cannot override the fixed reply rules.
+    #[serde(default)]
+    pub(crate) custom_prompt: String,
 }
+
+pub(crate) const MAX_CUSTOM_PROMPT_CHARS: usize = 2_000;
 
 impl Default for AutoReplySettings {
     fn default() -> Self {
-        Self { enabled: false, delay_seconds: AUTO_REPLY_DEFAULT_DELAY_SECONDS, marker: true }
+        Self {
+            enabled: false,
+            delay_seconds: AUTO_REPLY_DEFAULT_DELAY_SECONDS,
+            marker: true,
+            custom_prompt: String::new(),
+        }
     }
 }
 
@@ -224,6 +235,9 @@ pub(crate) struct AiStoreFile {
     pub(crate) connections: Vec<AiConnection>,
     #[serde(default)]
     pub(crate) telegram: TelegramAiAccess,
+    /// The owner's answer list for automatic replies (ADR-0029).
+    #[serde(default)]
+    pub(crate) answers: Vec<crate::ai_answers::AnswerEntry>,
 }
 
 /// What the UI sends to create or update a connection.
@@ -272,6 +286,8 @@ pub(crate) struct AiConnectionView {
     pub(crate) api_key_configured: bool,
     pub(crate) free_tier_data_use_warning: bool,
     pub(crate) health: Option<AiHealth>,
+    /// Why the provider can no longer be used, when it shut the service down.
+    pub(crate) retired: Option<String>,
 }
 
 pub(crate) fn health_from_error(error: &AiProviderError, message: String, now_ms: i64) -> AiHealth {
@@ -303,8 +319,18 @@ pub(crate) fn normalize_input(
 ) -> Result<(&'static ProviderPreset, AiConnectionInput), String> {
     let preset = provider_preset(input.preset_id.trim())
         .ok_or_else(|| "the AI provider is not supported".to_owned())?;
+    if let Some(reason) = preset.retired {
+        return Err(reason.to_owned());
+    }
     let label = clean_text(&input.label, MAX_LABEL_CHARS, "connection name")?;
     let model = clean_text(&input.model, MAX_MODEL_CHARS, "model")?;
+    if model.chars().any(char::is_whitespace) {
+        return Err(
+            "the model ID must not contain spaces: use an ID such as gemini-3.5-flash-lite, \
+             not the display name (Load models lists the valid IDs)"
+                .to_owned(),
+        );
+    }
     let endpoint = if preset.endpoint_editable {
         let endpoint = input.endpoint.trim();
         let endpoint = if endpoint.is_empty() { preset.base_url } else { endpoint };
@@ -418,6 +444,10 @@ impl AiRuntime {
     pub(crate) fn config_for(&self, connection: &AiConnection) -> Result<AiProviderConfig, String> {
         let preset = provider_preset(&connection.preset_id)
             .ok_or_else(|| "the AI provider is not supported".to_owned())?;
+        // A retired provider is never called; the fallback chain skips it.
+        if let Some(reason) = preset.retired {
+            return Err(reason.to_owned());
+        }
         provider_config(
             preset,
             &connection.id,
@@ -465,6 +495,7 @@ impl AiRuntime {
                     api_key_configured,
                     free_tier_data_use_warning: preset.free_tier_data_use_warning,
                     health: self.health.get(&connection.id).cloned(),
+                    retired: preset.retired.map(ToOwned::to_owned),
                 })
             })
             .collect()
@@ -621,7 +652,20 @@ impl AiRuntime {
         self.persist().inspect_err(|_| self.store = previous)
     }
 
-    pub(crate) fn set_auto_reply(&mut self, settings: AutoReplySettings) -> Result<(), String> {
+    pub(crate) fn set_auto_reply(&mut self, mut settings: AutoReplySettings) -> Result<(), String> {
+        settings.custom_prompt = settings.custom_prompt.replace("\r\n", "\n").trim().to_owned();
+        if settings.custom_prompt.chars().count() > MAX_CUSTOM_PROMPT_CHARS {
+            return Err(format!(
+                "the extra instructions must be at most {MAX_CUSTOM_PROMPT_CHARS} characters"
+            ));
+        }
+        if settings
+            .custom_prompt
+            .chars()
+            .any(|character| character.is_control() && character != '\n')
+        {
+            return Err("the extra instructions contain control characters".to_owned());
+        }
         if !(AUTO_REPLY_MIN_DELAY_SECONDS..=AUTO_REPLY_MAX_DELAY_SECONDS)
             .contains(&settings.delay_seconds)
         {
@@ -631,6 +675,16 @@ impl AiRuntime {
         }
         let previous = self.store.clone();
         self.store.telegram.auto_reply = settings;
+        self.persist().inspect_err(|_| self.store = previous)
+    }
+
+    pub(crate) fn set_answers(
+        &mut self,
+        entries: Vec<crate::ai_answers::AnswerEntry>,
+    ) -> Result<(), String> {
+        let entries = crate::ai_answers::validate_answers(entries)?;
+        let previous = self.store.clone();
+        self.store.answers = entries;
         self.persist().inspect_err(|_| self.store = previous)
     }
 

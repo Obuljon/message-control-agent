@@ -113,6 +113,13 @@ impl AiProviderConfig {
         {
             return Err(AiProviderError::InvalidConfig("model is invalid"));
         }
+        // A display name such as "Gemini 2.5 Flash" is not a model ID; Gemini
+        // answers it with "unexpected model name format".
+        if self.model.chars().any(char::is_whitespace) {
+            return Err(AiProviderError::InvalidConfig(
+                "model ID must not contain spaces; use an ID such as gemini-3.5-flash-lite, not the display name",
+            ));
+        }
         if !(Duration::from_secs(1)..=Duration::from_secs(120)).contains(&self.timeout) {
             return Err(AiProviderError::InvalidConfig("timeout is outside 1..120 seconds"));
         }
@@ -174,6 +181,10 @@ pub enum AiProviderError {
     Unavailable,
     #[error("AI provider response was invalid")]
     InvalidResponse,
+    /// The provider answered but refused the request. `reason` is the
+    /// provider's own message, sanitized and length-capped (untrusted text).
+    #[error("AI provider rejected the request (HTTP {status}): {reason}")]
+    Rejected { status: u16, reason: String },
 }
 
 #[async_trait]
@@ -252,12 +263,21 @@ impl HttpProvider {
         }
     }
 
+    fn models_list_url(&self, config: &AiProviderConfig) -> Result<Url, AiProviderError> {
+        match (&config.models_url, self.kind) {
+            (Some(url), _) => validated_base_url(self.kind, url),
+            (None, ProviderKind::Ollama) => self.url(config, "/api/tags"),
+            (None, _) => self.url(config, "/models"),
+        }
+    }
+
     async fn json_response(response: Response) -> Result<Value, AiProviderError> {
+        let status = response.status().as_u16();
         let bytes = response.bytes().await.map_err(map_reqwest_error)?;
         if bytes.len() > MAX_RESPONSE_BYTES {
             return Err(AiProviderError::InvalidResponse);
         }
-        serde_json::from_slice(&bytes).map_err(|_| AiProviderError::InvalidResponse)
+        serde_json::from_slice(&bytes).map_err(|_| non_json_error(status, &bytes))
     }
 }
 
@@ -274,14 +294,15 @@ impl AiProvider for HttpProvider {
         cancellation: &CancellationToken,
     ) -> Result<(), AiProviderError> {
         config.validate()?;
-        let path = match self.kind {
-            ProviderKind::OpenAiCompatible => "/models",
-            ProviderKind::Ollama => "/api/tags",
-            ProviderKind::Mock => return Ok(()),
-        };
-        let request = self.authenticated(self.client.get(self.url(config, path)?), api_key);
+        if self.kind == ProviderKind::Mock {
+            return Ok(());
+        }
+        // The model list is the cheapest authenticated call; providers with a
+        // separate catalog (GitHub Models) do not serve `{endpoint}/models`.
+        let url = self.models_list_url(config)?;
+        let request = self.authenticated(self.client.get(url), api_key);
         let response = self.send(request, config, cancellation).await?;
-        ensure_success(&response)?;
+        let response = ensure_success(response).await?;
         let _ = Self::json_response(response).await?;
         Ok(())
     }
@@ -320,7 +341,7 @@ impl AiProvider for HttpProvider {
             ProviderKind::Mock => return Err(AiProviderError::InvalidConfig("wrong provider")),
         };
         let response = self.send(request, config, cancellation).await?;
-        ensure_success(&response)?;
+        let response = ensure_success(response).await?;
         let body = Self::json_response(response).await?;
         let text = match self.kind {
             ProviderKind::OpenAiCompatible => {
@@ -329,7 +350,8 @@ impl AiProvider for HttpProvider {
             ProviderKind::Ollama => body.pointer("/message/content").and_then(Value::as_str),
             ProviderKind::Mock => None,
         }
-        .ok_or(AiProviderError::InvalidResponse)?
+        .filter(|text| !text.trim().is_empty())
+        .ok_or_else(|| empty_completion_error(&body))?
         .to_owned();
         if text.chars().count() > MAX_RESPONSE_CHARS {
             return Err(AiProviderError::InvalidResponse);
@@ -344,15 +366,13 @@ impl AiProvider for HttpProvider {
         cancellation: &CancellationToken,
     ) -> Result<Vec<String>, AiProviderError> {
         config.validate()?;
-        let url = match (&config.models_url, self.kind) {
-            (Some(url), _) => validated_base_url(self.kind, url)?,
-            (None, ProviderKind::Ollama) => self.url(config, "/api/tags")?,
-            (None, ProviderKind::OpenAiCompatible) => self.url(config, "/models")?,
-            (None, ProviderKind::Mock) => return Ok(vec!["synthetic-demo".to_owned()]),
-        };
+        if self.kind == ProviderKind::Mock {
+            return Ok(vec!["synthetic-demo".to_owned()]);
+        }
+        let url = self.models_list_url(config)?;
         let request = self.authenticated(self.client.get(url), api_key);
         let response = self.send(request, config, cancellation).await?;
-        ensure_success(&response)?;
+        let response = ensure_success(response).await?;
         let body = Self::json_response(response).await?;
         Ok(parse_model_list(&body))
     }
@@ -463,6 +483,7 @@ pub fn should_fall_back(error: &AiProviderError) -> bool {
             | AiProviderError::Unauthorized
             | AiProviderError::CredentialRequired
             | AiProviderError::InvalidResponse
+            | AiProviderError::Rejected { .. }
             | AiProviderError::Disabled
     )
 }
@@ -733,22 +754,155 @@ fn is_loopback_host(host: &str) -> bool {
         || host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
 }
 
-fn ensure_success(response: &Response) -> Result<(), AiProviderError> {
-    match response.status() {
-        status if status.is_success() => Ok(()),
-        StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => Err(AiProviderError::Unauthorized),
-        StatusCode::TOO_MANY_REQUESTS => Err(AiProviderError::RateLimited {
-            retry_after_seconds: response
-                .headers()
-                .get("retry-after")
-                .and_then(|value| value.to_str().ok())
-                .and_then(|value| value.parse().ok()),
-        }),
+/// Turn a non-success response into a specific error. The body is read
+/// (bounded) so the provider's reason can be shown instead of a generic
+/// "invalid response"; e.g. Gemini rejects a bad API key with HTTP 400.
+async fn ensure_success(response: Response) -> Result<Response, AiProviderError> {
+    let status = response.status();
+    if status.is_success() {
+        return Ok(response);
+    }
+    let retry_after_seconds = response
+        .headers()
+        .get("retry-after")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse().ok());
+    let body = match response.bytes().await {
+        Ok(bytes) if bytes.len() <= MAX_ERROR_BODY_BYTES => {
+            serde_json::from_slice::<Value>(&bytes).unwrap_or(Value::Null)
+        }
+        _ => Value::Null,
+    };
+    Err(classify_failure(status, retry_after_seconds, &body))
+}
+
+const MAX_ERROR_BODY_BYTES: usize = 64 * 1024;
+const MAX_REASON_CHARS: usize = 320;
+
+fn classify_failure(
+    status: StatusCode,
+    retry_after_seconds: Option<u64>,
+    body: &Value,
+) -> AiProviderError {
+    let reason = provider_error_message(body);
+    let mentions_key = reason.as_deref().is_some_and(|reason| {
+        let reason = reason.to_ascii_lowercase();
+        reason.contains("api key") || reason.contains("authorization header")
+    });
+    match status {
+        StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => AiProviderError::Unauthorized,
+        StatusCode::BAD_REQUEST if mentions_key => AiProviderError::Unauthorized,
+        // OpenAI answers 429 `insufficient_quota` when the account has no
+        // credit: waiting will not help, so show the provider's reason.
+        StatusCode::TOO_MANY_REQUESTS if is_quota_exhausted(body) => AiProviderError::Rejected {
+            status: status.as_u16(),
+            reason: reason.unwrap_or_else(|| {
+                "the account has no remaining quota or credit; check billing".to_owned()
+            }),
+        },
+        StatusCode::TOO_MANY_REQUESTS => AiProviderError::RateLimited { retry_after_seconds },
         StatusCode::REQUEST_TIMEOUT
         | StatusCode::BAD_GATEWAY
         | StatusCode::SERVICE_UNAVAILABLE
-        | StatusCode::GATEWAY_TIMEOUT => Err(AiProviderError::Unavailable),
-        _ => Err(AiProviderError::InvalidResponse),
+        | StatusCode::GATEWAY_TIMEOUT => AiProviderError::Unavailable,
+        status => AiProviderError::Rejected {
+            status: status.as_u16(),
+            reason: reason.unwrap_or_else(|| {
+                status.canonical_reason().unwrap_or("request rejected").to_owned()
+            }),
+        },
+    }
+}
+
+/// A success status whose body is not JSON (for example a plain `OK` from a
+/// wrong path): say so, with a short sanitized excerpt, instead of a bare
+/// "invalid response".
+fn non_json_error(status: u16, body: &[u8]) -> AiProviderError {
+    let excerpt: String = String::from_utf8_lossy(body).chars().take(80).collect();
+    let excerpt = sanitize_reason(&excerpt);
+    if excerpt.is_empty() {
+        return AiProviderError::InvalidResponse;
+    }
+    AiProviderError::Rejected {
+        status,
+        reason: format!(
+            "expected a JSON reply but got \"{excerpt}\"; check the endpoint URL and the API key"
+        ),
+    }
+}
+
+/// Whether a 429 body reports an exhausted account quota (OpenAI
+/// `insufficient_quota`) rather than a temporary rate limit.
+fn is_quota_exhausted(body: &Value) -> bool {
+    let body = body.as_array().and_then(|items| items.first()).unwrap_or(body);
+    ["/error/code", "/error/type"]
+        .iter()
+        .filter_map(|pointer| body.pointer(pointer).and_then(Value::as_str))
+        .any(|value| value == "insufficient_quota")
+}
+
+/// The provider's error message from the common shapes: OpenAI
+/// `{"error": {"message"}}`, Gemini's array-wrapped `[{"error": {...}}]`,
+/// `{"error": "text"}` and `{"message": "text"}`.
+fn provider_error_message(body: &Value) -> Option<String> {
+    let body = body.as_array().and_then(|items| items.first()).unwrap_or(body);
+    let message = body
+        .pointer("/error/message")
+        .or_else(|| body.get("error").filter(|value| value.is_string()))
+        .or_else(|| body.get("message"))
+        // FastAPI-style providers (Mistral): `{"detail": "text"}` or
+        // `{"detail": [{"msg": "text"}]}`.
+        .or_else(|| body.get("detail").filter(|value| value.is_string()))
+        .or_else(|| body.pointer("/detail/0/msg"))
+        .and_then(Value::as_str)?;
+    let reason = sanitize_reason(message);
+    (!reason.is_empty()).then_some(reason)
+}
+
+/// Untrusted provider text shown in the UI: control characters become spaces,
+/// anything that looks like a credential is redacted, and length is capped.
+fn sanitize_reason(message: &str) -> String {
+    let flattened: String = message
+        .chars()
+        .map(|character| if character.is_control() { ' ' } else { character })
+        .collect();
+    let words: Vec<String> = flattened
+        .split_whitespace()
+        .map(|word| {
+            let token =
+                word.trim_matches(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-'));
+            let looks_secret = token.starts_with("AIza")
+                || token.starts_with("sk-")
+                || token.starts_with("gsk_")
+                || (token.len() >= 32
+                    && token.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-'));
+            if looks_secret { "[redacted]".to_owned() } else { word.to_owned() }
+        })
+        .collect();
+    let joined = words.join(" ");
+    if joined.chars().count() > MAX_REASON_CHARS {
+        let cut: String = joined.chars().take(MAX_REASON_CHARS).collect();
+        format!("{cut}…")
+    } else {
+        joined
+    }
+}
+
+/// A successful completion without text: report why (e.g. Gemini 2.5 stops
+/// with `finish_reason: "length"` when reasoning used the token budget, or
+/// a safety block) instead of a generic invalid response.
+fn empty_completion_error(body: &Value) -> AiProviderError {
+    let finish = body
+        .pointer("/choices/0/finish_reason")
+        .or_else(|| body.get("done_reason"))
+        .and_then(Value::as_str)
+        .map(sanitize_reason);
+    match finish {
+        Some(finish) if !finish.is_empty() => AiProviderError::Rejected {
+            status: 200,
+            reason: format!("the model returned no text (finish reason: {finish})"),
+        },
+        _ => AiProviderError::InvalidResponse,
     }
 }
 
@@ -778,6 +932,124 @@ fn map_credential_error(error: CredentialError) -> AiProviderError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn model_display_names_with_spaces_are_rejected_before_any_request() {
+        let mut config = config(ProviderKind::OpenAiCompatible);
+        config.model = "Gemini 2.5 Flash".to_owned();
+        assert!(
+            matches!(config.validate(), Err(AiProviderError::InvalidConfig(reason)) if reason.contains("spaces"))
+        );
+        config.model = "gemini-2.5-flash".to_owned();
+        assert_eq!(config.validate(), Ok(()));
+        config.model = "meta-llama/llama-3.3-70b-instruct:free".to_owned();
+        assert_eq!(config.validate(), Ok(()));
+    }
+
+    #[test]
+    fn gemini_style_failures_map_to_specific_errors() {
+        // Shapes observed from generativelanguage.googleapis.com (synthetic
+        // fake key; no real credential).
+        let bad_key = json!([{ "error": { "code": 400,
+            "message": "Please pass a valid API key", "status": "INVALID_ARGUMENT" } }]);
+        assert_eq!(
+            classify_failure(StatusCode::BAD_REQUEST, None, &bad_key),
+            AiProviderError::Unauthorized
+        );
+        let missing_model = json!({ "error": { "code": 404,
+            "message": "models/gemini-9 is not found for API version v1beta", "status": "NOT_FOUND" } });
+        assert_eq!(
+            classify_failure(StatusCode::NOT_FOUND, None, &missing_model),
+            AiProviderError::Rejected {
+                status: 404,
+                reason: "models/gemini-9 is not found for API version v1beta".to_owned(),
+            }
+        );
+        assert_eq!(
+            classify_failure(StatusCode::BAD_REQUEST, None, &Value::Null),
+            AiProviderError::Rejected { status: 400, reason: "Bad Request".to_owned() }
+        );
+        assert_eq!(
+            classify_failure(StatusCode::TOO_MANY_REQUESTS, Some(7), &json!({})),
+            AiProviderError::RateLimited { retry_after_seconds: Some(7) }
+        );
+        // OpenAI with no credit on the account (synthetic body).
+        let no_credit = json!({ "error": { "message": "You exceeded your current quota, please check your plan and billing details.",
+            "type": "insufficient_quota", "code": "insufficient_quota" } });
+        assert_eq!(
+            classify_failure(StatusCode::TOO_MANY_REQUESTS, Some(20), &no_credit),
+            AiProviderError::Rejected {
+                status: 429,
+                reason:
+                    "You exceeded your current quota, please check your plan and billing details."
+                        .to_owned(),
+            }
+        );
+        // Mistral (FastAPI) shapes, synthetic bodies.
+        assert_eq!(
+            classify_failure(
+                StatusCode::UNAUTHORIZED,
+                None,
+                &json!({ "detail": "Invalid API Key" })
+            ),
+            AiProviderError::Unauthorized
+        );
+        assert_eq!(
+            classify_failure(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                None,
+                &json!({ "detail": [{ "loc": ["body", "model"], "msg": "Invalid model: mistral-x" }] })
+            ),
+            AiProviderError::Rejected {
+                status: 422,
+                reason: "Invalid model: mistral-x".to_owned()
+            }
+        );
+        assert_eq!(
+            classify_failure(StatusCode::BAD_REQUEST, None, &json!({ "error": "plain text" })),
+            AiProviderError::Rejected { status: 400, reason: "plain text".to_owned() }
+        );
+    }
+
+    #[test]
+    fn plain_text_success_bodies_are_explained() {
+        assert_eq!(
+            non_json_error(200, b"OK"),
+            AiProviderError::Rejected {
+                status: 200,
+                reason:
+                    "expected a JSON reply but got \"OK\"; check the endpoint URL and the API key"
+                        .to_owned(),
+            }
+        );
+        assert_eq!(non_json_error(200, b"  \n"), AiProviderError::InvalidResponse);
+    }
+
+    #[test]
+    fn provider_reasons_are_sanitized_redacted_and_capped() {
+        let reason = sanitize_reason(
+            "bad\nkey AIzaSyFAKEFAKEFAKEFAKEFAKEFAKEFAKEFAKE00, sk-fake123 and \
+             abcdefghijklmnopqrstuvwxyz0123456789 end",
+        );
+        assert_eq!(reason, "bad key [redacted] [redacted] and [redacted] end");
+        let long = sanitize_reason(&"word ".repeat(100));
+        assert_eq!(long.chars().count(), MAX_REASON_CHARS + 1);
+        assert!(long.ends_with('…'));
+    }
+
+    #[test]
+    fn empty_completion_reports_the_finish_reason() {
+        let body =
+            json!({ "choices": [{ "message": { "content": null }, "finish_reason": "length" }] });
+        assert_eq!(
+            empty_completion_error(&body),
+            AiProviderError::Rejected {
+                status: 200,
+                reason: "the model returned no text (finish reason: length)".to_owned(),
+            }
+        );
+        assert_eq!(empty_completion_error(&json!({})), AiProviderError::InvalidResponse);
+    }
     use wall_e_platform::MockCredentialStore;
 
     fn config(provider: ProviderKind) -> AiProviderConfig {

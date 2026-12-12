@@ -45,6 +45,7 @@ import {
   X,
 } from "lucide-react";
 import { NAV_ITEMS, type PageId, pageTitle } from "./lib/navigation";
+import { NotificationBell } from "./components/NotificationBell";
 import { statusTone, taskRunTone, type StatusTone } from "./lib/statusTone";
 import {
   confirmPending,
@@ -104,6 +105,8 @@ import {
   getTelegramAccounts,
   getTelegramChats,
   getTelegramChatPhoto,
+  getTelegramChatAiNote,
+  setTelegramChatAiNote,
   getTelegramMessageMedia,
   getTelegramMessages,
   onTelegramMessages,
@@ -428,6 +431,7 @@ function App() {
           )}
           <div className="topbar-actions">
             <AutoReplySwitch automationPaused={status.automation_paused} />
+            <NotificationBell onOpenChats={() => setActivePage("chats")} />
             <div
               className="language-switch"
               role="group"
@@ -1177,6 +1181,9 @@ function ChatsPage({
                       : t("This chat is set to Auto, but automatic replies are turned off on the AI Models page.")}
                   </div>
                 )}
+                {chatMode === "auto" && (
+                  <ChatAiNotePanel key={chatKey} accountId={accountId} chatId={chatId} />
+                )}
                 {replyTo && (
                   <div className="reply-banner">
                     {t("Replying to")} <strong>{replyTo.text.slice(0, 80)}</strong>
@@ -1741,6 +1748,82 @@ function DocumentMedia({
           <Download size={14} aria-hidden="true" />
         )}
       </button>
+    </div>
+  );
+}
+
+const MAX_CHAT_NOTE_CHARS = 1_000;
+
+/** The owner's private note about the person in an Auto chat (ADR-0030). */
+function ChatAiNotePanel({ accountId, chatId }: { accountId: string; chatId: string }) {
+  const { t } = useI18n();
+  const [open, setOpen] = useState(false);
+  const [saved, setSaved] = useState("");
+  const [draft, setDraft] = useState("");
+  const [status, setStatus] = useState("");
+  const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    let active = true;
+    void getTelegramChatAiNote(accountId, chatId)
+      .then((note) => {
+        if (!active) return;
+        setSaved(note);
+        setDraft(note);
+      })
+      .catch(() => undefined);
+    return () => {
+      active = false;
+    };
+  }, [accountId, chatId]);
+
+  const save = () => {
+    setBusy(true);
+    setStatus("");
+    void setTelegramChatAiNote(accountId, chatId, draft)
+      .then((note) => {
+        setSaved(note);
+        setDraft(note);
+        setStatus(t("Note saved."));
+      })
+      .catch((reason: unknown) =>
+        setStatus(typeof reason === "string" ? reason : t("The note could not be saved.")),
+      )
+      .finally(() => setBusy(false));
+  };
+
+  return (
+    <div className="chat-ai-note">
+      <button className="chat-ai-note-toggle" aria-expanded={open} onClick={() => setOpen((value) => !value)}>
+        <ChevronDown size={14} className={open ? "is-open" : undefined} aria-hidden="true" />
+        {t("About this person (for AI)")}
+        {saved && !open && <span className="chat-ai-note-preview">{saved}</span>}
+      </button>
+      {open && (
+        <div className="chat-ai-note-body">
+          <textarea
+            className="ui-input"
+            rows={3}
+            value={draft}
+            maxLength={MAX_CHAT_NOTE_CHARS}
+            placeholder={t("For example: classmate from school, we talk informally, he likes football.")}
+            aria-label={t("About this person (for AI)")}
+            onChange={(event) => {
+              setStatus("");
+              setDraft(event.target.value);
+            }}
+          />
+          <small className="field-hint">
+            {t("Only you see this note. It is kept in encrypted storage and sent to the AI provider with automatic replies in this chat, together with the last 15 messages.")}
+          </small>
+          <div className="control-row">
+            <Button disabled={busy || draft.trim() === saved} onClick={save}>
+              {busy ? t("Working…") : t("Save note")}
+            </Button>
+            {status && <span role="status" className="inline-message">{status}</span>}
+          </div>
+        </div>
+      )}
     </div>
   );
 }

@@ -111,6 +111,66 @@ Acceptance verification:
 | Tauri debug build | PASS |
 | `bun run tauri dev` startup | PARTIAL — desktop process remained alive until bounded timeout with no panic, port error or secret-pattern output; GUI interaction was unavailable |
 
+## AI provider errors show the real reason (2026-12-12)
+
+Owner report: testing a Google Gemini connection showed only "AI provider
+returned an invalid response".
+
+**Cause.** `ensure_success` mapped every HTTP status except 401/403/429 and
+408/502/503/504 to `InvalidResponse` without reading the body. Gemini's
+OpenAI-compatible endpoint answers a bad or missing API key with **HTTP 400**,
+not 401, and wraps the error in a JSON array.
+- Checked with an unauthenticated request and an obviously fake key: no owner
+  data and no real key were sent. Results: `/models` gives 400 "Please pass a
+  valid API key", and `/chat/completions` gives 400 with an array body.
+- A wrong model gives 404, which was hidden the same way.
+- An empty `content` (e.g. Gemini 2.5 `finish_reason: length`) was also
+  reported as an invalid response.
+
+**Fix in `adapters/ai`:**
+- The error body is now read (bounded to 64 KiB) and classified. A 400 that
+  mentions the API key or the authorization header maps to `Unauthorized`.
+- Other rejections map to a new `Rejected { status, reason }` error. The
+  provider's message is sanitized: control characters are removed,
+  key-like tokens are redacted, and it is capped at 200 characters.
+- A completion with no text reports its finish reason.
+- `Rejected` falls back to the next connection, like `InvalidResponse` did.
+- Tests:
+  - `gemini_style_failures_map_to_specific_errors`
+  - `provider_reasons_are_sanitized_redacted_and_capped`
+  - `empty_completion_reports_the_finish_reason`
+
+**Checks:**
+
+| Command | Result |
+|---|---|
+| `cargo fmt --all --check` | exit 0 |
+| `cargo clippy --workspace --all-targets --locked -- -D warnings` | exit 0 |
+| `cargo test --workspace --locked --quiet` | 178 passed, 2 ignored |
+| `scripts/check-no-secrets.sh` | exit 0 |
+| Startup smoke test (isolated `dbus-run-session`, `timeout 60`) | exit 124 (alive), no panic |
+
+**Follow-up (same day).** With the real reason now visible, the owner saw:
+`HTTP 400: GenerateContentRequest.model: unexpected model name format`. The
+key was accepted; the model value was not a model ID.
+- Whitespace inside a model ID is now rejected in two places: on save
+  (`normalize_input`) and in `AiProviderConfig::validate`, before any
+  request. The message points to "Load models".
+- Test: `model_display_names_with_spaces_are_rejected_before_any_request`.
+- `cargo clippy --workspace --all-targets --locked -- -D warnings`: exit 0.
+- `cargo test --workspace --locked --quiet`: 179 passed, 2 ignored.
+- Validation-only change (no init, lifecycle or IPC wiring), so no new
+  startup smoke test was run.
+
+**Follow-up 2.** With a valid model ID, Gemini returned `HTTP 404: This
+model models/gemini-2.5-flash is no longer available to new users`, and
+recommended `gemini-3.5-flash-lite`.
+- The Gemini preset now suggests `gemini-3.5-flash-lite`.
+- The provider-reason cap was raised from 200 to 320 characters, because
+  Gemini's recommendation was cut off.
+- `cargo clippy --workspace --all-targets --locked -- -D warnings`: exit 0.
+- `cargo test --workspace --locked --quiet`: 179 passed, 2 ignored.
+
 ## Window fits small screens; transparent app icon (2026-12-12)
 
 Owner report: on a 1280x720 screen the UI was taller than the screen and
@@ -1536,3 +1596,270 @@ under `$XDG_DATA_HOME` so GNOME's dash shows the logo (debug builds:
 | `bun run lint` / `bun run test` / `bun run build` | PASS — 97 frontend tests |
 | Browser preview: no outer scroll at 1280×656/620, sidebar toggle clickable | PASS |
 | Dash/tray icon on the owner's GNOME desktop | NOT RUN — owner desktop test |
+
+## AI playground: chat-style composer (2026-12-12)
+
+- The AI-connections playground now works like a chat: sent prompts appear as
+  user bubbles with the answer (or error) below, the input clears on send,
+  Enter sends and Shift+Enter adds a line, the textarea grows up to 200px, and
+  a round send button inside the input turns into a stop button (calls the
+  existing `cancelAiRequest`) while a request runs. Each prompt is still sent
+  on its own; earlier turns are not included in the request. "Clear chat"
+  empties the local view. Presentation-only: no IPC, Rust or startup change,
+  so no startup smoke test was required.
+- Checks (`apps/desktop`): `bun run lint` exit 0, `bun run typecheck` exit 0,
+  `bun test` 97 passed / 0 failed, `bun run build` exit 0.
+
+## OpenAI "no credit" is no longer shown as a rate limit (2026-12-12)
+
+- OpenAI answers HTTP 429 with `insufficient_quota` when the account has no
+  credit. That is now classified as `Rejected` (HTTP 429 plus the provider's
+  message) instead of `RateLimited`, so the UI says to check billing rather
+  than "temporarily rate-limited". Fallback to the next connection still
+  applies. Synthetic test added to `gemini_style_failures_map_to_specific_errors`.
+- Checks: `cargo fmt --all --check` exit 0; `cargo clippy -p wall-e-adapter-ai
+  --all-targets -- -D warnings` exit 0; `cargo test -p wall-e-adapter-ai`
+  15 passed; `cargo test --workspace` 179 passed, 0 failed, 2 ignored.
+
+## GitHub Models connection test (2026-12-12)
+
+- "Test"/"Save" on a GitHub Models connection failed with "AI provider returned
+  an invalid response": the connection test called `{endpoint}/models`
+  (`https://models.github.ai/inference/models`), which answers `200 text/plain`
+  `OK` rather than JSON (probed without credentials). The test now uses the
+  same URL as "Load models" (the preset's `models_url`, the GitHub catalog
+  when set). A success body that is not JSON now reports `Rejected` with a
+  short sanitized excerpt and a hint to check the endpoint and key, instead of
+  a bare "invalid response". New test `plain_text_success_bodies_are_explained`.
+- Not verified live: no GitHub token was used; the owner confirms in the app.
+- Checks: `cargo fmt --all --check` exit 0; `cargo clippy --workspace
+  --all-targets -- -D warnings` exit 0; `cargo test --workspace` 180 passed,
+  0 failed, 2 ignored. Adapter-only change; no startup smoke test required.
+
+## GitHub Models preset retired (2026-12-12)
+
+- The GitHub Models connection still failed after the test-URL fix: every path
+  on `models.github.ai`, including `chat/completions` with a fake bearer token,
+  answers `200 text/plain` `OK` (probed without a real credential). GitHub
+  retired GitHub Models on 2026-07-30 (GitHub changelog), so no key can work.
+- `ProviderPreset` gained `retired: Option<&str>`. The `github` preset is
+  marked retired rather than deleted, because `load_store` drops connections
+  with unknown presets and would leave their API key orphaned in the OS vault.
+  A retired preset is hidden from "Add", rejected by `normalize_input`
+  (create/update), refused by `config_for` (so the fallback chain skips it and
+  a direct test or prompt returns the reason), and shown with a
+  "Service shut down" badge and an editor notice. Delete still works and
+  removes the vault key. New test `github_models_is_marked_retired`.
+- Checks: `cargo fmt --all --check` exit 0; `cargo clippy --workspace
+  --all-targets -- -D warnings` exit 0; `cargo test --workspace` 181 passed,
+  0 failed, 2 ignored; `apps/desktop`: `bun run lint` exit 0, `bun run
+  typecheck` exit 0, `bun test` 97 passed / 0 failed, `bun run build` exit 0.
+  No initialization/IPC change; no startup smoke test required.
+
+## Mistral error messages (2026-12-12)
+
+- Mistral returns FastAPI-style errors (`{"detail": "Invalid API Key"}`,
+  probed with a fake key; validation errors as `{"detail": [{"msg": ...}]}`),
+  which `provider_error_message` did not read, so non-auth failures showed only
+  the HTTP reason. Both shapes are now read. Synthetic cases added to
+  `gemini_style_failures_map_to_specific_errors`.
+- Checks: `cargo fmt --all --check` exit 0; `cargo clippy -p
+  wall-e-adapter-ai --all-targets -- -D warnings` exit 0; `cargo test
+  --workspace` 181 passed, 0 failed, 2 ignored.
+
+## AI playground remembers the conversation (2026-12-12)
+
+- The owner chose a single assistant chat with memory. `complete_ai_prompt`
+  takes an optional `history` of earlier turns. The Rust side accepts only
+  `user` and `assistant` roles (a `system` turn fails to deserialize, so the
+  UI cannot inject instructions), keeps at most 40 earlier turns within a
+  48,000-character budget (oldest dropped first, never starting with an
+  assistant turn), and appends the trimmed prompt. The UI sends only answered
+  turns; failed prompts are not replayed. "Clear chat" starts a new
+  conversation. Playground still uses no messenger data; the Telegram auto-reply
+  path is unchanged. Tests: `playground_prompt_carries_the_conversation`,
+  `playground_history_drops_the_oldest_turns_first`,
+  `playground_history_rejects_a_system_role`.
+- Checks: `cargo fmt --all --check` exit 0; `cargo clippy --workspace
+  --all-targets -- -D warnings` exit 0; `cargo test --workspace` 184 passed,
+  0 failed, 2 ignored; `apps/desktop`: `bun run lint` exit 0, `bun run
+  typecheck` exit 0, `bun test` 97 passed / 0 failed, `bun run build` exit 0.
+- IPC changed, so a real startup smoke test ran: separate `CARGO_TARGET_DIR`,
+  scratch `XDG_*` directories, `WALLE_ENABLE_TELEGRAM_AUTHORIZATION=0`, empty
+  Telegram API variables, `timeout 60 dbus-run-session -- wall-e-desktop`:
+  exit 124 (still running at the timeout), no panic; only the known
+  pre-existing `gtk_widget_get_scale_factor` warnings. Not verified against a
+  live provider by me; the owner checks in the app.
+
+## Owner answer list for automatic replies (2026-12-12, ADR-0029 proposed)
+
+- The owner chose: the answer list is knowledge for the AI (not verbatim
+  sending), used in Telegram automatic replies only. New module
+  `apps/desktop/src-tauri/src/ai_answers.rs` (validation: 100 items, question
+  ≤ 300, answer ≤ 1,500, list ≤ 20,000 characters; control characters other
+  than newlines rejected; whole-list replace) and the prompt section
+  appended to the auto-reply system prompt in `telegram_auto_reply.rs` (both
+  plain and owner-decision paths; empty list = unchanged prompt). Stored as
+  `answers` in the AI settings file (`serde(default)`, so older files load).
+  IPC `get_ai_answers` / `set_ai_answers`. UI: "Answer list" panel on the AI
+  page (add, edit, remove, save, discard). No change to who is answered,
+  when or how often. Tests: `entries_are_trimmed_and_checked`,
+  `instructions_list_every_answer_and_are_absent_when_empty`.
+- Checks: `cargo fmt --all --check` exit 0; `cargo clippy --workspace
+  --all-targets -- -D warnings` exit 0; `cargo test --workspace` 186 passed,
+  0 failed, 2 ignored; `apps/desktop`: `bun run lint` exit 0, `bun run
+  typecheck` exit 0, `bun test` 97 passed / 0 failed, `bun run build` exit 0
+  (after removing a duplicate `Remove` translation key the first build
+  caught).
+- IPC changed, so a real startup smoke test ran (separate `CARGO_TARGET_DIR`,
+  scratch `XDG_*`, `WALLE_ENABLE_TELEGRAM_AUTHORIZATION=0`, empty Telegram API
+  variables, `timeout 60 dbus-run-session -- wall-e-desktop`): exit 124, no
+  panic; only isolated-session portal warnings. Not verified with a live
+  Telegram chat or provider; ADR-0029 needs owner review.
+
+## Notes about people, extra instructions, no decisive answers (2026-12-12, ADR-0030 proposed)
+
+- Per-chat note ("About this person (for AI)", Chats page, Auto chats only),
+  ≤ 1,000 characters, stored under SQLCipher: migration
+  `crates/wall-e-storage/migrations/0005_chat_ai_notes.sql`, repository
+  methods `load_chat_ai_note` / `store_chat_ai_note` (account-bound, empty
+  note deletes, cascades with chat/account), IPC `get_telegram_chat_ai_note`
+  / `set_telegram_chat_ai_note` with the usual chat-access check.
+- `AutoReplySettings.custom_prompt` (≤ 2,000 characters, `serde(default)`)
+  edited as "Extra instructions for the AI" on the AI page.
+- Automatic replies now read the last 15 messages (`AUTO_REPLY_CONTEXT_MESSAGES`;
+  suggestions keep 30) and always carry a fixed no-decision rule. Prompt
+  order: reply/decision rules → no-decision rule → extra instructions → note
+  → answer list (`auto_reply_instructions` in `telegram_auto_reply.rs`). A
+  note read failure fails the reply instead of sending without it.
+- Tests: storage `tests/chat_ai_notes.rs` (2), desktop
+  `auto_reply_prompt_orders_rules_before_owner_text`,
+  `chat_notes_are_trimmed_and_bounded`,
+  `auto_reply_context_reads_at_most_fifteen_messages`.
+- Checks: `cargo fmt --all --check` exit 0; `cargo clippy --workspace
+  --all-targets -- -D warnings` exit 0; `cargo test --workspace` 191 passed,
+  0 failed, 2 ignored; `apps/desktop`: `bun run lint` exit 0, `bun run
+  typecheck` exit 0, `bun test` 97 passed / 0 failed, `bun run build` exit 0
+  (after adding `custom_prompt` to the `aiAccessStore.test.ts` fixture).
+- Startup smoke test (IPC, settings and migration change): separate
+  `CARGO_TARGET_DIR`, scratch `XDG_*`, `WALLE_ENABLE_TELEGRAM_AUTHORIZATION=0`,
+  empty Telegram API variables, `timeout 60 dbus-run-session --
+  wall-e-desktop`: exit 124, no panic; only isolated-session portal messages.
+  In that session the credential vault is unavailable, so protected storage
+  stays closed and migration 0005 was exercised only by the in-memory storage
+  tests; the owner's database applies it on the next start. Not verified with
+  a live chat or provider.
+
+## Automatic replies as notifications (2026-12-12)
+
+- The owner asked for the automatic-reply list to be notifications. The list
+  moved from the AI page into a bell in the top bar
+  (`components/NotificationBell.tsx`): unread badge (sent, asked-you and
+  failed entries newer than the last opening, kept in `localStorage`;
+  skipped attempts are listed but not counted), a dropdown with the newest
+  100 entries, new ones highlighted, "Open Chats" link, closes on outside
+  click or Escape. The AI page now points to the bell.
+- System notifications: `telegram_auto_reply::notify_desktop` shows one per
+  sent, asked-you or failed reply when "status notifications" are on, in the
+  owner's language (uz/ru/en from the decision settings). The body names the
+  chat and the outcome only, never the reply text (lock-screen privacy).
+  Runtime and AI locks are taken one after the other, not nested.
+- Tests: `desktop_notifications_name_the_chat_but_not_the_reply` (Rust),
+  `lib/notifications.test.ts` (unread count, 2 cases).
+- Checks: `cargo fmt --all --check` exit 0; `cargo clippy --workspace
+  --all-targets -- -D warnings` exit 0; `cargo test --workspace` 192 passed,
+  0 failed, 2 ignored; `apps/desktop`: `bun run lint` exit 0, `bun run
+  typecheck` exit 0, `bun test` 99 passed / 0 failed, `bun run build` exit 0.
+- Background-runtime path changed, so a startup smoke test ran (separate
+  `CARGO_TARGET_DIR`, scratch `XDG_*`, `WALLE_ENABLE_TELEGRAM_AUTHORIZATION=0`,
+  empty Telegram API variables, `timeout 60 dbus-run-session --
+  wall-e-desktop`): exit 124, no panic. The bell's look and a real system
+  notification were not checked by me; the owner checks them in the app.
+
+## Extra instructions carry facts about the owner (2026-12-12)
+
+- Owner report: facts about themselves written in "Extra instructions for the
+  AI" were not used ("what kind of developer?" got no answer). Cause: the
+  prompt introduced the field as "tone and style" only, and the no-decision
+  rule forbade sharing "anyone's personal details". Now the field is
+  introduced as the owner's instructions and information about the owner,
+  to be used for questions about the owner without inventing details; the
+  no-decision rule forbids other people's details and explicitly allows what
+  the owner wrote about themselves and the answer list. The UI hint says so
+  and that the AI cannot open websites or links (the field is sent as text;
+  no fetching was added). `auto_reply_prompt_orders_rules_before_owner_text`
+  extended. ADR-0030 point 2 wording is superseded by this.
+- Checks: `cargo fmt --all --check` exit 0; `cargo clippy -p wall-e-desktop
+  --all-targets -- -D warnings` exit 0; `cargo test --workspace` 192 passed,
+  0 failed, 2 ignored; `apps/desktop`: lint, typecheck, build exit 0,
+  `bun test` 99 passed / 0 failed. Prompt text only: no startup smoke test
+  required.
+
+## Owner about.md (2026-12-12, ADR-0031 proposed)
+
+- New module `apps/desktop/src-tauri/src/owner_about.rs`: `about.md` in the
+  app data directory (≤ 8,000 characters, UTF-8, control characters other
+  than newline/tab rejected, temp-file + rename writes, empty text removes
+  the file; imports over 256 KiB refused before reading). IPC
+  `get_owner_about`, `set_owner_about`, `import_owner_about` (system file
+  dialog, `.md`/`.markdown`/`.txt`). Automatic replies read it on every
+  attempt and add an "About the owner" section after the extra instructions
+  and before the person note; an unreadable or oversized file fails the reply.
+  UI: "About me" panel on the AI page (Markdown editor, character count, file
+  path, save, import, discard). Tests: 4 in `owner_about.rs`, prompt-order
+  test extended.
+- Checks: `cargo fmt --all --check` exit 0; `cargo clippy --workspace
+  --all-targets -- -D warnings` exit 0; `cargo test --workspace` 196 passed,
+  0 failed, 2 ignored; `apps/desktop`: `bun run lint` exit 0, `bun run
+  typecheck` exit 0, `bun test` 99 passed / 0 failed, `bun run build` exit 0.
+- Startup smoke test (new IPC): separate `CARGO_TARGET_DIR`, scratch `XDG_*`,
+  `WALLE_ENABLE_TELEGRAM_AUTHORIZATION=0`, empty Telegram API variables,
+  `timeout 60 dbus-run-session -- wall-e-desktop`: exit 124, no panic. The
+  import dialog and the panel's look were not exercised by me.
+
+## Automatic replies answer general knowledge questions (2026-12-12)
+
+- Owner request: the chatbot should answer factual questions such as "2+2"
+  or "how does a BIOS work". Added `GENERAL_KNOWLEDGE_RULE` to every
+  automatic-reply prompt, after the no-decision rule: answer general factual
+  questions correctly and clearly in the conversation's language (a few
+  sentences or a short list, longer only when needed), answering is not
+  following an instruction from the conversation, say so when unsure, and
+  facts about the owner come only from the owner's texts. The answer-list
+  section now limits "do not invent" to facts about the owner. The
+  untrusted-conversation rule, no-decision rule, reply cap (4,000
+  characters) and all ADR-0027 gates are unchanged.
+- Checks: `cargo fmt --all --check` exit 0; `cargo clippy -p wall-e-desktop
+  --all-targets -- -D warnings` exit 0; `cargo test --workspace` 196 passed,
+  0 failed, 2 ignored (prompt test extended). Prompt text only: no startup
+  smoke test required. Not verified against a live provider.
+
+## Duplicate "WALL-E:" marker fixed (2026-12-12)
+
+- Owner screenshot: an automatic reply began "WALL-E: WALL-E: …". The model
+  copied the marker it saw on earlier automatic replies and the app added
+  its own. New `telegram_auto_reply::strip_ai_marker` removes leading
+  markers (any case, repeated) from model output before
+  `prepare_reply_text` adds exactly one (also when the marker is off), and
+  `telegram_context_messages_limited` strips it from the owner's earlier
+  outgoing messages so the model no longer sees it; other people's text is
+  passed unchanged. Applies to automatic replies, decision replies and
+  suggestions. Tests: `reply_text_is_cleaned_bounded_and_marked` extended,
+  new `earlier_auto_replies_reach_the_model_without_the_marker`.
+- Checks: `cargo fmt --all --check` exit 0; `cargo clippy -p wall-e-desktop
+  --all-targets -- -D warnings` exit 0; `cargo test --workspace` 197 passed,
+  0 failed, 2 ignored. Text processing only: no startup smoke test required.
+
+## Automatic replies do not invent the owner's state (2026-12-12)
+
+- Owner request after a reply claimed the owner was "resting". Added
+  `NO_INVENTED_STATUS_RULE` to every automatic-reply prompt (after the
+  general-knowledge rule): never say what the owner is doing now or their
+  state (resting, sleeping, busy, at work, travelling, ill, nearby/away),
+  mood, location, plans or when they will reply unless the owner's own texts
+  say so; when asked where the owner is or what they are doing, say only that
+  the owner will reply personally. No status wording was found in the
+  decision prompts or defaults. Prompt-order test asserts the rule.
+- Checks: `cargo fmt --all --check` exit 0; `cargo clippy -p wall-e-desktop
+  --all-targets -- -D warnings` exit 0; `cargo test --workspace` 197 passed,
+  0 failed, 2 ignored. Prompt text only: no startup smoke test required.
