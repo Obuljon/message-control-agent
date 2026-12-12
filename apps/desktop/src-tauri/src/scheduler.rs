@@ -47,21 +47,27 @@ impl TaskActionExecutor for DesktopTaskExecutor {
                     .map_err(|_| TaskExecutionError::Failed)
             }
             TaskAction::AiPrompt { prompt } => {
-                let (engine, config, active) = {
+                let (engine, configs, active) = {
                     let runtime = self.ai.lock().map_err(|_| TaskExecutionError::Failed)?;
-                    let config = runtime
-                        .config(&runtime.settings)
-                        .map_err(|_| TaskExecutionError::Failed)?;
+                    let configs: Vec<_> =
+                        runtime.fallback_chain().into_iter().map(|(_, config)| config).collect();
+                    if configs.is_empty() {
+                        return Err(TaskExecutionError::Failed);
+                    }
                     (
                         runtime.engine.clone(),
-                        config,
+                        configs,
                         runtime.begin_request().map_err(|_| TaskExecutionError::Failed)?,
                     )
                 };
+                let messages = [wall_e_adapter_ai::AiMessage::new(
+                    wall_e_adapter_ai::AiRole::User,
+                    prompt.as_str(),
+                )];
                 let result = tokio::select! {
                     _ = cancellation.cancelled() => Err(wall_e_adapter_ai::AiProviderError::Cancelled),
                     _ = active.cancelled() => Err(wall_e_adapter_ai::AiProviderError::Cancelled),
-                    result = engine.complete(&config, prompt, &active) => result,
+                    result = engine.complete_with_fallback(&configs, &messages, &active) => result,
                 };
                 if let Ok(runtime) = self.ai.lock() {
                     runtime.finish_request();

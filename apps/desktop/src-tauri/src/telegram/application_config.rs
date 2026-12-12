@@ -1,3 +1,8 @@
+#[cfg(not(test))]
+use std::env;
+#[cfg(debug_assertions)]
+use std::path::PathBuf;
+
 use wall_e_core::SecretValue;
 
 #[derive(Clone)]
@@ -16,11 +21,11 @@ pub(crate) enum TelegramApplicationConfigError {
 }
 
 impl TelegramApplicationConfig {
-    /// Loads application-owned values provisioned at build time.
+    /// Loads application-owned values from the development environment.
     ///
-    /// These values are intentionally not user configuration. Release builds
-    /// may embed them in the binary, so distribution documentation must never
-    /// describe them as confidential from an end user.
+    /// In debug builds the repository-root `.env` is loaded to match the
+    /// development startup contract. Release builds never load a local `.env`.
+    /// Values are kept inside Rust and are never returned through IPC.
     pub(crate) fn load() -> Result<Self, TelegramApplicationConfigError> {
         #[cfg(test)]
         {
@@ -29,11 +34,14 @@ impl TelegramApplicationConfig {
 
         #[cfg(not(test))]
         {
-            let api_id = option_env!("WALLE_TELEGRAM_API_ID")
-                .ok_or(TelegramApplicationConfigError::MissingApiId)?;
-            let api_hash = option_env!("WALLE_TELEGRAM_API_HASH")
-                .ok_or(TelegramApplicationConfigError::MissingApiHash)?;
-            Self::from_values(api_id, api_hash)
+            load_local_development_env();
+            let api_id = env::var("WALLE_TELEGRAM_API_ID")
+                .or_else(|_| env::var("TG_API_ID"))
+                .map_err(|_| TelegramApplicationConfigError::MissingApiId)?;
+            let api_hash = env::var("WALLE_TELEGRAM_API_HASH")
+                .or_else(|_| env::var("TG_API_HASH"))
+                .map_err(|_| TelegramApplicationConfigError::MissingApiHash)?;
+            Self::from_values(&api_id, &api_hash)
         }
     }
 
@@ -55,5 +63,16 @@ impl TelegramApplicationConfig {
         let api_hash = SecretValue::new(api_hash.to_owned())
             .map_err(|_| TelegramApplicationConfigError::InvalidApiHash)?;
         Ok(Self { api_id, api_hash })
+    }
+}
+
+/// Loads only the local development environment. Existing process variables
+/// remain authoritative, and failures are intentionally ignored so missing
+/// configuration continues to fail closed through the typed config loader.
+pub(crate) fn load_local_development_env() {
+    #[cfg(debug_assertions)]
+    {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../.env");
+        let _ = dotenvy::from_path(path);
     }
 }

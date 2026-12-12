@@ -27,8 +27,8 @@ mod native;
 
 #[cfg(feature = "native-tdlib")]
 pub use native::{
-    NativeClientVerification, NativeTdJsonTransport, NativeTdJsonTransportConfig,
-    NativeTransportError,
+    NativeClientVerification, NativeInitializationDiagnostics, NativeTdJsonTransport,
+    NativeTdJsonTransportConfig, NativeTransportError,
 };
 
 const MAX_TELEGRAM_TEXT_CHARS: usize = 4_096;
@@ -55,6 +55,20 @@ pub enum TelegramAuthState {
     Failed,
 }
 
+/// Connection state reported by TDLib's `updateConnectionState` updates.
+/// TDLib remains responsible for the actual network connection and retry
+/// policy; WALL-E only observes this state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TelegramConnectionState {
+    Disconnected,
+    WaitingForNetwork,
+    ConnectingToProxy,
+    Connecting,
+    Updating,
+    Ready,
+}
+
 impl TelegramAuthState {
     pub fn requires_user_input(self) -> bool {
         matches!(
@@ -78,12 +92,25 @@ impl TelegramAuthState {
 pub struct TelegramAuthorizationSnapshot {
     pub state: TelegramAuthState,
     pub qr_link: Option<String>,
+    pub connection_state: TelegramConnectionState,
 }
 
 impl TelegramAuthorizationSnapshot {
     pub fn new(state: TelegramAuthState) -> Self {
-        Self { state, qr_link: None }
+        Self { state, qr_link: None, connection_state: TelegramConnectionState::Disconnected }
     }
+}
+
+/// Minimal normalized identity returned by TDLib `getMe`. This model is
+/// intentionally separate from TDLib JSON and contains no session material.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TelegramAccountInfo {
+    pub user_id: RemoteId,
+    pub first_name: String,
+    pub last_name: Option<String>,
+    pub username: Option<String>,
+    pub phone_number: Option<String>,
+    pub is_premium: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -106,7 +133,23 @@ pub struct TelegramChat {
     pub title: DisplayName,
     pub kind: ChatKind,
     pub unread_count: u32,
+    /// The chat's profile photo ("cover"), when it has one.
+    pub photo: Option<TelegramChatPhoto>,
 }
+
+/// A chat profile photo. Only the small (160px) version is ever downloaded.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct TelegramChatPhoto {
+    /// Session-scoped TDLib file ID of the small photo. Never sent to the UI.
+    #[serde(skip)]
+    pub small_file_id: i64,
+    /// Stable remote identifier of the photo; changes when the photo changes.
+    pub unique_id: Option<String>,
+    pub minithumbnail: Option<TelegramMinithumbnail>,
+}
+
+/// Upper bound for a downloaded small chat photo (normally a few KiB).
+pub const MAX_CHAT_PHOTO_BYTES: u64 = 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -114,7 +157,50 @@ pub enum TelegramMessageKind {
     Text,
     Photo,
     Document,
+    Voice,
+    Audio,
+    Video,
+    VideoNote,
+    Animation,
+    Sticker,
     Unsupported,
+}
+
+/// A TDLib file reference. Only the opaque, session-scoped file ID and sizes
+/// are carried; local paths stay inside the transport.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct TelegramMediaFile {
+    pub file_id: i64,
+    pub size_bytes: Option<u64>,
+}
+
+/// TDLib's inline thumbnail: a tiny JPEG (about 40px) delivered with the
+/// message itself, so it needs no file download.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct TelegramMinithumbnail {
+    pub width: u32,
+    pub height: u32,
+    pub jpeg_base64: String,
+}
+
+/// Typed, untrusted media metadata. Every field is optional: a malformed or
+/// unexpected media payload degrades to a labeled placeholder and never fails
+/// the message or its history page.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct TelegramMedia {
+    pub file: Option<TelegramMediaFile>,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    pub duration_seconds: Option<u32>,
+    pub mime_type: Option<String>,
+    pub title: Option<String>,
+    pub performer: Option<String>,
+    pub minithumbnail: Option<TelegramMinithumbnail>,
+    /// Voice-note amplitude samples in 0..=31, decoded from TDLib's packed
+    /// 5-bit waveform.
+    pub waveform: Option<Vec<u8>>,
+    /// Whether `text` is the sender's caption rather than a placeholder.
+    pub has_caption: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -127,7 +213,195 @@ pub struct TelegramMessage {
     pub outgoing: bool,
     pub kind: TelegramMessageKind,
     pub media_name: Option<String>,
+    pub media: Option<TelegramMedia>,
     pub reply_to_message_id: Option<RemoteId>,
+}
+
+/// A person the owner is notified at: their own Saved Messages, a username or
+/// a numeric user ID.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TelegramNotifyTarget {
+    SavedMessages,
+    Username(String),
+    UserId(i64),
+}
+
+impl TelegramNotifyTarget {
+    /// Parses `me` (Saved Messages), `@username` or a positive user ID.
+    pub fn parse(value: &str) -> Result<Self, TelegramTransportError> {
+        let value = value.trim();
+        if value.eq_ignore_ascii_case("me") || value.eq_ignore_ascii_case("saved") {
+            return Ok(Self::SavedMessages);
+        }
+        if let Some(name) = value.strip_prefix('@') {
+            let valid = (5..=32).contains(&name.len())
+                && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+                && name.starts_with(|c: char| c.is_ascii_alphabetic());
+            return if valid {
+                Ok(Self::Username(name.to_owned()))
+            } else {
+                Err(TelegramTransportError::InvalidResponse)
+            };
+        }
+        match value.parse::<i64>() {
+            Ok(id) if id > 0 => Ok(Self::UserId(id)),
+            _ => Err(TelegramTransportError::InvalidResponse),
+        }
+    }
+}
+
+/// Upper bound for photos, voice notes and audio fetched for inline display.
+pub const MAX_INLINE_MEDIA_BYTES: u64 = 20 * 1024 * 1024;
+/// Upper bound for documents saved to a user-selected file.
+pub const MAX_DOCUMENT_BYTES: u64 = 50 * 1024 * 1024;
+
+/// How downloaded media may be used. Video kinds are not downloadable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TelegramMediaUse {
+    /// Photo, voice note or audio shown inside the chat.
+    Inline,
+    /// Document saved to a file the user chose.
+    Document,
+}
+
+/// A validated plan to download one message's file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TelegramMediaPlan {
+    pub kind: TelegramMessageKind,
+    pub file_id: i64,
+    pub max_bytes: u64,
+    pub declared_mime_type: Option<String>,
+    pub file_name: Option<String>,
+}
+
+/// Downloaded media bytes. The content is untrusted remote data and must never
+/// reach the AI provider engine, automation or outbound paths.
+#[derive(Clone, PartialEq, Eq)]
+pub struct TelegramMediaContent {
+    pub kind: TelegramMessageKind,
+    pub mime_type: String,
+    pub file_name: Option<String>,
+    pub bytes: Vec<u8>,
+}
+
+impl std::fmt::Debug for TelegramMediaContent {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("TelegramMediaContent")
+            .field("kind", &self.kind)
+            .field("mime_type", &self.mime_type)
+            .field("byte_len", &self.bytes.len())
+            .finish()
+    }
+}
+
+/// Decides whether a message's file may be downloaded for `usage`, and with
+/// which size limit. Only photos, voice notes and audio are inline media;
+/// only documents can be saved. Video, GIFs and stickers are refused.
+pub fn plan_media_download(
+    message: &TelegramMessage,
+    usage: TelegramMediaUse,
+) -> Result<TelegramMediaPlan, TelegramTransportError> {
+    let allowed = match usage {
+        TelegramMediaUse::Inline => matches!(
+            message.kind,
+            TelegramMessageKind::Photo | TelegramMessageKind::Voice | TelegramMessageKind::Audio
+        ),
+        TelegramMediaUse::Document => message.kind == TelegramMessageKind::Document,
+    };
+    if !allowed {
+        return Err(TelegramTransportError::MediaUnavailable);
+    }
+    let media = message.media.as_ref().ok_or(TelegramTransportError::MediaUnavailable)?;
+    let file = media.file.as_ref().ok_or(TelegramTransportError::MediaUnavailable)?;
+    let max_bytes = match usage {
+        TelegramMediaUse::Inline => MAX_INLINE_MEDIA_BYTES,
+        TelegramMediaUse::Document => MAX_DOCUMENT_BYTES,
+    };
+    if file.size_bytes.is_some_and(|size| size > max_bytes) {
+        return Err(TelegramTransportError::MediaTooLarge);
+    }
+    Ok(TelegramMediaPlan {
+        kind: message.kind,
+        file_id: file.file_id,
+        max_bytes,
+        declared_mime_type: media.mime_type.clone(),
+        file_name: message.media_name.clone(),
+    })
+}
+
+/// Downloads the planned file and assigns a content type. Photos must be a
+/// recognised image format and audio must declare an audio MIME type; any
+/// other payload is refused rather than handed to the webview.
+pub async fn download_planned_media<T: TelegramTransport + ?Sized>(
+    transport: &T,
+    account_id: &AccountId,
+    plan: &TelegramMediaPlan,
+) -> Result<TelegramMediaContent, TelegramTransportError> {
+    let bytes = transport.download_file(account_id, plan.file_id, plan.max_bytes).await?;
+    if bytes.is_empty() {
+        return Err(TelegramTransportError::MediaUnavailable);
+    }
+    if bytes.len() as u64 > plan.max_bytes {
+        return Err(TelegramTransportError::MediaTooLarge);
+    }
+    let mime_type = match plan.kind {
+        TelegramMessageKind::Photo => {
+            sniff_image_mime(&bytes).ok_or(TelegramTransportError::MediaUnavailable)?.to_owned()
+        }
+        TelegramMessageKind::Voice | TelegramMessageKind::Audio => {
+            audio_mime(plan.declared_mime_type.as_deref(), plan.kind)
+        }
+        _ => "application/octet-stream".to_owned(),
+    };
+    Ok(TelegramMediaContent {
+        kind: plan.kind,
+        mime_type,
+        file_name: plan.file_name.clone(),
+        bytes,
+    })
+}
+
+/// Downloads a chat's small profile photo. The bytes must be an image.
+pub async fn download_chat_photo<T: TelegramTransport + ?Sized>(
+    transport: &T,
+    account_id: &AccountId,
+    chat: &TelegramChat,
+) -> Result<TelegramMediaContent, TelegramTransportError> {
+    let photo = chat.photo.as_ref().ok_or(TelegramTransportError::MediaUnavailable)?;
+    let bytes =
+        transport.download_file(account_id, photo.small_file_id, MAX_CHAT_PHOTO_BYTES).await?;
+    if bytes.len() as u64 > MAX_CHAT_PHOTO_BYTES {
+        return Err(TelegramTransportError::MediaTooLarge);
+    }
+    let mime_type =
+        sniff_image_mime(&bytes).ok_or(TelegramTransportError::MediaUnavailable)?.to_owned();
+    Ok(TelegramMediaContent { kind: TelegramMessageKind::Photo, mime_type, file_name: None, bytes })
+}
+
+fn sniff_image_mime(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        Some("image/jpeg")
+    } else if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        Some("image/png")
+    } else if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        Some("image/webp")
+    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        Some("image/gif")
+    } else {
+        None
+    }
+}
+
+fn audio_mime(declared: Option<&str>, kind: TelegramMessageKind) -> String {
+    let declared = declared.map(str::trim).map(str::to_ascii_lowercase).filter(|value| {
+        value.len() <= 64
+            && value.starts_with("audio/")
+            && value.chars().all(|c| c.is_ascii_alphanumeric() || "/.+-".contains(c))
+    });
+    declared.unwrap_or_else(|| {
+        if kind == TelegramMessageKind::Voice { "audio/ogg" } else { "audio/mpeg" }.to_owned()
+    })
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -152,6 +426,18 @@ pub enum TelegramTransportError {
     Network,
     #[error("Telegram response was invalid")]
     InvalidResponse,
+    #[error("TDLib returned invalid JSON")]
+    InvalidJsonResponse,
+    #[error("TDLib response is missing its type")]
+    MissingResponseType,
+    #[error("TDLib authorization response is missing a required field")]
+    MissingAuthorizationField,
+    #[error("TDLib returned an unknown authorization state")]
+    UnknownAuthorizationState,
+    #[error("TDLib returned an unknown connection state")]
+    UnknownConnectionState,
+    #[error("TDLib returned an error response")]
+    TdlibErrorResponse,
     #[error("Telegram delivery outcome is unknown")]
     UnknownDelivery,
     #[error("Telegram operation was cancelled")]
@@ -164,6 +450,10 @@ pub enum TelegramTransportError {
     NativeProtocol,
     #[error("native Telegram transport is closed")]
     NativeClosed,
+    #[error("Telegram message has no downloadable media")]
+    MediaUnavailable,
+    #[error("Telegram media exceeds the allowed size")]
+    MediaTooLarge,
 }
 
 /// Transport boundary for official TDLib or a deterministic synthetic test
@@ -212,6 +502,13 @@ pub trait TelegramTransport: Send + Sync {
         Err(TelegramTransportError::Unsupported)
     }
 
+    async fn get_account_info(
+        &self,
+        _account_id: &AccountId,
+    ) -> Result<TelegramAccountInfo, TelegramTransportError> {
+        Err(TelegramTransportError::Unsupported)
+    }
+
     async fn cancel_authorization(
         &self,
         _account_id: &AccountId,
@@ -253,6 +550,46 @@ pub trait TelegramTransport: Send + Sync {
         _query: &str,
         _limit: u32,
     ) -> Result<Vec<TelegramChat>, TelegramTransportError> {
+        Err(TelegramTransportError::Unsupported)
+    }
+
+    /// Resolves a notify target to the ID of a one-to-one chat with it.
+    async fn resolve_private_chat(
+        &self,
+        _account_id: &AccountId,
+        _target: &TelegramNotifyTarget,
+    ) -> Result<RemoteId, TelegramTransportError> {
+        Err(TelegramTransportError::Unsupported)
+    }
+
+    /// Loads one chat, including its profile photo metadata.
+    async fn get_chat(
+        &self,
+        _account_id: &AccountId,
+        _chat_id: &RemoteId,
+    ) -> Result<TelegramChat, TelegramTransportError> {
+        Err(TelegramTransportError::Unsupported)
+    }
+
+    /// Loads one message of a chat, including its media metadata.
+    async fn get_message(
+        &self,
+        _account_id: &AccountId,
+        _chat_id: &RemoteId,
+        _message_id: &RemoteId,
+    ) -> Result<TelegramMessage, TelegramTransportError> {
+        Err(TelegramTransportError::Unsupported)
+    }
+
+    /// Downloads a session-scoped file and returns its bytes. Implementations
+    /// must refuse files larger than `max_bytes` and must not leave the file
+    /// in an unencrypted cache after returning.
+    async fn download_file(
+        &self,
+        _account_id: &AccountId,
+        _file_id: i64,
+        _max_bytes: u64,
+    ) -> Result<Vec<u8>, TelegramTransportError> {
         Err(TelegramTransportError::Unsupported)
     }
 
@@ -438,6 +775,14 @@ where
             .await
             .map_err(map_transport_error)
     }
+
+    pub async fn get_account_info(
+        &self,
+        account_id: &AccountId,
+    ) -> Result<TelegramAccountInfo, AdapterError> {
+        self.credentials(account_id)?;
+        self.transport.get_account_info(account_id).await.map_err(map_transport_error)
+    }
 }
 
 fn normalize_updates(
@@ -522,13 +867,21 @@ fn map_transport_error(error: TelegramTransportError) -> AdapterError {
         }
         TelegramTransportError::PermissionDenied => AdapterError::PermissionDenied,
         TelegramTransportError::Timeout | TelegramTransportError::Network => AdapterError::Network,
-        TelegramTransportError::InvalidResponse => AdapterError::InvalidResponse,
+        TelegramTransportError::InvalidResponse
+        | TelegramTransportError::InvalidJsonResponse
+        | TelegramTransportError::MissingResponseType
+        | TelegramTransportError::MissingAuthorizationField
+        | TelegramTransportError::UnknownAuthorizationState
+        | TelegramTransportError::UnknownConnectionState
+        | TelegramTransportError::TdlibErrorResponse => AdapterError::InvalidResponse,
         TelegramTransportError::UnknownDelivery => AdapterError::UnknownDelivery,
         TelegramTransportError::Cancelled => AdapterError::Cancelled,
         TelegramTransportError::AuthorizationState(_)
         | TelegramTransportError::Unsupported
         | TelegramTransportError::NativeUnavailable
-        | TelegramTransportError::NativeClosed => AdapterError::Failure,
+        | TelegramTransportError::NativeClosed
+        | TelegramTransportError::MediaUnavailable
+        | TelegramTransportError::MediaTooLarge => AdapterError::Failure,
         TelegramTransportError::NativeProtocol => AdapterError::InvalidResponse,
     }
 }
@@ -552,6 +905,20 @@ pub struct MockTelegramTransport {
     send_error: Mutex<Option<TelegramTransportError>>,
     sent: Mutex<Vec<(AccountId, RemoteTarget, String)>>,
     sent_replies: Mutex<Vec<Option<RemoteId>>>,
+    expected_code: Mutex<Option<String>>,
+    two_step: Mutex<MockTwoStep>,
+    registration_required: Mutex<bool>,
+    media_files: Mutex<std::collections::BTreeMap<i64, Vec<u8>>>,
+    downloaded_files: Mutex<Vec<i64>>,
+}
+
+/// Synthetic two-step verification behaviour. The default accepts any
+/// password so existing fixtures keep their meaning.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum MockTwoStep {
+    AnyPassword,
+    Disabled,
+    Password(String),
 }
 
 impl Default for MockTelegramTransport {
@@ -564,6 +931,11 @@ impl Default for MockTelegramTransport {
             send_error: Mutex::new(None),
             sent: Mutex::new(Vec::new()),
             sent_replies: Mutex::new(Vec::new()),
+            expected_code: Mutex::new(None),
+            two_step: Mutex::new(MockTwoStep::AnyPassword),
+            registration_required: Mutex::new(false),
+            media_files: Mutex::new(std::collections::BTreeMap::new()),
+            downloaded_files: Mutex::new(Vec::new()),
         }
     }
 }
@@ -580,6 +952,48 @@ impl MockTelegramTransport {
         }
     }
 
+    /// Only this code is accepted; any other code is rejected the way TDLib
+    /// rejects `PHONE_CODE_INVALID`, leaving the state at code entry.
+    pub fn set_expected_code(&self, code: &str) {
+        *self.expected_code.lock().expect("mock Telegram code lock is not poisoned") =
+            Some(code.to_owned());
+    }
+
+    /// The account has no two-step verification: a valid code signs in.
+    pub fn disable_two_step(&self) {
+        *self.two_step.lock().expect("mock Telegram 2FA lock is not poisoned") =
+            MockTwoStep::Disabled;
+    }
+
+    /// Only this two-step password is accepted; others are rejected the way
+    /// TDLib rejects `PASSWORD_HASH_INVALID`, leaving the state unchanged.
+    pub fn set_two_step_password(&self, password: &str) {
+        *self.two_step.lock().expect("mock Telegram 2FA lock is not poisoned") =
+            MockTwoStep::Password(password.to_owned());
+    }
+
+    /// The phone number has no Telegram account: a valid code moves TDLib to
+    /// `authorizationStateWaitRegistration`, which WALL-E never completes.
+    pub fn set_registration_required(&self, required: bool) {
+        *self
+            .registration_required
+            .lock()
+            .expect("mock Telegram registration lock is not poisoned") = required;
+    }
+
+    /// Simulates the other device confirming a QR login, which TDLib reports
+    /// as an `updateAuthorizationState` to Ready.
+    pub fn confirm_qr_login(&self) -> Result<(), TelegramTransportError> {
+        let mut state = self.auth_state.lock().expect("mock Telegram auth lock is not poisoned");
+        if *state != TelegramAuthState::WaitOtherDeviceConfirmation {
+            return Err(TelegramTransportError::AuthorizationState(*state));
+        }
+        *state = TelegramAuthState::Ready;
+        drop(state);
+        *self.qr_link.lock().expect("mock Telegram QR lock is not poisoned") = None;
+        Ok(())
+    }
+
     pub fn set_qr_link(&self, link: Option<String>) {
         *self.qr_link.lock().expect("mock Telegram QR lock is not poisoned") = link;
     }
@@ -591,7 +1005,11 @@ impl MockTelegramTransport {
         } else {
             None
         };
-        TelegramAuthorizationSnapshot { state, qr_link }
+        TelegramAuthorizationSnapshot {
+            state,
+            qr_link,
+            connection_state: TelegramConnectionState::Disconnected,
+        }
     }
 
     pub fn set_chats(&self, chats: Vec<TelegramChat>) {
@@ -600,6 +1018,19 @@ impl MockTelegramTransport {
 
     pub fn set_update_page(&self, page: TelegramUpdatePage) {
         *self.update_page.lock().expect("mock Telegram update lock is not poisoned") = page;
+    }
+
+    /// Registers synthetic bytes for a file ID.
+    pub fn set_media_file(&self, file_id: i64, bytes: Vec<u8>) {
+        self.media_files
+            .lock()
+            .expect("mock Telegram media lock is not poisoned")
+            .insert(file_id, bytes);
+    }
+
+    /// File IDs requested through `download_file`, in order.
+    pub fn downloaded_files(&self) -> Vec<i64> {
+        self.downloaded_files.lock().expect("mock Telegram download lock is not poisoned").clone()
     }
 
     pub fn set_send_error(&self, error: Option<TelegramTransportError>) {
@@ -647,27 +1078,68 @@ impl TelegramTransport for MockTelegramTransport {
     async fn check_authentication_code(
         &self,
         _account_id: &AccountId,
-        _code: &str,
+        code: &str,
     ) -> Result<TelegramAuthorizationSnapshot, TelegramTransportError> {
         let mut state = self.auth_state.lock().expect("mock Telegram auth lock is not poisoned");
         if *state != TelegramAuthState::WaitCode {
             return Err(TelegramTransportError::AuthorizationState(*state));
         }
-        *state = TelegramAuthState::WaitPassword;
+        let expected =
+            self.expected_code.lock().expect("mock Telegram code lock is not poisoned").clone();
+        if expected.is_some_and(|expected| expected != code) {
+            return Err(TelegramTransportError::TdlibErrorResponse);
+        }
+        let registration_required = *self
+            .registration_required
+            .lock()
+            .expect("mock Telegram registration lock is not poisoned");
+        let two_step =
+            self.two_step.lock().expect("mock Telegram 2FA lock is not poisoned").clone();
+        *state = if registration_required {
+            TelegramAuthState::WaitRegistration
+        } else if two_step == MockTwoStep::Disabled {
+            TelegramAuthState::Ready
+        } else {
+            TelegramAuthState::WaitPassword
+        };
         Ok(TelegramAuthorizationSnapshot::new(*state))
     }
 
     async fn check_authentication_password(
         &self,
         _account_id: &AccountId,
-        _password: &SecretValue,
+        password: &SecretValue,
     ) -> Result<TelegramAuthorizationSnapshot, TelegramTransportError> {
         let mut state = self.auth_state.lock().expect("mock Telegram auth lock is not poisoned");
         if *state != TelegramAuthState::WaitPassword {
             return Err(TelegramTransportError::AuthorizationState(*state));
         }
+        if let MockTwoStep::Password(expected) =
+            &*self.two_step.lock().expect("mock Telegram 2FA lock is not poisoned")
+            && password.expose() != expected
+        {
+            return Err(TelegramTransportError::TdlibErrorResponse);
+        }
         *state = TelegramAuthState::Ready;
         Ok(TelegramAuthorizationSnapshot::new(*state))
+    }
+
+    async fn get_account_info(
+        &self,
+        _account_id: &AccountId,
+    ) -> Result<TelegramAccountInfo, TelegramTransportError> {
+        let state = *self.auth_state.lock().expect("mock Telegram auth lock is not poisoned");
+        if state != TelegramAuthState::Ready {
+            return Err(TelegramTransportError::AuthorizationState(state));
+        }
+        Ok(TelegramAccountInfo {
+            user_id: RemoteId::new("1001").expect("synthetic user ID is valid"),
+            first_name: "Synthetic".to_owned(),
+            last_name: Some("Telegram User".to_owned()),
+            username: Some("synthetic_user".to_owned()),
+            phone_number: None,
+            is_premium: false,
+        })
     }
 
     async fn cancel_authorization(
@@ -713,6 +1185,13 @@ impl TelegramTransport for MockTelegramTransport {
         &self,
         _account_id: &AccountId,
     ) -> Result<Vec<TelegramChat>, TelegramTransportError> {
+        // TDLib answers chat requests before authorization with error 401,
+        // which the native transport maps to `AuthRequired`.
+        if *self.auth_state.lock().expect("mock Telegram auth lock is not poisoned")
+            != TelegramAuthState::Ready
+        {
+            return Err(TelegramTransportError::AuthRequired);
+        }
         Ok(self.chats.lock().expect("mock Telegram chat lock is not poisoned").clone())
     }
 
@@ -751,6 +1230,72 @@ impl TelegramTransport for MockTelegramTransport {
             .take(limit as usize)
             .cloned()
             .collect())
+    }
+
+    async fn resolve_private_chat(
+        &self,
+        _account_id: &AccountId,
+        target: &TelegramNotifyTarget,
+    ) -> Result<RemoteId, TelegramTransportError> {
+        let id = match target {
+            TelegramNotifyTarget::SavedMessages => "1000".to_owned(),
+            TelegramNotifyTarget::Username(name) => format!("{}", 2000 + name.len()),
+            TelegramNotifyTarget::UserId(id) => id.to_string(),
+        };
+        RemoteId::new(id).map_err(|_| TelegramTransportError::InvalidResponse)
+    }
+
+    async fn get_chat(
+        &self,
+        _account_id: &AccountId,
+        chat_id: &RemoteId,
+    ) -> Result<TelegramChat, TelegramTransportError> {
+        self.chats
+            .lock()
+            .expect("mock Telegram chat lock is not poisoned")
+            .iter()
+            .find(|chat| chat.remote_chat_id == *chat_id)
+            .cloned()
+            .ok_or(TelegramTransportError::InvalidResponse)
+    }
+
+    async fn get_message(
+        &self,
+        _account_id: &AccountId,
+        chat_id: &RemoteId,
+        message_id: &RemoteId,
+    ) -> Result<TelegramMessage, TelegramTransportError> {
+        self.update_page
+            .lock()
+            .expect("mock Telegram update lock is not poisoned")
+            .messages
+            .iter()
+            .find(|message| message.chat_id == *chat_id && message.message_id == *message_id)
+            .cloned()
+            .ok_or(TelegramTransportError::InvalidResponse)
+    }
+
+    async fn download_file(
+        &self,
+        _account_id: &AccountId,
+        file_id: i64,
+        max_bytes: u64,
+    ) -> Result<Vec<u8>, TelegramTransportError> {
+        self.downloaded_files
+            .lock()
+            .expect("mock Telegram download lock is not poisoned")
+            .push(file_id);
+        let bytes = self
+            .media_files
+            .lock()
+            .expect("mock Telegram media lock is not poisoned")
+            .get(&file_id)
+            .cloned()
+            .ok_or(TelegramTransportError::MediaUnavailable)?;
+        if bytes.len() as u64 > max_bytes {
+            return Err(TelegramTransportError::MediaTooLarge);
+        }
+        Ok(bytes)
     }
 
     async fn send_text(
@@ -924,6 +1469,7 @@ mod tests {
                 outgoing: false,
                 kind: TelegramMessageKind::Text,
                 media_name: None,
+                media: None,
                 reply_to_message_id: None,
             }],
             cursor: Some("cursor-7".to_owned()),
@@ -948,6 +1494,7 @@ mod tests {
             title: DisplayName::new("Synthetic group").unwrap(),
             kind: ChatKind::Group,
             unread_count: 3,
+            photo: None,
         }]);
         transport.set_update_page(TelegramUpdatePage {
             messages: vec![TelegramMessage {
@@ -959,6 +1506,7 @@ mod tests {
                 outgoing: false,
                 kind: TelegramMessageKind::Text,
                 media_name: None,
+                media: None,
                 reply_to_message_id: None,
             }],
             cursor: None,
@@ -1061,10 +1609,21 @@ mod tests {
                 .await,
             Ok(TelegramAuthorizationSnapshot::new(TelegramAuthState::Ready))
         );
+        assert_eq!(transport.get_account_info(&account_id).await.unwrap().first_name, "Synthetic");
         assert_eq!(
             transport.log_out(&account_id).await,
             Ok(TelegramAuthorizationSnapshot::new(TelegramAuthState::Closed))
         );
+    }
+
+    #[tokio::test]
+    async fn account_info_requires_ready_authorization() {
+        let transport = MockTelegramTransport::default();
+        let account_id = account("telegram-a");
+        assert!(matches!(
+            transport.get_account_info(&account_id).await,
+            Err(TelegramTransportError::AuthorizationState(TelegramAuthState::WaitPhoneNumber))
+        ));
     }
 
     #[tokio::test]
@@ -1098,6 +1657,184 @@ mod tests {
         );
     }
 
+    fn synthetic_chats() -> Vec<TelegramChat> {
+        vec![
+            TelegramChat {
+                remote_chat_id: RemoteId::new("1001").unwrap(),
+                title: DisplayName::new("Synthetic contact").unwrap(),
+                kind: ChatKind::Direct,
+                unread_count: 2,
+                photo: None,
+            },
+            TelegramChat {
+                remote_chat_id: RemoteId::new("-100200").unwrap(),
+                title: DisplayName::new("Synthetic group").unwrap(),
+                kind: ChatKind::Group,
+                unread_count: 0,
+                photo: None,
+            },
+            TelegramChat {
+                remote_chat_id: RemoteId::new("-100300").unwrap(),
+                title: DisplayName::new("Synthetic channel").unwrap(),
+                kind: ChatKind::Channel,
+                unread_count: 7,
+                photo: None,
+            },
+        ]
+    }
+
+    /// Adapter wired to a mock transport with stored credentials and chats.
+    fn signed_out_adapter(
+        account_id: &AccountId,
+    ) -> (Arc<MockTelegramTransport>, TelegramAdapter<MockCredentialStore, MockTelegramTransport>)
+    {
+        let store = Arc::new(MockCredentialStore::new());
+        store_credentials(&store, account_id);
+        let transport = Arc::new(MockTelegramTransport::default());
+        transport.set_chats(synthetic_chats());
+        let adapter = adapter(store, Arc::clone(&transport));
+        (transport, adapter)
+    }
+
+    #[tokio::test]
+    async fn phone_code_and_two_step_password_sign_in_then_lists_chats() {
+        let account_id = account("telegram-a");
+        let (transport, adapter) = signed_out_adapter(&account_id);
+        transport.set_expected_code("24680");
+        transport.set_two_step_password("synthetic-2fa");
+
+        assert_eq!(adapter.connect(&account_id).await, Ok(ConnectionState::AuthRequired));
+        assert_eq!(adapter.list_chats(&account_id).await, Err(AdapterError::AuthRequired));
+
+        let phone = transport.set_authentication_phone_number(&account_id, "+15550001111").await;
+        assert_eq!(phone.unwrap().state, TelegramAuthState::WaitCode);
+        let code = transport.check_authentication_code(&account_id, "24680").await;
+        assert_eq!(code.unwrap().state, TelegramAuthState::WaitPassword);
+        assert_eq!(adapter.list_chats(&account_id).await, Err(AdapterError::AuthRequired));
+        let password = transport
+            .check_authentication_password(&account_id, &SecretValue::new("synthetic-2fa").unwrap())
+            .await;
+        assert_eq!(password.unwrap().state, TelegramAuthState::Ready);
+
+        assert_eq!(adapter.connect(&account_id).await, Ok(ConnectionState::Connected));
+        assert_eq!(adapter.list_chats(&account_id).await, Ok(synthetic_chats()));
+        assert_eq!(adapter.get_account_info(&account_id).await.unwrap().first_name, "Synthetic");
+    }
+
+    #[tokio::test]
+    async fn phone_code_without_two_step_signs_in_directly() {
+        let account_id = account("telegram-a");
+        let (transport, adapter) = signed_out_adapter(&account_id);
+        transport.set_expected_code("24680");
+        transport.disable_two_step();
+
+        transport.set_authentication_phone_number(&account_id, "+15550001111").await.unwrap();
+        let code = transport.check_authentication_code(&account_id, "24680").await;
+        assert_eq!(code.unwrap().state, TelegramAuthState::Ready);
+        assert_eq!(adapter.list_chats(&account_id).await, Ok(synthetic_chats()));
+    }
+
+    #[tokio::test]
+    async fn wrong_code_and_wrong_password_are_rejected_without_advancing() {
+        let account_id = account("telegram-a");
+        let (transport, adapter) = signed_out_adapter(&account_id);
+        transport.set_expected_code("24680");
+        transport.set_two_step_password("synthetic-2fa");
+        transport.set_authentication_phone_number(&account_id, "+15550001111").await.unwrap();
+
+        assert_eq!(
+            transport.check_authentication_code(&account_id, "11111").await,
+            Err(TelegramTransportError::TdlibErrorResponse)
+        );
+        // The adapter surfaces the rejection as a typed error, not a sign-in.
+        assert_eq!(
+            map_transport_error(TelegramTransportError::TdlibErrorResponse),
+            AdapterError::InvalidResponse
+        );
+        assert_eq!(adapter.connect(&account_id).await, Ok(ConnectionState::AuthRequired));
+        assert_eq!(adapter.list_chats(&account_id).await, Err(AdapterError::AuthRequired));
+
+        // The user can retry at code entry; the password step is not skipped.
+        let code = transport.check_authentication_code(&account_id, "24680").await;
+        assert_eq!(code.unwrap().state, TelegramAuthState::WaitPassword);
+        assert_eq!(
+            transport
+                .check_authentication_password(&account_id, &SecretValue::new("wrong").unwrap())
+                .await,
+            Err(TelegramTransportError::TdlibErrorResponse)
+        );
+        assert_eq!(adapter.list_chats(&account_id).await, Err(AdapterError::AuthRequired));
+        let password = transport
+            .check_authentication_password(&account_id, &SecretValue::new("synthetic-2fa").unwrap())
+            .await;
+        assert_eq!(password.unwrap().state, TelegramAuthState::Ready);
+    }
+
+    #[tokio::test]
+    async fn registration_state_is_never_completed_or_treated_as_signed_in() {
+        let account_id = account("telegram-a");
+        let (transport, adapter) = signed_out_adapter(&account_id);
+        transport.set_registration_required(true);
+        transport.set_authentication_phone_number(&account_id, "+15550001111").await.unwrap();
+
+        let code = transport.check_authentication_code(&account_id, "24680").await;
+        assert_eq!(code.unwrap().state, TelegramAuthState::WaitRegistration);
+
+        assert_eq!(adapter.connect(&account_id).await, Ok(ConnectionState::AuthRequired));
+        assert_eq!(adapter.list_chats(&account_id).await, Err(AdapterError::AuthRequired));
+        assert!(adapter.get_account_info(&account_id).await.is_err());
+        // No other authorization input can move past registration.
+        assert_eq!(
+            transport
+                .check_authentication_password(&account_id, &SecretValue::new("any").unwrap())
+                .await,
+            Err(TelegramTransportError::AuthorizationState(TelegramAuthState::WaitRegistration))
+        );
+        assert_eq!(
+            transport.check_authentication_code(&account_id, "24680").await,
+            Err(TelegramTransportError::AuthorizationState(TelegramAuthState::WaitRegistration))
+        );
+        assert!(transport.confirm_qr_login().is_err());
+    }
+
+    #[test]
+    fn native_transport_never_sends_a_registration_request() {
+        // WALL-E signs in to existing accounts only. The TDLib request that
+        // creates an account must not appear in the native boundary.
+        let native_source = include_str!("native.rs");
+        let register_request = concat!("\"", "register", "User", "\"");
+        assert!(!native_source.contains(register_request));
+    }
+
+    #[tokio::test]
+    async fn qr_sign_in_then_lists_chats() {
+        let account_id = account("telegram-a");
+        let (transport, adapter) = signed_out_adapter(&account_id);
+        transport.set_qr_link(Some("tg://login?token=synthetic".to_owned()));
+
+        let qr = transport.request_qr_code_authentication(&account_id).await.unwrap();
+        assert_eq!(qr.state, TelegramAuthState::WaitOtherDeviceConfirmation);
+        assert!(qr.qr_link.is_some());
+        assert_eq!(adapter.connect(&account_id).await, Ok(ConnectionState::AuthRequired));
+        assert_eq!(adapter.list_chats(&account_id).await, Err(AdapterError::AuthRequired));
+
+        transport.confirm_qr_login().unwrap();
+
+        let snapshot = transport
+            .initialize(
+                &account_id,
+                TelegramAccountSettings { api_id: 12345 },
+                &SecretValue::new("synthetic-api-hash").unwrap(),
+                &SecretValue::new("synthetic-db-key").unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(snapshot.state, TelegramAuthState::Ready);
+        assert_eq!(snapshot.qr_link, None);
+        assert_eq!(adapter.connect(&account_id).await, Ok(ConnectionState::Connected));
+        assert_eq!(adapter.list_chats(&account_id).await, Ok(synthetic_chats()));
+    }
+
     #[test]
     fn capabilities_are_explicit_and_invalid_api_ids_fail_closed() {
         assert_eq!(
@@ -1115,5 +1852,176 @@ mod tests {
         let secret = SecretValue::new("synthetic-secret").unwrap();
         assert_eq!(format!("{secret:?}"), "SecretValue(REDACTED)");
         assert!(!format!("{secret:?}").contains("synthetic-secret"));
+    }
+
+    fn media_message(
+        kind: TelegramMessageKind,
+        file_id: i64,
+        size: Option<u64>,
+    ) -> TelegramMessage {
+        TelegramMessage {
+            message_id: RemoteId::new("900").unwrap(),
+            chat_id: RemoteId::new("42").unwrap(),
+            sender_id: RemoteId::new("7").unwrap(),
+            text: MessageBody::new("[Media]").unwrap(),
+            timestamp_ms: 1,
+            outgoing: false,
+            kind,
+            media_name: Some("report.pdf".to_owned()),
+            media: Some(TelegramMedia {
+                file: Some(TelegramMediaFile { file_id, size_bytes: size }),
+                mime_type: Some("audio/ogg".to_owned()),
+                ..TelegramMedia::default()
+            }),
+            reply_to_message_id: None,
+        }
+    }
+
+    #[test]
+    fn only_photos_and_audio_are_inline_and_only_documents_are_saved() {
+        for kind in
+            [TelegramMessageKind::Photo, TelegramMessageKind::Voice, TelegramMessageKind::Audio]
+        {
+            let plan =
+                plan_media_download(&media_message(kind, 5, Some(10)), TelegramMediaUse::Inline)
+                    .unwrap();
+            assert_eq!(plan.file_id, 5);
+            assert_eq!(plan.max_bytes, MAX_INLINE_MEDIA_BYTES);
+            assert_eq!(
+                plan_media_download(&media_message(kind, 5, None), TelegramMediaUse::Document),
+                Err(TelegramTransportError::MediaUnavailable)
+            );
+        }
+        for kind in [
+            TelegramMessageKind::Video,
+            TelegramMessageKind::VideoNote,
+            TelegramMessageKind::Animation,
+            TelegramMessageKind::Sticker,
+            TelegramMessageKind::Text,
+        ] {
+            assert_eq!(
+                plan_media_download(&media_message(kind, 5, None), TelegramMediaUse::Inline),
+                Err(TelegramTransportError::MediaUnavailable)
+            );
+        }
+        let document = plan_media_download(
+            &media_message(TelegramMessageKind::Document, 6, None),
+            TelegramMediaUse::Document,
+        )
+        .unwrap();
+        assert_eq!(document.max_bytes, MAX_DOCUMENT_BYTES);
+        assert_eq!(document.file_name.as_deref(), Some("report.pdf"));
+    }
+
+    #[test]
+    fn oversized_or_missing_files_are_refused_before_download() {
+        assert_eq!(
+            plan_media_download(
+                &media_message(TelegramMessageKind::Photo, 5, Some(MAX_INLINE_MEDIA_BYTES + 1)),
+                TelegramMediaUse::Inline
+            ),
+            Err(TelegramTransportError::MediaTooLarge)
+        );
+        let mut message = media_message(TelegramMessageKind::Photo, 5, None);
+        message.media = Some(TelegramMedia::default());
+        assert_eq!(
+            plan_media_download(&message, TelegramMediaUse::Inline),
+            Err(TelegramTransportError::MediaUnavailable)
+        );
+    }
+
+    #[tokio::test]
+    async fn downloaded_photos_must_be_images_and_audio_keeps_a_safe_mime_type() {
+        let transport = MockTelegramTransport::new(TelegramAuthState::Ready);
+        let account_id = account("telegram-primary");
+        transport.set_media_file(5, vec![0xFF, 0xD8, 0xFF, 0xE0, 1, 2]);
+        transport.set_media_file(6, b"<html>not an image</html>".to_vec());
+        transport.set_media_file(7, vec![1, 2, 3]);
+
+        let photo = plan_media_download(
+            &media_message(TelegramMessageKind::Photo, 5, None),
+            TelegramMediaUse::Inline,
+        )
+        .unwrap();
+        let content = download_planned_media(&transport, &account_id, &photo).await.unwrap();
+        assert_eq!(content.mime_type, "image/jpeg");
+        assert!(!format!("{content:?}").contains("255"));
+
+        let fake = TelegramMediaPlan { file_id: 6, ..photo.clone() };
+        assert_eq!(
+            download_planned_media(&transport, &account_id, &fake).await,
+            Err(TelegramTransportError::MediaUnavailable)
+        );
+
+        let mut voice_message = media_message(TelegramMessageKind::Voice, 7, None);
+        voice_message.media.as_mut().unwrap().mime_type = Some("text/html".to_owned());
+        let voice = plan_media_download(&voice_message, TelegramMediaUse::Inline).unwrap();
+        let content = download_planned_media(&transport, &account_id, &voice).await.unwrap();
+        assert_eq!(content.mime_type, "audio/ogg");
+        assert_eq!(transport.downloaded_files(), vec![5, 6, 7]);
+    }
+
+    #[tokio::test]
+    async fn downloads_larger_than_the_plan_limit_are_refused() {
+        let transport = MockTelegramTransport::new(TelegramAuthState::Ready);
+        transport.set_media_file(5, vec![0xFF; 64]);
+        let plan = TelegramMediaPlan {
+            kind: TelegramMessageKind::Document,
+            file_id: 5,
+            max_bytes: 32,
+            declared_mime_type: None,
+            file_name: None,
+        };
+        assert_eq!(
+            download_planned_media(&transport, &account("telegram-primary"), &plan).await,
+            Err(TelegramTransportError::MediaTooLarge)
+        );
+    }
+
+    #[tokio::test]
+    async fn chat_photos_download_only_small_images() {
+        let transport = MockTelegramTransport::new(TelegramAuthState::Ready);
+        let account_id = account("telegram-primary");
+        let mut chat = TelegramChat {
+            remote_chat_id: RemoteId::new("42").unwrap(),
+            title: DisplayName::new("Friend").unwrap(),
+            kind: ChatKind::Direct,
+            unread_count: 0,
+            photo: None,
+        };
+        assert_eq!(
+            download_chat_photo(&transport, &account_id, &chat).await,
+            Err(TelegramTransportError::MediaUnavailable)
+        );
+        chat.photo =
+            Some(TelegramChatPhoto { small_file_id: 9, unique_id: None, minithumbnail: None });
+        transport.set_media_file(9, vec![0xFF, 0xD8, 0xFF, 0xDB, 0]);
+        let content = download_chat_photo(&transport, &account_id, &chat).await.unwrap();
+        assert_eq!(content.mime_type, "image/jpeg");
+        transport.set_media_file(9, b"not an image".to_vec());
+        assert_eq!(
+            download_chat_photo(&transport, &account_id, &chat).await,
+            Err(TelegramTransportError::MediaUnavailable)
+        );
+        transport.set_media_file(9, vec![0xFF; (MAX_CHAT_PHOTO_BYTES + 1) as usize]);
+        assert_eq!(
+            download_chat_photo(&transport, &account_id, &chat).await,
+            Err(TelegramTransportError::MediaTooLarge)
+        );
+    }
+
+    #[test]
+    fn notify_targets_accept_saved_messages_usernames_and_ids_only() {
+        assert_eq!(TelegramNotifyTarget::parse(" me "), Ok(TelegramNotifyTarget::SavedMessages));
+        assert_eq!(
+            TelegramNotifyTarget::parse("@obiljon_dev"),
+            Ok(TelegramNotifyTarget::Username("obiljon_dev".to_owned()))
+        );
+        assert_eq!(TelegramNotifyTarget::parse("123456"), Ok(TelegramNotifyTarget::UserId(123456)));
+        for invalid in
+            ["", "@ab", "@1abcde", "@bad-name", "-100123", "0", "https://t.me/x", "@a b cd"]
+        {
+            assert!(TelegramNotifyTarget::parse(invalid).is_err(), "{invalid}");
+        }
     }
 }

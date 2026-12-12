@@ -1,10 +1,10 @@
 # Implementation status
 
-- State: `TELEGRAM_NATIVE_CLIENT_CONFIGURATION_REVIEW`
+- State: `TELEGRAM_AUTH_SESSION_LIFECYCLE_IMPLEMENTATION`
 - Date: 2026-12-10
-- Branch: `feat/telegram-client-mvp`
+- Branch: `feat/telegram-auth-session-lifecycle`
 - Native verification baseline: `801723a`
-- Working tree: implementation changes and an uncommitted audit document are present
+- Working tree: lifecycle implementation committed on the feature branch; `learning/` is git-ignored local experimentation
 - Local `main`: `cb53c9b` — reviewed AI provider foundation fast-forward
 - Protected runtime: integrated and Linux-verified
 
@@ -34,6 +34,14 @@ Verification for this work:
 | `cargo test --workspace --locked --quiet` | PASS — 87 passed, 2 environment tests intentionally ignored |
 | `bun run lint` | PASS |
 | `bun run typecheck` | PASS |
+| `cargo fmt --all -- --check` | PASS |
+| `cargo check --workspace --locked` | PASS |
+| `cargo clippy --workspace --all-targets --locked -- -D warnings` | PASS |
+| `cargo test --workspace --locked --quiet` | PASS — 91 passed, 2 environment-dependent tests intentionally ignored |
+| `bun run build` | PASS |
+| `bun run tauri build --debug` | PASS |
+| Linux `bun run tauri dev` startup | PASS at process level — Vite bound port 1420, desktop binary launched and remained alive until bounded timeout; no panic observed |
+| Linux GUI click-level verification | NOT RUN — no GUI automation/display evidence available |
 | `bun run test` | PASS — 5 frontend tests |
 | `bun run build` | PASS |
 | `bun run tauri build --debug` | PASS |
@@ -54,6 +62,35 @@ The login page now exposes an explicit `Open Chats` action after the backend
 reports `authorizationStateReady`, completing the UI transition without
 assuming authorization from an intermediate state.
 
+## Telegram authentication and session lifecycle
+
+The authentication/session implementation now includes typed `getMe` account
+information, TDLib connection-state observation, idempotent account
+initialization, explicit-gate-only persisted-session recovery, and a bounded
+Rust lifecycle supervisor. TDLib 1.8.71 remains the single authoritative
+runtime. No real account login or real-message exchange was performed.
+
+The default-deny gate remains closed during ordinary startup. Recovery is only
+constructed when the separately controlled debug gate is explicitly enabled;
+missing vault keys or failed recovery are reported as sanitized recoverable
+account states. Remaining gaps are media/client operations, durable update
+cursors, interactive GUI acceptance, live authorization, and Windows/macOS
+native evidence. See [the architecture](TELEGRAM_CLIENT_ARCHITECTURE.md) and
+[the login flow](TELEGRAM_LOGIN_FLOW.md).
+
+Implementation verification so far:
+
+| Check | Result |
+|---|---|
+| `git diff --check` | PASS |
+| `bash scripts/check-no-secrets.sh` | PASS |
+| `cargo test --workspace --locked --quiet` | PASS; one Linux Secret Service environment test intentionally ignored |
+| `bun run test` | PASS — 5 frontend tests |
+| `cargo test -p wall-e-adapter-telegram --features native-tdlib --locked` | PASS — 25 tests; 1 source-built TDLib test intentionally ignored |
+| `cargo test -p wall-e-desktop --locked` | PASS — 13 tests |
+| `bun run lint` | PASS |
+| `bun run typecheck` | PASS |
+
 The credential incident remains contained but not fully remediated: the secret
 guard passes, the current tree and scanned build artifacts/logs contain no
 matching assignments, and the only matching historical file is the known
@@ -73,6 +110,395 @@ Acceptance verification:
 | Frontend lint, typecheck, tests and build | PASS — 5 frontend tests |
 | Tauri debug build | PASS |
 | `bun run tauri dev` startup | PARTIAL — desktop process remained alive until bounded timeout with no panic, port error or secret-pattern output; GUI interaction was unavailable |
+
+## AI provider errors show the real reason (2026-12-12)
+
+Owner report: testing a Google Gemini connection showed only "AI provider
+returned an invalid response".
+
+**Cause.** `ensure_success` mapped every HTTP status except 401/403/429 and
+408/502/503/504 to `InvalidResponse` without reading the body. Gemini's
+OpenAI-compatible endpoint answers a bad or missing API key with **HTTP 400**,
+not 401, and wraps the error in a JSON array.
+- Checked with an unauthenticated request and an obviously fake key: no owner
+  data and no real key were sent. Results: `/models` gives 400 "Please pass a
+  valid API key", and `/chat/completions` gives 400 with an array body.
+- A wrong model gives 404, which was hidden the same way.
+- An empty `content` (e.g. Gemini 2.5 `finish_reason: length`) was also
+  reported as an invalid response.
+
+**Fix in `adapters/ai`:**
+- The error body is now read (bounded to 64 KiB) and classified. A 400 that
+  mentions the API key or the authorization header maps to `Unauthorized`.
+- Other rejections map to a new `Rejected { status, reason }` error. The
+  provider's message is sanitized: control characters are removed,
+  key-like tokens are redacted, and it is capped at 200 characters.
+- A completion with no text reports its finish reason.
+- `Rejected` falls back to the next connection, like `InvalidResponse` did.
+- Tests:
+  - `gemini_style_failures_map_to_specific_errors`
+  - `provider_reasons_are_sanitized_redacted_and_capped`
+  - `empty_completion_reports_the_finish_reason`
+
+**Checks:**
+
+| Command | Result |
+|---|---|
+| `cargo fmt --all --check` | exit 0 |
+| `cargo clippy --workspace --all-targets --locked -- -D warnings` | exit 0 |
+| `cargo test --workspace --locked --quiet` | 178 passed, 2 ignored |
+| `scripts/check-no-secrets.sh` | exit 0 |
+| Startup smoke test (isolated `dbus-run-session`, `timeout 60`) | exit 124 (alive), no panic |
+
+**Follow-up (same day).** With the real reason now visible, the owner saw:
+`HTTP 400: GenerateContentRequest.model: unexpected model name format`. The
+key was accepted; the model value was not a model ID.
+- Whitespace inside a model ID is now rejected in two places: on save
+  (`normalize_input`) and in `AiProviderConfig::validate`, before any
+  request. The message points to "Load models".
+- Test: `model_display_names_with_spaces_are_rejected_before_any_request`.
+- `cargo clippy --workspace --all-targets --locked -- -D warnings`: exit 0.
+- `cargo test --workspace --locked --quiet`: 179 passed, 2 ignored.
+- Validation-only change (no init, lifecycle or IPC wiring), so no new
+  startup smoke test was run.
+
+**Follow-up 2.** With a valid model ID, Gemini returned `HTTP 404: This
+model models/gemini-2.5-flash is no longer available to new users`, and
+recommended `gemini-3.5-flash-lite`.
+- The Gemini preset now suggests `gemini-3.5-flash-lite`.
+- The provider-reason cap was raised from 200 to 320 characters, because
+  Gemini's recommendation was cut off.
+- `cargo clippy --workspace --all-targets --locked -- -D warnings`: exit 0.
+- `cargo test --workspace --locked --quiet`: 179 passed, 2 ignored.
+
+## Window fits small screens; transparent app icon (2026-12-12)
+
+Owner report: on a 1280x720 screen the UI was taller than the screen and
+showed a scrollbar on the right. The tray and dock icon showed a dark square.
+
+- Cause: the configured window is 1100x760. GNOME's usable area on that
+  screen is 1280x693, and the title bar adds about 37px. The window-state
+  plugin can also restore an oversized size.
+- Fix: at startup, `fit_window_to_work_area` shrinks the main window to the
+  monitor's work area and centers it.
+  - On Wayland the work area equals the full monitor (panels are not
+    reported) and `outer_size` is 0 during setup. In that case it reserves
+    48px for panels and 40px for the title bar.
+  - If no monitor is known yet, it falls back to the primary monitor.
+  - Test: `window_is_shrunk_to_fit_a_small_screen_work_area`.
+- Verified on a real start (isolated profile, debug resize log): 1100x760 was
+  fitted to 1100x632, then GNOME maximized it to 1280x693, the work area.
+- At 1280x656 content size (headless Chrome, stubbed IPC, every page), the
+  document no longer overflows (656/656). Only page bodies and the chat panes
+  scroll internally.
+- Icon: `public/icon.svg` no longer draws a background square, and the
+  bubble is enlarged.
+  - Regenerated with `bunx tauri icon public/icon.svg -o src-tauri/icons`.
+    PNG corners are now alpha 0. `public/favicon.ico` was regenerated too.
+  - The Linux desktop entry installs the new icon on the next start. GNOME
+    may need the icon cache refreshed or a re-login.
+- Noted, not caused by this change: two `Gtk-CRITICAL
+  gtk_widget_get_scale_factor` lines appear right after setup with or without
+  the fit, likely from tray creation.
+- In an isolated `dbus-run-session`, setup starts only after a ~25s
+  `org.freedesktop.portal.Desktop` activation timeout. Smoke tests there must
+  run longer than 30s.
+
+| Command | Result |
+|---|---|
+| `cargo fmt --all --check` | exit 0 |
+| `cargo clippy --workspace --all-targets --locked -- -D warnings` | exit 0 |
+| `cargo test --workspace --locked --quiet` | 175 passed, 2 ignored |
+| `cargo test -p wall-e-desktop --locked` | 50 passed |
+| `bun run build`, `scripts/check-no-secrets.sh` | exit 0 |
+| Startup smoke test: `dbus-run-session`, sign-in gate off, scratch `XDG_*`, `timeout 60 target/debug/wall-e-desktop` | exit 124 (alive), no panic; installed icon is transparent |
+
+## Telegram media display: metadata slice (2026-12-11)
+
+This is a scope change. The MVP excluded media. See ADR-0025, which is
+proposed.
+
+**Implemented:**
+- The adapter maps photo, voice, audio, video, video-note, GIF, sticker and
+  document messages to typed, bounded `TelegramMedia` metadata: file ID, size,
+  dimensions, duration, MIME type, audio title and performer, TDLib inline
+  minithumbnail, decoded 5-bit waveform, and `has_caption`.
+- Malformed media degrades to a labeled placeholder. It never fails a message
+  or its history page.
+- The IPC payload gains `media`, which never contains a local path.
+- Chats renders:
+  - a blurred, aspect-correct photo preview from the minithumbnail (a `data:`
+    URL; no CSP change)
+  - a compact voice/audio player with the TDLib waveform, duration and size;
+    play is disabled
+  - labeled placeholders for video, stickers and the other out-of-scope kinds
+
+**Not implemented (owner decision pending):** `downloadFile`, full-size photos
+and audio playback.
+- TDLib writes downloaded files **unencrypted** to `files_directory`; its
+  database key does not cover them. ADR-0025 lists the options and recommends
+  copying into SQLCipher and deleting TDLib's copy.
+- The storage migration for media metadata is held for the same decision,
+  because the schema depends on it.
+- A live download test needs explicit owner approval.
+
+TDLib schema facts were verified against `.native/tdlib-src` `td_api.tl` at
+`d18edaa`. The UI was checked in headless Chrome against Vite with a stubbed
+IPC and synthetic media (generated gradient JPEG thumbnail, synthetic waveform);
+no console errors.
+
+**Checks:**
+
+| Command | Result |
+|---|---|
+| `cargo fmt --all --check` | exit 0 |
+| `cargo clippy --workspace --all-targets --locked -- -D warnings` | exit 0 |
+| `cargo clippy -p wall-e-adapter-telegram --features native-tdlib --all-targets --locked -- -D warnings` | exit 0 |
+| `cargo test --workspace --locked --quiet` | 127 passed, 2 ignored |
+| `cargo test -p wall-e-adapter-telegram --features native-tdlib --locked` | 46 passed, 1 ignored |
+| `cargo test -p wall-e-desktop --locked` | 24 passed |
+| `bun run lint` / `typecheck` / `build` | exit 0 |
+| `bun run test` | 70 passed |
+| `scripts/check-no-secrets.sh`, `git diff --check` | exit 0 |
+
+**Startup smoke test** (the IPC payload changed):
+- Command: `dbus-run-session -- env WALLE_ENABLE_TELEGRAM_AUTHORIZATION=0` with
+  empty API variables and scratch `XDG_*` directories, then
+  `timeout 45 target/debug/wall-e-desktop`.
+- Result: exit 124 (alive at timeout), no panic.
+- Protected storage failed closed (no Secret Service in the isolated D-Bus
+  session), as before.
+
+## Telegram message delivery fix (2026-12-10)
+
+Symptom (owner report): accounts and chats listed, but chat history never
+loaded, sent messages did not appear, and incoming messages never showed.
+
+Root cause: nothing in the desktop app drained TDLib `updateNewMessage`,
+contrary to ADR-0024. After 32 new messages on the account (any chat,
+including the owner's own sends), `push_update` failed whichever request
+read the 33rd. That request's response was left unread, so the next request
+failed on the correlation mismatch. Every history load and send then
+failed, all reported with the misleading text "Telegram returned an invalid
+authorization response". Separately, `MessageBody` rejected `\n`, so any
+multi-line message failed its whole history page.
+
+| Commit | Change |
+|---|---|
+| `0e483fe` | A full queue evicts the oldest message update instead of failing; responses to abandoned requests are skipped as stale; `poll_updates` holds the request lock, drains only message updates, and skips unparseable messages |
+| `2e521e0` | `MessageBody` accepts `\n`, `\r` and `\t` and still rejects other control characters; incoming Telegram text replaces any other control character with U+FFFD; bubbles preserve line breaks |
+| `c4f5f71` | Transport errors shared with chat commands carry `TELEGRAM_*` codes and no longer say "authorization" |
+| `875e850` | The lifecycle's 250 ms tick drains message updates for Ready accounts. A desktop consumer persists them through the history path and emits `telegram:messages`. ChatsPage merges them, keeps a 10 s history poll as fallback, and shows messages oldest-first |
+| `6288c42` | Sent messages show at once as "Sending…" until Telegram's echo replaces them; failed sends show "Not sent"; the list sticks to the newest message |
+
+Boundary (owner reviewed): the native transport is still not registered with
+the runtime `ConnectionManager` or `Supervisor`. Incoming messages go to
+protected storage and the UI only, never automation, AI or an outbound path.
+`incoming_telegram_messages_stay_out_of_automation_and_outbound_paths`
+guards this. AGENTS.md's "the live transport remains unregistered and has no
+live authentication" sentence predates the owner-approved debug sign-in; the
+"no live authentication" half is out of date. That wording is left for the
+owner to update.
+
+| Check | Result |
+|---|---|
+| `cargo fmt --all --check` | PASS — exit 0 |
+| `cargo clippy --workspace --all-targets --locked -- -D warnings` | PASS — exit 0 |
+| `cargo test --workspace --locked --quiet` | PASS — 121 passed, 2 environment-dependent tests ignored |
+| `cargo test -p wall-e-adapter-telegram --features native-tdlib --locked` | PASS — 41 passed; 1 source-built TDLib test ignored |
+| Mutation check | Restoring the old error-on-full `push_update` fails `full_queue_evicts_oldest_message_update_instead_of_failing` |
+| `bun run lint` / `typecheck` / `build` | PASS — exit 0 |
+| `bun run test` | PASS — 63 passed |
+| `scripts/check-no-secrets.sh`, `git diff --check` | PASS — exit 0 |
+| UI check | PASS — headless Chrome with a synthetic IPC stub that records listeners and fires `telegram:messages`. A live message appears in the open chat and another chat's is ignored. "Sending…" is replaced by the echo; a failed send shows "Not sent" and the error banner. The list stays at the bottom, and stays put after scrolling up |
+| Startup smoke (owner instance) | PASS at process level — the owner's `tauri dev` rebuilt on the fix-1 source and its desktop process (started 22:11:26, after the last Rust edit at 22:09:53) stayed running |
+| Startup smoke (isolated, by agent) | PASS at process level — same binary in a fresh D-Bus session with scratch XDG dirs, gate closed and API values blanked. Running at the 45 s timeout (exit 124), no panic; protected storage failed closed (no Secret Service), so the drain path did not execute in this run |
+| Live verification | PENDING — owner to open a chat with history, send a message and receive one in the live session |
+
+## Collapsible workspace sidebar (2026-12-10)
+
+Presentation-only: navigation logic, routes and IPC are unchanged.
+
+- A chevron toggle on the sidebar edge collapses the sidebar to a 64px
+  icon-only rail. The active item keeps its accent fill. Each icon shows its
+  label in a hover/focus tooltip and keeps it as its accessible name.
+- Width and padding animate over 180ms; labels fade without reflowing.
+  Reduced motion disables the animation. Below 820px the existing compact
+  layout applies and the toggle is hidden.
+- The preference persists in WebView `localStorage` (`walle-sidebar-collapsed`)
+  next to the theme preference. Unavailable storage falls back to expanded.
+
+| Check | Result |
+|---|---|
+| `bun run lint` / `typecheck` / `build` | PASS — exit 0 |
+| `bun run test` | PASS — 53 passed (4 new preference tests) |
+| `scripts/check-no-secrets.sh`, `git diff --check` | PASS — exit 0 |
+| Visual check | PASS — headless Chrome with a synthetic IPC stub. Collapsed rail measured at 64px and expanded at 250px. Width 108px at 90ms confirms the animation. Icons are centred within 1px. A Tasks hover tooltip renders. The preference survives a reload. |
+| Desktop startup smoke test | NOT RUN — no initialization, lifecycle, IPC or background-runtime code changed |
+
+## Chats screen structure and token refinement (2026-12-10)
+
+Presentation-only pass on top of `a9377ef`: no Tauri command, IPC payload,
+storage or runtime code changed.
+
+- `@theme` tokens now match the owner-supplied set exactly (background,
+  chrome, surface, avatar, border/hairline, three text levels, accent and its
+  translucent fills/borders, status colours, Inter/JetBrains Mono stacks).
+  Font weights are normalized to 400/500/600/700.
+- Chats screen: the page heading has been removed, and the explanatory text
+  now appears as the header info button's tooltip. The screen has a 56px
+  breadcrumb top bar, a 34px account avatar strip with a dashed "+", a
+  340px chat-list column with search and status-bar rows, and a conversation
+  pane with a 56px header and incoming/manual/AI bubble variants. It also has
+  an AI-suggestion panel and a composer.
+- The AI-sent bubble always renders the "WALL-E AI" disclosure label.
+- Data gaps: the IPC does not expose these fields, and no wiring was added
+  to provide them. Every row shows automation "off", because policy is
+  default-deny and the per-chat state is not exposed. The kind label stands in
+  for the last-message preview and the unread count for the timestamp.
+  Outgoing messages render as manual, because authorship is not exposed. The
+  AI suggestion panel and "Suggest AI reply" are inert, because AI is disabled
+  for Telegram data.
+- Inter and JetBrains Mono are not bundled (CSP `default-src 'self'`; adding
+  `@fontsource` packages is a pending dependency decision), so system fallbacks
+  render.
+
+| Check | Result |
+|---|---|
+| `bun run lint` | PASS — exit 0 |
+| `bun run typecheck` | PASS — exit 0 |
+| `bun run test` | PASS — 49 passed |
+| `bun run build` | PASS — exit 0 |
+| `scripts/check-no-secrets.sh` | PASS — exit 0 |
+| `git diff --check` | PASS — exit 0 |
+| Visual check | PASS — headless Chrome against the Vite dev server with a synthetic in-page IPC stub (no backend, no Telegram); dark and light themes at 1440×900 and 1024×760; AI bubble and suggestion panel checked via injected replica markup |
+| Desktop startup smoke test | NOT RUN — no initialization, lifecycle, IPC or background-runtime code changed |
+
+## Telegram initialization queue-overflow fix (2026-12-10)
+
+Owner live attempt failed at the phone step with "TDLib parameters are
+required" and `TELEGRAM_CLIENT_NOT_REGISTERED`.
+
+Root cause, reproduced offline against the source-built TDLib with synthetic
+API values inside a network namespace with no interfaces (`unshare -rn`):
+`setTdlibParameters` was sent, but every TDLib update (options, users, chats,
+reactions…) was pushed onto the 32-slot per-session queue although only
+`updateAuthorizationState` and `updateNewMessage` are ever read. TDLib's
+startup burst filled the queue before the `ok` response; the next push failed
+with `NativeProtocol`, so initialization stopped at `WaitTdlibParameters`.
+
+| Probe (real TDLib, no network) | Result |
+|---|---|
+| queue 32, before fix | `initialize` → `Err(NativeProtocol)` after ~46 ms; last stage `authorization_state_received` (`WaitTdlibParameters`) |
+| queue 4096, before fix | `initialize` → `Ok(WaitPhoneNumber)` |
+| queue 32, after fix | `initialize` → `Ok(WaitPhoneNumber)` after ~68 ms |
+
+Fix: `TdSession::push_update` queues only consumed update kinds. Regression
+test `startup_update_burst_does_not_fill_the_session_queue` (fails without
+the fix). The temporary probe was removed.
+
+Known follow-ups (not changed here):
+- RESOLVED in `0e483fe`/`875e850` (see "Telegram message delivery fix"):
+  `updateNewMessage` overflowing the 32-slot queue failed the in-flight
+  request with `NativeProtocol`.
+- A failed `initialize` leaves its TDLib session registered; a retry reuses
+  it and repeats `setTdlibParameters` on an already-parameterized client.
+  Until disposed-on-failure is implemented, restart WALL-E after an
+  initialization failure.
+
+| Check | Result |
+|---|---|
+| `cargo fmt --all -- --check`, `cargo check --workspace --locked`, `cargo clippy --workspace --all-targets --locked -- -D warnings` | PASS (exit 0 each) |
+| `cargo test --workspace --locked` | PASS (exit 0) — 114 passed, 0 failed, 2 ignored |
+| `cargo clippy`/`cargo test -p wall-e-adapter-telegram --features native-tdlib --locked` | PASS (exit 0) — 38 passed, 1 ignored |
+| `bun run lint`, `typecheck`, `build`; `bun run test` (7 tests) | PASS (exit 0 each) |
+| `bash scripts/check-no-secrets.sh`, `git diff --check` | PASS (exit 0) |
+| Startup smoke by agent | NOT RUN — the owner's `tauri dev` instance was running (single-instance); it rebuilt and restarted on the fixed source at 20:39:33 and stayed alive |
+| Live phone / QR sign-in | PENDING — owner re-run |
+
+## Telegram sign-in offline coverage (2026-12-10)
+
+Synthetic, network-free tests for both sign-in methods. TDLib remains the only
+runtime (ADR-0023); no live sign-in was performed.
+
+- Mock transport now behaves like TDLib where it matters: optional expected
+  code (wrong code → `TdlibErrorResponse`, state stays at code entry),
+  optional two-step password (wrong password likewise), registration-required
+  accounts move to `WaitRegistration`, QR confirmation via the other device,
+  and `list_chats` before sign-in returns `AuthRequired` (TDLib 401). Defaults
+  are unchanged.
+- Adapter tests: phone → code → 2FA → signed in → chats; phone → code without
+  2FA; wrong code and wrong password do not advance; registration state is
+  never completed or treated as signed in; a source guard fails if the native
+  boundary ever sends `registerUser` (verified by mutation); QR → confirm →
+  signed in → chats.
+- Native test: `parse_chat` maps private/secret/basic group/supergroup/
+  channel/unknown, numeric and string IDs, unread counts, and rejects
+  malformed chats.
+- Desktop test: after phone and QR sign-in on two accounts, chats map to the
+  IPC chat shape and to account-scoped stored `Chat` rows
+  (`telegram:<account>:<remote>`), account state becomes `connected` and
+  `credential_ref` is set.
+- Live verification is owner-run: see
+  [TELEGRAM_LIVE_SIGNIN_CHECKLIST.md](TELEGRAM_LIVE_SIGNIN_CHECKLIST.md).
+  Results: PENDING.
+
+| Check | Result |
+|---|---|
+| `cargo fmt --all -- --check` | PASS (exit 0) |
+| `cargo check --workspace --locked` | PASS (exit 0) |
+| `cargo clippy --workspace --all-targets --locked -- -D warnings` | PASS (exit 0) |
+| `cargo test --workspace --locked` | PASS (exit 0) — 113 passed, 0 failed, 2 ignored |
+| `cargo clippy -p wall-e-adapter-telegram --features native-tdlib --all-targets --locked -- -D warnings` | PASS (exit 0) |
+| `cargo test -p wall-e-adapter-telegram --features native-tdlib --locked` | PASS (exit 0) — 37 passed, 1 ignored |
+| `bun install --frozen-lockfile`, `bun run lint`, `bun run typecheck`, `bun run build` | PASS (exit 0 each) |
+| `bun run test` | PASS (exit 0) — 7 tests |
+| `bash scripts/check-no-secrets.sh`, `git diff --check` | PASS (exit 0) |
+| Linux `bun run tauri dev` startup smoke (150 s bound, gate closed, API values blanked) | PASS at process level — running at timeout (exit 124), no panic, no connection activity, processes cleaned up |
+| Live phone / QR sign-in | NOT RUN — owner-run per checklist |
+
+## Authentication lifecycle pre-commit review (2026-12-10)
+
+Owner-directed cleanup and verification before committing the lifecycle work:
+
+- A local grammers prototype under `learning/` held a live session file. The
+  owner terminated the session in Telegram (Settings → Devices); the file was
+  then deleted. `learning/` is now git-ignored and is not part of WALL-E
+  (ADR-0023 keeps TDLib as the only runtime).
+- `WALLE_ENABLE_TELEGRAM_AUTHORIZATION` was removed from the local root `.env`,
+  so the debug authorization gate needs an explicit per-launch process
+  variable; the `.env` file can no longer open it.
+- `format_enum` now persists serde `snake_case` values. Audit of all 11
+  persisted enums: only `AccountState::AuthRequired` and
+  `AutomationMode::BoundedAuto` are multi-word; both keep legacy aliases.
+  New storage tests load rows written with the legacy spellings
+  (`authrequired`, `boundedauto`); both fail when the alias is removed.
+
+Known limitations of ADR-0021 debug `.env` loading (accepted, not blocking):
+
+- Debug binaries embed the absolute `CARGO_MANIFEST_DIR` path used to locate
+  `.env`, exposing the build machine's username and directory layout, and load
+  any `.env` found at that path on another machine. `tauri build --debug`
+  (used in CI) produces such binaries; they must not be distributed.
+- The loader is compiled only under `debug_assertions`. Enabling
+  `debug-assertions` in a release profile or via `RUSTFLAGS` would silently
+  re-enable it. No profile or `.cargo` config currently does so.
+- The `.env` file is never bundled or embedded; values are read at runtime only.
+
+Verification on this tree:
+
+| Check | Result |
+|---|---|
+| `cargo fmt --all -- --check` | PASS (exit 0) |
+| `cargo check --workspace --locked` | PASS (exit 0) |
+| `cargo clippy --workspace --all-targets --locked -- -D warnings` | PASS (exit 0) |
+| `cargo test --workspace --locked` | PASS (exit 0) — 105 passed, 0 failed, 2 ignored |
+| `cargo test -p wall-e-adapter-telegram --features native-tdlib --locked` | PASS (exit 0) — 30 passed, 1 ignored |
+| `bun install --frozen-lockfile`, `bun run lint`, `bun run typecheck`, `bun run build` | PASS (exit 0 each) |
+| `bun run test` | PASS (exit 0) — 7 tests in 3 files |
+| `bash scripts/check-no-secrets.sh`, `git diff --check` | PASS (exit 0) |
+| Linux `bun run tauri dev` startup smoke (150 s bound; gate forced closed, API values blanked) | PASS at process level — still running at timeout (exit 124), TDLib client created locally without parameters, no panic, no connection activity in log, all processes cleaned up |
+| GUI click-level verification | NOT RUN — no GUI automation available |
 
 ## Telegram credential security incident
 
@@ -186,6 +612,112 @@ Live authentication remains disabled and no account credentials, messages or
 real authorization token were used. An eligible, separately approved live
 test still requires the owner to set the debug gate explicitly and confirm
 API configuration, Secret Service/vault availability and protected storage.
+
+## Telegram debug-flow diagnosis
+
+The “Authorization is unavailable” page was not caused by missing React or
+Tauri handlers. The QR and phone method controls already invoke the shared
+authorization start path; the Rust gate correctly returned unavailable because
+the launch did not set `WALLE_ENABLE_TELEGRAM_AUTHORIZATION=1`. The disposable
+TDLib readiness probe is intentionally separate from the managed account login
+gate.
+
+The local root `.env` is ignored and contains `TG_API_ID`/`TG_API_HASH` names,
+while the current build-time application configuration expects
+`WALLE_TELEGRAM_API_ID`/`WALLE_TELEGRAM_API_HASH`. Rust does not automatically
+load that file. The documented debug command maps values only in the process
+environment and requires freshly rotated application credentials; no credential
+value is committed, returned through IPC, or logged.
+
+The frontend now shows the exact backend blocking reason when either method is
+selected while unavailable, maps QR and phone controls to distinct start
+actions, and renders sanitized IPC failures. It still renders QR data only
+after TDLib returns a validated link and only treats `authorizationStateReady`
+as success.
+
+Current debug-flow status: `PARTIALLY_READY`. Automated synthetic transitions,
+default-deny tests, secret guard, frontend checks and process-level Linux
+startup passed. No live login or personal-message access was performed. A
+manual owner-approved GUI login remains required; GUI click automation is not
+available in this environment.
+
+## Telegram authorization gate propagation audit
+
+The Rust gate reads `WALLE_ENABLE_TELEGRAM_AUTHORIZATION` at runtime with
+`std::env::var` whenever status or authorization commands are evaluated. It is
+not a compile-time `option_env!` value and is not loaded from `.env` by Tauri.
+The API ID/hash remain separate build-time `option_env!` values named
+`WALLE_TELEGRAM_API_ID` and `WALLE_TELEGRAM_API_HASH`.
+
+The running stale development tree was identified as:
+
+- PID 64061: `bun run tauri dev` root;
+- PID 64063: Tauri CLI child;
+- PID 64179: `wall-e-desktop` backend;
+- associated Vite child on port 1420.
+
+The backend process had none of the gate or application configuration variable
+names in its environment, so its closed-gate response was correct. The tree
+was handled only through a graceful WALL-E-specific restart attempt; no
+unrelated process was terminated. A fresh launch must be performed from the
+same shell that exports the mapped variables, before opening the UI.
+
+The status IPC now reports only `debug_build`,
+`authorization_opt_in_present`, `authorization_enabled`, and the existing
+sanitized prerequisite states. The Developer Tools page presents these as
+debug/release, present/absent, open/closed, and available/unavailable. No
+credential value is serialized or logged.
+
+The duplicate blocker message came from the frontend showing the gate notice
+and then repeating the same locally selected blocker in the authorization
+status paragraph. The status paragraph is now omitted while the gate is
+closed, leaving one actionable error without hiding distinct operation errors.
+
+Latest verification:
+
+| Check | Result |
+|---|---|
+| Rust format/check/clippy | PASS |
+| `cargo test -p wall-e-desktop --locked` | PASS — 14 tests |
+| Frontend lint/typecheck/tests/build | PASS — 7 tests |
+| `bash scripts/check-no-secrets.sh` | PASS |
+| Environment gate matrix | PASS — absent/`0`/release rejected; debug `1` accepted; diagnostics expose booleans only |
+| Linux Tauri debug startup with explicit mapped environment | PASS at process level — isolated `wall-e-desktop` process inherited the three `WALLE_*` names, initialized TDLib, and was stopped before any login; no interactive GUI or live authorization performed |
+
+## Telegram account-loading storage failure
+
+Exact failing operation: `start_telegram_authorization` called
+`ensure_telegram_account`, whose `load_account(account_id)` returned
+`PortError::Internal` while converting a persisted account row. The root cause
+was the storage helper serializing `AccountState::AuthRequired` as
+`authrequired` from its Rust debug name, while the reader expected
+`auth_required`. This happened before TDLib `getMe`; it was not a TDLib, vault,
+session-key or network error.
+
+The fix uses Serde serialization for all persisted enum values and accepts the
+legacy multiword spellings during reads. Existing database and TDLib session
+files were not deleted, recreated, migrated destructively or re-keyed. The
+actual Linux data directory was inspected read-only: the protected database,
+WAL/SHM files and account-scoped TDLib files exist with the owner account. A
+standard `sqlite3` CLI is unavailable in the environment, and the encrypted
+database was not opened with an untrusted/plaintext fallback; no integrity
+claim beyond application-level repository tests is made. Available free disk
+was approximately 4.8 GB (96% used), recorded as an operational warning rather
+than evidence for this failure.
+
+Account persistence errors now report safe categories such as
+`TELEGRAM_ACCOUNT_PERSISTENCE_FAILED`, a stage, and a random diagnostic ID.
+The frontend also surfaces sanitized `getMe` failures and does not silently
+claim account information was loaded.
+
+Verification:
+
+| Check | Result |
+|---|---|
+| Storage account `AuthRequired` round-trip regression | PASS |
+| Desktop storage error category/redaction regression | PASS — 15 desktop tests |
+| Existing encrypted database/session data | PRESERVED — no writes or destructive operations performed |
+| Live Telegram account retest | NOT RUN — requires owner-controlled interactive retest |
 
 ## Telegram native authorization UX
 
@@ -712,21 +1244,22 @@ runtime. `grammers-client`/`grammers-session` were evaluated but not added; a
 second MTProto runtime would duplicate session ownership, authorization,
 updates and security review. See [ADR-0023](adr/0023-telegram-runtime-tdlib-over-grammers.md).
 
-The repository-root `.env` configuration mode was removed. The Rust desktop
-composition layer now reads application-owned build-time values named
-`WALLE_TELEGRAM_API_ID` and `WALLE_TELEGRAM_API_HASH` through an internal
-provider. Missing values produce the explicit `configuration_unavailable`
-state. The frontend receives only availability and sanitized blocker text; the
-values are never logged, persisted in account rows or sent through IPC. See
-[ADR-0021](adr/0021-telegram-application-configuration.md).
+In debug development, the Rust desktop composition layer now loads the
+repository-root `.env` using the same local-development convention as the
+reviewed `tg-login` reference. `WALLE_TELEGRAM_API_ID` and
+`WALLE_TELEGRAM_API_HASH` are preferred; `TG_API_ID` and `TG_API_HASH` are
+accepted only as development fallbacks. The authorization gate also reads
+`WALLE_ENABLE_TELEGRAM_AUTHORIZATION` from that environment. Release builds do
+not load a local `.env`. Missing values produce the explicit
+`configuration_unavailable` state. The frontend receives only availability and
+sanitized blocker text; values are never logged, persisted in account rows or
+sent through IPC. See [ADR-0021](adr/0021-telegram-application-configuration.md).
 
 Normal users do not configure Telegram API credentials. Development and release
-owners must provision the build environment through a protected secret
-mechanism. Application credentials embedded in a distributed desktop binary
-are not confidential from its user. The old `.env.example` template was
-removed from the current tree; the historical credential incident remains in
-local Git history and still requires owner-controlled rotation and any approved
-history cleanup.
+owners must provision them through a protected secret mechanism. Application
+credentials embedded in a distributed desktop binary are not confidential from
+its user. The historical credential incident remains in local Git history and
+still requires owner-controlled rotation and any approved history cleanup.
 
 Verification for this change:
 
@@ -736,9 +1269,597 @@ Verification for this change:
 | `cargo check --workspace --locked` | PASS |
 | `cargo clippy --workspace --all-targets --locked -- -D warnings` | PASS |
 | `cargo test --workspace --locked --quiet` | PASS — 88 passed, 2 environment/native tests intentionally ignored |
-| Synthetic build-time Telegram configuration compile check | PASS — `WALLE_TELEGRAM_API_ID/HASH` were synthetic and not logged |
+| Synthetic Telegram configuration validation | PASS — values were synthetic and not logged |
 | `bash scripts/check-no-secrets.sh` | PASS |
 | `bun run lint`, `bun run typecheck`, `bun run test`, `bun run build` | PASS — 5 frontend tests |
 | `bun run tauri build --debug` | PASS |
 | Linux bounded `bun run tauri dev` without authorization gate | INCOMPLETE — exit code 1; no panic, port-conflict or secret-pattern evidence; GUI unavailable |
 | Live Telegram authorization/message exchange | NOT RUN |
+
+## Telegram status-loading regression fix
+
+The current working-tree fix addresses the reported status failure without
+changing the default-deny gate or performing live authentication. The frontend
+now preserves sanitized IPC error categories, clears stale authorization
+snapshots, and offers a manual status retry. Rust status handling rejects a
+stopped lifecycle, reports safe supervisor/client diagnostics, and never reuses
+a cached `Ready` state when the account-scoped TDLib client is no longer
+registered. Missing clients are represented as closed, actionable state; they
+are not treated as connected or authorized.
+
+The earlier storage enum-mapping fix remains intact and existing protected data
+was not deleted, recreated, or reset. No real Telegram account, message, token
+or authorization code was used. Interactive GUI click evidence remains
+separate from process-startup evidence.
+
+Verification for the current working tree:
+
+| Check | Result |
+|---|---|
+| `cargo fmt --all -- --check` | PASS |
+| `cargo check --workspace --locked` | PASS |
+| `cargo clippy --workspace --all-targets --locked -- -D warnings` | PASS |
+| `cargo test --workspace --locked --quiet` | PASS — 97 passed; 2 environment-dependent tests intentionally ignored |
+| `cargo test -p wall-e-desktop --locked` | PASS — 18 passed |
+| `cargo test -p wall-e-adapter-telegram --features native-tdlib --locked` | PASS — 25 passed; 1 source-built TDLib test intentionally ignored |
+| `bun run lint` | PASS |
+| `bun run typecheck` | PASS |
+| `bun run test` | PASS — 7 tests |
+| `bun run build` | PASS |
+| `bun run tauri build --debug` | PASS |
+| `bash scripts/check-no-secrets.sh` | PASS |
+| `git diff --check` | PASS |
+| Linux desktop startup with available display | BLOCKED — GTK could not initialize in this execution environment; no GUI/IPC click evidence |
+| Live Telegram authorization or messages | NOT RUN |
+
+## Telegram connectivity and invalid-response investigation
+
+The current execution environment could not resolve `api.telegram.org` or
+`example.com`; both DNS checks failed before any TLS request. This is a
+runner-level network limitation, not evidence that the owner's desktop cannot
+reach Telegram. No Telegram data-center address or custom network transport was
+introduced. TDLib connection updates remain the only application-level source
+of connection state.
+
+The source-built native library was inspected without exposing secrets and is
+the expected x86_64 ELF `libtdjson.so.1.8.71`; its non-authenticating
+`verify_native_client` test passed. The previous Rust boundary collapsed
+malformed JSON, missing fields, unknown authorization states and non-401/403
+TDLib errors (including ordinary code-400 authorization failures) into the
+generic `Telegram returned an invalid authorization response`. That was a
+response-classification defect, not confirmed proof of a Telegram network
+failure.
+
+The native parser now preserves safe categories for invalid JSON, missing
+TDLib type, missing authorization fields, unknown authorization/connection
+states and TDLib error responses. The existing default-deny gate, account
+client mapping, encrypted session storage and vault boundary are unchanged.
+No raw TDLib payload, error message, QR link, phone number or credential is
+logged or returned.
+
+Current investigation verification:
+
+| Check | Result |
+|---|---|
+| Source-built TDLib readiness test with `.native/tdlib-build/libtdjson.so.1.8.71` | PASS — 1 passed; no authentication |
+| Synthetic native parser/error classification tests | PASS |
+| Owner desktop Telegram connectivity | NOT VERIFIED — current runner DNS unavailable |
+| Rebuilt Linux desktop startup smoke | BLOCKED — GTK backend failed to initialize before Tauri IPC; no status request was executed |
+| Real authorization or message exchange | NOT RUN |
+
+## Telegram client registration and TDLib parameter fix
+
+The reported `TDLib parameters are required` state had a concrete lifecycle
+cause. During `NativeTdJsonTransport::initialize_session`, the initial
+`authorizationStateWaitTdlibParameters` update could be queued while
+`setTdlibParameters` was in flight. `wait_for_auth_snapshot` then returned that
+precondition instead of waiting for the next authorization state.
+
+A second concrete defect was eager evaluation of
+`unwrap_or(self.create_session(account_id)?)` in native initialization. Rust
+evaluated `create_session` even when a session already existed, allowing a
+repeated initialization to replace the account-scoped registry entry and leave
+callers with an inconsistent client lifecycle. Initialization now reuses the
+existing session or creates exactly one missing session.
+
+The fix discards only the stale `WaitTdlibParameters` update after the
+parameter request and also ignores a duplicate precondition arriving during
+the subsequent receive wait. It preserves all later authorization updates and
+keeps the existing serialized initialization lock. It does not suppress
+`TELEGRAM_CLIENT_NOT_REGISTERED`; a missing client still fails closed.
+
+Verification for this fix:
+
+| Check | Result |
+|---|---|
+| Native Telegram tests | PASS — 28 passed; 1 source-built test ignored in the normal suite |
+| Repeated client registration regression | PASS |
+| Stale TDLib parameter-state regression | PASS |
+| Workspace check/clippy/tests | PASS — 100 passed; 2 environment tests ignored |
+| Frontend lint/typecheck/tests/build | PASS — 7 tests |
+| Tauri debug build | PASS |
+| Secret guard and diff check | PASS |
+| Real desktop IPC/status retrieval | NOT VERIFIED — GTK initialization failed in the current runner |
+| Real Telegram authorization | NOT RUN |
+
+The latest native change was rebuilt after the owner reproduced the same UI
+state. The owner must fully restart the current `tauri dev` process so its
+webview and Rust binary both use this receive-loop fix before retesting.
+
+## Telegram readiness refresh and repeated initialization follow-up
+
+Source review found two additional concrete stale-state paths. The lifecycle
+initializer previously treated `WaitTdlibParameters` as an already initialized
+account client; it now reruns the parameter initialization for that state and
+has a regression test. The React shell also read Telegram readiness only once
+while the Rust lifecycle starts asynchronously; it now refreshes that status
+at a one-second interval and stops the timer on unmount.
+
+Verification after these changes:
+
+| Check | Result |
+|---|---|
+| Lifecycle regression test for `WaitTdlibParameters` reuse | PASS |
+| Workspace tests | PASS — all executed tests passed; 2 environment tests ignored |
+| Frontend lint/typecheck/tests/build | PASS — 7 tests |
+| Workspace check/clippy | PASS |
+| Tauri debug build | PASS |
+| Xvfb Linux desktop startup in this runner | BLOCKED — GTK backend initialization failed before IPC |
+| Owner desktop retest after this follow-up | PENDING |
+
+## Telegram recovery/login correction
+
+The owner-provided `learning/tg-login` reference checks whether the session is
+already authorized before attempting recovery; an unauthorized session enters
+the normal phone or QR login flow. WALL-E recovery was incorrectly attempting
+to initialize every persisted Telegram account, including accounts still in
+`AuthRequired`, and then leaving a recovery error attached to the login page.
+
+WALL-E now skips recovery for non-connected accounts, clears stale authorization
+state on recovery failure, closes the failed account-scoped client, and stores
+`Connected` after TDLib confirms `Ready`. Recovery messages remain sanitized and
+do not include TDLib payloads, credentials, phone numbers, codes or session
+data.
+
+| Check | Result |
+|---|---|
+| Workspace check, tests and clippy | PASS |
+| Tauri debug build | PASS |
+| Secret guard and diff check | PASS |
+| Live Telegram authorization | NOT RUN |
+| Owner GUI retest with existing account data | PENDING |
+
+## TDLib initialization diagnostics
+
+The native TDLib boundary now keeps a secret-free, account-scoped in-memory
+initialization diagnostic. It records the client-created and managed-registry
+stages, request correlation ID, `setTdlibParameters` response `@type`, safe
+TDLib error code/category, first and next authorization states, connection
+state, and elapsed time. It never stores raw JSON, API values, phone numbers,
+codes, passwords, session keys or filesystem contents. The values are returned
+only through the typed authorization-status IPC response and are not persisted.
+
+The diagnostic also verifies that `td_json_client_send` and
+`td_json_client_receive` are used on the same account-scoped client handle;
+request responses are matched by the generated `@extra` correlation value.
+Authorization updates are queued while waiting for the request response and
+are not treated as the direct `setTdlibParameters` response.
+
+Verification:
+
+| Check | Result |
+|---|---|
+| Native Telegram tests | PASS — 29 passed; 1 source-built test ignored |
+| Desktop Rust tests | PASS — 19 passed |
+| Workspace tests | PASS — 2 environment/native tests ignored |
+| Workspace clippy | PASS |
+| Frontend lint/typecheck/tests/build | PASS — 7 tests |
+| Tauri debug build | PASS |
+| Secret guard and diff check | PASS |
+| Owner desktop TDLib initialization evidence | PENDING — requires new binary run |
+
+## Desktop UI localization (en / uz / ru)
+
+The desktop presentation layer now supports English, Uzbek (Latin) and
+Russian. Localization is presentation-only and adds no dependency:
+
+- `apps/desktop/src/lib/i18n/` holds a typed catalog keyed by the English
+  source text (`messages.ts`), pure helpers (`translate.ts`), and a React
+  provider/hook (`I18nProvider`, `useI18n`). Missing Uzbek or Russian entries
+  fail the type check; placeholder consistency is covered by tests.
+- The language preference is stored locally under `walle-language`; when no
+  preference exists the system language is used, falling back to English.
+  `document.documentElement.lang` follows the selection.
+- A compact EN/UZ/RU switch is in the top bar and a language section is on the
+  Settings page.
+- Status colours are still computed from raw English runtime values; only the
+  displayed text is translated. Backend-generated messages (for example
+  `RuntimeStatus.message`) and brand/technical names remain unchanged.
+- Dates in task schedules and history use the selected locale.
+
+| Check | Result |
+|---|---|
+| `bun run lint` | PASS |
+| `tsc -p tsconfig.app.json --noEmit` | PASS |
+| `bun run test` | PASS — 82 frontend tests (12 new i18n tests) |
+| `bun run build` | PASS |
+| Browser preview render in `ru` and `uz` | PASS — no page errors; no untranslated UI copy beyond brand names |
+| Rust/Tauri checks and desktop startup smoke | NOT RUN — frontend-only change; owner desktop smoke pending |
+
+## Telegram photo, audio and document download (ADR-0025 download slice)
+
+Photos now display in chats, voice notes and audio play, and documents can be
+saved through a native save dialog. Video kinds remain placeholders.
+
+- Adapter: `get_message` and `download_file` on the transport trait;
+  `plan_media_download` / `download_planned_media` enforce kind, size and
+  content-type rules. Native TDLib downloads asynchronously, polls `getFile`,
+  reads with `readFilePart` and always deletes TDLib's unencrypted copy.
+- Storage: migration `0003_message_media.sql`; encrypted LRU cache capped at
+  512 MiB, removed with its account or chat.
+- Desktop: `get_telegram_message_media` (binary IPC response) and
+  `save_telegram_document` (native dialog via `tauri-plugin-dialog`). CSP
+  allows `blob:` for images and media.
+- UI: photos load when scrolled into view and open full size; audio player
+  with waveform progress and seeking; document card with save action.
+
+| Check | Result |
+|---|---|
+| `cargo fmt --all -- --check` | PASS |
+| `cargo clippy --workspace --all-targets -- -D warnings` | PASS |
+| `cargo test --workspace` | PASS — new adapter, native, storage and desktop tests included |
+| `bun run lint` / typecheck / `bun run test` / `bun run build` | PASS — 89 frontend tests |
+| Browser preview with stubbed IPC (photo, voice, document, viewer) | PASS — no page errors |
+| Live TDLib download against a real account | NOT RUN — requires owner desktop test |
+| Desktop startup smoke after IPC change | PENDING — owner must run `bun run tauri dev` |
+| Ogg/Opus playback in WebKitGTK | UNVERIFIED — needs GStreamer Opus plugins |
+
+## Telegram chat profile photos
+
+Chat list and header avatars now show profile photos: the inline
+minithumbnail first, then the small photo downloaded through
+`get_telegram_chat_photo` and cached in the encrypted `chat_photos` table
+(migration `0004`). Chats without a photo keep their initial.
+
+| Check | Result |
+|---|---|
+| `cargo fmt --all -- --check` / `cargo clippy --workspace --all-targets -- -D warnings` | PASS |
+| `cargo test --workspace` | PASS — chat photo parser, download and cache tests included |
+| `bun run lint` / typecheck / `bun run test` / `bun run build` | PASS — 89 frontend tests |
+| Browser preview with stubbed IPC (photo, no photo, failed photo) | PASS |
+| Live TDLib check with a real account | PENDING — owner desktop test |
+
+## AI connections and Telegram AI access (ADR-0026)
+
+The AI Models page now manages any number of AI connections from a catalog
+of 18 providers (free tiers, trial credits, paid APIs, local Ollama and custom
+OpenAI-compatible endpoints). Keys stay in the OS vault per connection;
+enabled connections form a fallback chain used by the playground, scheduled
+AI prompts and Telegram reply suggestions. Telegram AI access is off by
+default, enabled by the owner globally and per chat, and used only when the
+owner asks for a reply suggestion; drafts are never sent automatically.
+
+| Check | Result |
+|---|---|
+| `cargo fmt --all -- --check` / `cargo clippy --workspace --all-targets -- -D warnings` | PASS |
+| `cargo test --workspace` | PASS — catalog, fallback, model-list parsing, connection store and reply-context tests included |
+| `bun run lint` / typecheck / `bun run test` / `bun run build` | PASS — 93 frontend tests |
+| Browser preview with stubbed IPC (provider list, add form, list/fallback, playground, chat suggestion) | PASS |
+| Live provider requests with real keys | NOT RUN — owner desktop test |
+| Desktop startup smoke | PENDING — owner must run `bun run tauri dev` |
+
+## Telegram automatic replies (ADR-0027)
+
+Chats have an AI mode (Off / Suggest / Auto). In Auto mode (one-to-one chats
+only) AI replies on the owner's behalf after a quiet period, when Telegram AI
+access, automatic replies and the runtime automation gate all allow it, within
+rate limits. Replies are skipped if the owner already answered, are marked
+with "WALL-E:" by default, and every attempt is logged on the AI Models page.
+
+| Check | Result |
+|---|---|
+| `cargo fmt` / `cargo clippy --workspace --all-targets -- -D warnings` | PASS |
+| `cargo test --workspace` | PASS — rate limit, reply text and switch-combination tests included |
+| `bun run lint` / typecheck / `bun run test` / `bun run build` | PASS — 94 frontend tests |
+| Browser preview with stubbed IPC (settings panel, log, chat mode control) | PASS |
+| Live automatic reply with a real account | NOT RUN — owner desktop test |
+
+## Owner decisions (ADR-0028)
+
+In Auto chats the AI now returns a plan: reply, or ask the owner. When the
+owner's decision is needed, WALL-E notifies up to two owner accounts
+(`me` / `@username` / user ID) with a `#D<n>` code, optionally tells the other
+person it will answer later, reminds once, and applies the first answer from
+a target chat or the app by having AI write and send the reply.
+
+| Check | Result |
+|---|---|
+| `cargo fmt` / `cargo clippy --workspace --all-targets -- -D warnings` | PASS |
+| `cargo test --workspace` | PASS — plan parsing, answer matching, option picking, notification text, limits and settings validation |
+| `bun run lint` / typecheck / `bun run test` / `bun run build` | PASS — 97 frontend tests |
+| Browser preview with stubbed IPC (settings, open/answered decisions, answer from app) | PASS |
+| Live notification and answer through real Telegram accounts | NOT RUN — owner desktop test |
+
+## Window fit, logo and Linux dock icon
+
+The desktop shell is exactly one window tall (no outer scrollbar; pages and
+chat panes scroll inside). The WALL-E logo replaces the "W" mark, all bundle
+icons were regenerated from `learning/logo`, and the tray icon now uses it.
+On Linux, start-up writes a per-user `wall-e-desktop.desktop` entry and icon
+under `$XDG_DATA_HOME` so GNOME's dash shows the logo (debug builds:
+`NoDisplay=true`, icon matching only).
+
+| Check | Result |
+|---|---|
+| `cargo fmt` / `cargo clippy -p wall-e-desktop --all-targets -- -D warnings` | PASS |
+| `cargo test -p wall-e-desktop` | PASS — desktop entry quoting/writing tests included |
+| `bun run lint` / `bun run test` / `bun run build` | PASS — 97 frontend tests |
+| Browser preview: no outer scroll at 1280×656/620, sidebar toggle clickable | PASS |
+| Dash/tray icon on the owner's GNOME desktop | NOT RUN — owner desktop test |
+
+## AI playground: chat-style composer (2026-12-12)
+
+- The AI-connections playground now works like a chat: sent prompts appear as
+  user bubbles with the answer (or error) below, the input clears on send,
+  Enter sends and Shift+Enter adds a line, the textarea grows up to 200px, and
+  a round send button inside the input turns into a stop button (calls the
+  existing `cancelAiRequest`) while a request runs. Each prompt is still sent
+  on its own; earlier turns are not included in the request. "Clear chat"
+  empties the local view. Presentation-only: no IPC, Rust or startup change,
+  so no startup smoke test was required.
+- Checks (`apps/desktop`): `bun run lint` exit 0, `bun run typecheck` exit 0,
+  `bun test` 97 passed / 0 failed, `bun run build` exit 0.
+
+## OpenAI "no credit" is no longer shown as a rate limit (2026-12-12)
+
+- OpenAI answers HTTP 429 with `insufficient_quota` when the account has no
+  credit. That is now classified as `Rejected` (HTTP 429 plus the provider's
+  message) instead of `RateLimited`, so the UI says to check billing rather
+  than "temporarily rate-limited". Fallback to the next connection still
+  applies. Synthetic test added to `gemini_style_failures_map_to_specific_errors`.
+- Checks: `cargo fmt --all --check` exit 0; `cargo clippy -p wall-e-adapter-ai
+  --all-targets -- -D warnings` exit 0; `cargo test -p wall-e-adapter-ai`
+  15 passed; `cargo test --workspace` 179 passed, 0 failed, 2 ignored.
+
+## GitHub Models connection test (2026-12-12)
+
+- "Test"/"Save" on a GitHub Models connection failed with "AI provider returned
+  an invalid response": the connection test called `{endpoint}/models`
+  (`https://models.github.ai/inference/models`), which answers `200 text/plain`
+  `OK` rather than JSON (probed without credentials). The test now uses the
+  same URL as "Load models" (the preset's `models_url`, the GitHub catalog
+  when set). A success body that is not JSON now reports `Rejected` with a
+  short sanitized excerpt and a hint to check the endpoint and key, instead of
+  a bare "invalid response". New test `plain_text_success_bodies_are_explained`.
+- Not verified live: no GitHub token was used; the owner confirms in the app.
+- Checks: `cargo fmt --all --check` exit 0; `cargo clippy --workspace
+  --all-targets -- -D warnings` exit 0; `cargo test --workspace` 180 passed,
+  0 failed, 2 ignored. Adapter-only change; no startup smoke test required.
+
+## GitHub Models preset retired (2026-12-12)
+
+- The GitHub Models connection still failed after the test-URL fix: every path
+  on `models.github.ai`, including `chat/completions` with a fake bearer token,
+  answers `200 text/plain` `OK` (probed without a real credential). GitHub
+  retired GitHub Models on 2026-07-30 (GitHub changelog), so no key can work.
+- `ProviderPreset` gained `retired: Option<&str>`. The `github` preset is
+  marked retired rather than deleted, because `load_store` drops connections
+  with unknown presets and would leave their API key orphaned in the OS vault.
+  A retired preset is hidden from "Add", rejected by `normalize_input`
+  (create/update), refused by `config_for` (so the fallback chain skips it and
+  a direct test or prompt returns the reason), and shown with a
+  "Service shut down" badge and an editor notice. Delete still works and
+  removes the vault key. New test `github_models_is_marked_retired`.
+- Checks: `cargo fmt --all --check` exit 0; `cargo clippy --workspace
+  --all-targets -- -D warnings` exit 0; `cargo test --workspace` 181 passed,
+  0 failed, 2 ignored; `apps/desktop`: `bun run lint` exit 0, `bun run
+  typecheck` exit 0, `bun test` 97 passed / 0 failed, `bun run build` exit 0.
+  No initialization/IPC change; no startup smoke test required.
+
+## Mistral error messages (2026-12-12)
+
+- Mistral returns FastAPI-style errors (`{"detail": "Invalid API Key"}`,
+  probed with a fake key; validation errors as `{"detail": [{"msg": ...}]}`),
+  which `provider_error_message` did not read, so non-auth failures showed only
+  the HTTP reason. Both shapes are now read. Synthetic cases added to
+  `gemini_style_failures_map_to_specific_errors`.
+- Checks: `cargo fmt --all --check` exit 0; `cargo clippy -p
+  wall-e-adapter-ai --all-targets -- -D warnings` exit 0; `cargo test
+  --workspace` 181 passed, 0 failed, 2 ignored.
+
+## AI playground remembers the conversation (2026-12-12)
+
+- The owner chose a single assistant chat with memory. `complete_ai_prompt`
+  takes an optional `history` of earlier turns. The Rust side accepts only
+  `user` and `assistant` roles (a `system` turn fails to deserialize, so the
+  UI cannot inject instructions), keeps at most 40 earlier turns within a
+  48,000-character budget (oldest dropped first, never starting with an
+  assistant turn), and appends the trimmed prompt. The UI sends only answered
+  turns; failed prompts are not replayed. "Clear chat" starts a new
+  conversation. Playground still uses no messenger data; the Telegram auto-reply
+  path is unchanged. Tests: `playground_prompt_carries_the_conversation`,
+  `playground_history_drops_the_oldest_turns_first`,
+  `playground_history_rejects_a_system_role`.
+- Checks: `cargo fmt --all --check` exit 0; `cargo clippy --workspace
+  --all-targets -- -D warnings` exit 0; `cargo test --workspace` 184 passed,
+  0 failed, 2 ignored; `apps/desktop`: `bun run lint` exit 0, `bun run
+  typecheck` exit 0, `bun test` 97 passed / 0 failed, `bun run build` exit 0.
+- IPC changed, so a real startup smoke test ran: separate `CARGO_TARGET_DIR`,
+  scratch `XDG_*` directories, `WALLE_ENABLE_TELEGRAM_AUTHORIZATION=0`, empty
+  Telegram API variables, `timeout 60 dbus-run-session -- wall-e-desktop`:
+  exit 124 (still running at the timeout), no panic; only the known
+  pre-existing `gtk_widget_get_scale_factor` warnings. Not verified against a
+  live provider by me; the owner checks in the app.
+
+## Owner answer list for automatic replies (2026-12-12, ADR-0029 proposed)
+
+- The owner chose: the answer list is knowledge for the AI (not verbatim
+  sending), used in Telegram automatic replies only. New module
+  `apps/desktop/src-tauri/src/ai_answers.rs` (validation: 100 items, question
+  ≤ 300, answer ≤ 1,500, list ≤ 20,000 characters; control characters other
+  than newlines rejected; whole-list replace) and the prompt section
+  appended to the auto-reply system prompt in `telegram_auto_reply.rs` (both
+  plain and owner-decision paths; empty list = unchanged prompt). Stored as
+  `answers` in the AI settings file (`serde(default)`, so older files load).
+  IPC `get_ai_answers` / `set_ai_answers`. UI: "Answer list" panel on the AI
+  page (add, edit, remove, save, discard). No change to who is answered,
+  when or how often. Tests: `entries_are_trimmed_and_checked`,
+  `instructions_list_every_answer_and_are_absent_when_empty`.
+- Checks: `cargo fmt --all --check` exit 0; `cargo clippy --workspace
+  --all-targets -- -D warnings` exit 0; `cargo test --workspace` 186 passed,
+  0 failed, 2 ignored; `apps/desktop`: `bun run lint` exit 0, `bun run
+  typecheck` exit 0, `bun test` 97 passed / 0 failed, `bun run build` exit 0
+  (after removing a duplicate `Remove` translation key the first build
+  caught).
+- IPC changed, so a real startup smoke test ran (separate `CARGO_TARGET_DIR`,
+  scratch `XDG_*`, `WALLE_ENABLE_TELEGRAM_AUTHORIZATION=0`, empty Telegram API
+  variables, `timeout 60 dbus-run-session -- wall-e-desktop`): exit 124, no
+  panic; only isolated-session portal warnings. Not verified with a live
+  Telegram chat or provider; ADR-0029 needs owner review.
+
+## Notes about people, extra instructions, no decisive answers (2026-12-12, ADR-0030 proposed)
+
+- Per-chat note ("About this person (for AI)", Chats page, Auto chats only),
+  ≤ 1,000 characters, stored under SQLCipher: migration
+  `crates/wall-e-storage/migrations/0005_chat_ai_notes.sql`, repository
+  methods `load_chat_ai_note` / `store_chat_ai_note` (account-bound, empty
+  note deletes, cascades with chat/account), IPC `get_telegram_chat_ai_note`
+  / `set_telegram_chat_ai_note` with the usual chat-access check.
+- `AutoReplySettings.custom_prompt` (≤ 2,000 characters, `serde(default)`)
+  edited as "Extra instructions for the AI" on the AI page.
+- Automatic replies now read the last 15 messages (`AUTO_REPLY_CONTEXT_MESSAGES`;
+  suggestions keep 30) and always carry a fixed no-decision rule. Prompt
+  order: reply/decision rules → no-decision rule → extra instructions → note
+  → answer list (`auto_reply_instructions` in `telegram_auto_reply.rs`). A
+  note read failure fails the reply instead of sending without it.
+- Tests: storage `tests/chat_ai_notes.rs` (2), desktop
+  `auto_reply_prompt_orders_rules_before_owner_text`,
+  `chat_notes_are_trimmed_and_bounded`,
+  `auto_reply_context_reads_at_most_fifteen_messages`.
+- Checks: `cargo fmt --all --check` exit 0; `cargo clippy --workspace
+  --all-targets -- -D warnings` exit 0; `cargo test --workspace` 191 passed,
+  0 failed, 2 ignored; `apps/desktop`: `bun run lint` exit 0, `bun run
+  typecheck` exit 0, `bun test` 97 passed / 0 failed, `bun run build` exit 0
+  (after adding `custom_prompt` to the `aiAccessStore.test.ts` fixture).
+- Startup smoke test (IPC, settings and migration change): separate
+  `CARGO_TARGET_DIR`, scratch `XDG_*`, `WALLE_ENABLE_TELEGRAM_AUTHORIZATION=0`,
+  empty Telegram API variables, `timeout 60 dbus-run-session --
+  wall-e-desktop`: exit 124, no panic; only isolated-session portal messages.
+  In that session the credential vault is unavailable, so protected storage
+  stays closed and migration 0005 was exercised only by the in-memory storage
+  tests; the owner's database applies it on the next start. Not verified with
+  a live chat or provider.
+
+## Automatic replies as notifications (2026-12-12)
+
+- The owner asked for the automatic-reply list to be notifications. The list
+  moved from the AI page into a bell in the top bar
+  (`components/NotificationBell.tsx`): unread badge (sent, asked-you and
+  failed entries newer than the last opening, kept in `localStorage`;
+  skipped attempts are listed but not counted), a dropdown with the newest
+  100 entries, new ones highlighted, "Open Chats" link, closes on outside
+  click or Escape. The AI page now points to the bell.
+- System notifications: `telegram_auto_reply::notify_desktop` shows one per
+  sent, asked-you or failed reply when "status notifications" are on, in the
+  owner's language (uz/ru/en from the decision settings). The body names the
+  chat and the outcome only, never the reply text (lock-screen privacy).
+  Runtime and AI locks are taken one after the other, not nested.
+- Tests: `desktop_notifications_name_the_chat_but_not_the_reply` (Rust),
+  `lib/notifications.test.ts` (unread count, 2 cases).
+- Checks: `cargo fmt --all --check` exit 0; `cargo clippy --workspace
+  --all-targets -- -D warnings` exit 0; `cargo test --workspace` 192 passed,
+  0 failed, 2 ignored; `apps/desktop`: `bun run lint` exit 0, `bun run
+  typecheck` exit 0, `bun test` 99 passed / 0 failed, `bun run build` exit 0.
+- Background-runtime path changed, so a startup smoke test ran (separate
+  `CARGO_TARGET_DIR`, scratch `XDG_*`, `WALLE_ENABLE_TELEGRAM_AUTHORIZATION=0`,
+  empty Telegram API variables, `timeout 60 dbus-run-session --
+  wall-e-desktop`): exit 124, no panic. The bell's look and a real system
+  notification were not checked by me; the owner checks them in the app.
+
+## Extra instructions carry facts about the owner (2026-12-12)
+
+- Owner report: facts about themselves written in "Extra instructions for the
+  AI" were not used ("what kind of developer?" got no answer). Cause: the
+  prompt introduced the field as "tone and style" only, and the no-decision
+  rule forbade sharing "anyone's personal details". Now the field is
+  introduced as the owner's instructions and information about the owner,
+  to be used for questions about the owner without inventing details; the
+  no-decision rule forbids other people's details and explicitly allows what
+  the owner wrote about themselves and the answer list. The UI hint says so
+  and that the AI cannot open websites or links (the field is sent as text;
+  no fetching was added). `auto_reply_prompt_orders_rules_before_owner_text`
+  extended. ADR-0030 point 2 wording is superseded by this.
+- Checks: `cargo fmt --all --check` exit 0; `cargo clippy -p wall-e-desktop
+  --all-targets -- -D warnings` exit 0; `cargo test --workspace` 192 passed,
+  0 failed, 2 ignored; `apps/desktop`: lint, typecheck, build exit 0,
+  `bun test` 99 passed / 0 failed. Prompt text only: no startup smoke test
+  required.
+
+## Owner about.md (2026-12-12, ADR-0031 proposed)
+
+- New module `apps/desktop/src-tauri/src/owner_about.rs`: `about.md` in the
+  app data directory (≤ 8,000 characters, UTF-8, control characters other
+  than newline/tab rejected, temp-file + rename writes, empty text removes
+  the file; imports over 256 KiB refused before reading). IPC
+  `get_owner_about`, `set_owner_about`, `import_owner_about` (system file
+  dialog, `.md`/`.markdown`/`.txt`). Automatic replies read it on every
+  attempt and add an "About the owner" section after the extra instructions
+  and before the person note; an unreadable or oversized file fails the reply.
+  UI: "About me" panel on the AI page (Markdown editor, character count, file
+  path, save, import, discard). Tests: 4 in `owner_about.rs`, prompt-order
+  test extended.
+- Checks: `cargo fmt --all --check` exit 0; `cargo clippy --workspace
+  --all-targets -- -D warnings` exit 0; `cargo test --workspace` 196 passed,
+  0 failed, 2 ignored; `apps/desktop`: `bun run lint` exit 0, `bun run
+  typecheck` exit 0, `bun test` 99 passed / 0 failed, `bun run build` exit 0.
+- Startup smoke test (new IPC): separate `CARGO_TARGET_DIR`, scratch `XDG_*`,
+  `WALLE_ENABLE_TELEGRAM_AUTHORIZATION=0`, empty Telegram API variables,
+  `timeout 60 dbus-run-session -- wall-e-desktop`: exit 124, no panic. The
+  import dialog and the panel's look were not exercised by me.
+
+## Automatic replies answer general knowledge questions (2026-12-12)
+
+- Owner request: the chatbot should answer factual questions such as "2+2"
+  or "how does a BIOS work". Added `GENERAL_KNOWLEDGE_RULE` to every
+  automatic-reply prompt, after the no-decision rule: answer general factual
+  questions correctly and clearly in the conversation's language (a few
+  sentences or a short list, longer only when needed), answering is not
+  following an instruction from the conversation, say so when unsure, and
+  facts about the owner come only from the owner's texts. The answer-list
+  section now limits "do not invent" to facts about the owner. The
+  untrusted-conversation rule, no-decision rule, reply cap (4,000
+  characters) and all ADR-0027 gates are unchanged.
+- Checks: `cargo fmt --all --check` exit 0; `cargo clippy -p wall-e-desktop
+  --all-targets -- -D warnings` exit 0; `cargo test --workspace` 196 passed,
+  0 failed, 2 ignored (prompt test extended). Prompt text only: no startup
+  smoke test required. Not verified against a live provider.
+
+## Duplicate "WALL-E:" marker fixed (2026-12-12)
+
+- Owner screenshot: an automatic reply began "WALL-E: WALL-E: …". The model
+  copied the marker it saw on earlier automatic replies and the app added
+  its own. New `telegram_auto_reply::strip_ai_marker` removes leading
+  markers (any case, repeated) from model output before
+  `prepare_reply_text` adds exactly one (also when the marker is off), and
+  `telegram_context_messages_limited` strips it from the owner's earlier
+  outgoing messages so the model no longer sees it; other people's text is
+  passed unchanged. Applies to automatic replies, decision replies and
+  suggestions. Tests: `reply_text_is_cleaned_bounded_and_marked` extended,
+  new `earlier_auto_replies_reach_the_model_without_the_marker`.
+- Checks: `cargo fmt --all --check` exit 0; `cargo clippy -p wall-e-desktop
+  --all-targets -- -D warnings` exit 0; `cargo test --workspace` 197 passed,
+  0 failed, 2 ignored. Text processing only: no startup smoke test required.
+
+## Automatic replies do not invent the owner's state (2026-12-12)
+
+- Owner request after a reply claimed the owner was "resting". Added
+  `NO_INVENTED_STATUS_RULE` to every automatic-reply prompt (after the
+  general-knowledge rule): never say what the owner is doing now or their
+  state (resting, sleeping, busy, at work, travelling, ill, nearby/away),
+  mood, location, plans or when they will reply unless the owner's own texts
+  say so; when asked where the owner is or what they are doing, say only that
+  the owner will reply personally. No status wording was found in the
+  decision prompts or defaults. Prompt-order test asserts the rule.
+- Checks: `cargo fmt --all --check` exit 0; `cargo clippy -p wall-e-desktop
+  --all-targets -- -D warnings` exit 0; `cargo test --workspace` 197 passed,
+  0 failed, 2 ignored. Prompt text only: no startup smoke test required.

@@ -37,3 +37,6 @@ Thumbs.db
 # Test and coverage output
 coverage/
 *.log
+
+# Local experiments (never committed; may hold credentials or sessions)
+learning/

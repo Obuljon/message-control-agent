@@ -86,6 +86,26 @@ async fn account_chat_and_message_round_trip_preserves_scope() {
 }
 
 #[tokio::test]
+async fn account_auth_required_state_round_trips_with_snake_case_storage_value() {
+    let store = SqliteStore::connect_in_memory().await.unwrap();
+    let repositories = store.repositories();
+    let mut account = account("telegram-primary");
+    account.platform = Platform::Telegram;
+    account.account_kind = AccountKind::Personal;
+    account.state = AccountState::AuthRequired;
+    repositories.insert_account(&account).await.unwrap();
+
+    let loaded = repositories
+        .load_account(&AccountId::new("telegram-primary").unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(loaded.platform, Platform::Telegram);
+    assert_eq!(loaded.account_kind, AccountKind::Personal);
+    assert_eq!(loaded.state, AccountState::AuthRequired);
+}
+
+#[tokio::test]
 async fn message_cannot_cross_account_chat_boundary() {
     let (_store, repositories) = seeded_store().await;
     repositories.insert_account(&account("account-b")).await.unwrap();

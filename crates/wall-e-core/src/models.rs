@@ -36,6 +36,7 @@ pub enum AccountKind {
 pub enum AccountState {
     Disconnected,
     Connected,
+    #[serde(alias = "authrequired")]
     AuthRequired,
     Blocked,
     Revoked,
