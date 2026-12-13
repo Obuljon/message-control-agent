@@ -49,3 +49,8 @@ Mock requests are deterministic and offline.
 Conversation history, automation, streaming or structured tool calls are
 approved. Those changes require new consent, context-isolation and output
 validation decisions before messenger data may be considered.
+
+## Amendment (2026-12-13)
+
+ADR-0036 (proposed) replaces the single active-request cancellation slot
+with a per-request registry and runs requests in parallel across connections.

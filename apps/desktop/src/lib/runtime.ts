@@ -237,6 +237,20 @@ export type AiConnection = {
   health: { state: AiHealthState; message: string; checked_at_ms: number } | null;
   /** Set when the provider shut the service down; only deletion is possible. */
   retired: string | null;
+  /** Parallel requests allowed on this connection (ADR-0036, 1-8). */
+  max_concurrent: number;
+  busy: number;
+  cooldown_until_ms: number | null;
+  cooldown_until_owner: boolean;
+};
+
+/** Live load of one AI connection (ADR-0036). */
+export type AiPoolUsage = {
+  id: string;
+  max_concurrent: number;
+  busy: number;
+  cooldown_until_ms: number | null;
+  cooldown_until_owner: boolean;
 };
 
 export type AiConnectionInput = {
@@ -245,6 +259,7 @@ export type AiConnectionInput = {
   endpoint: string;
   model: string;
   enabled: boolean;
+  max_concurrent: number;
 };
 
 export type AiCompletion = {
@@ -253,6 +268,8 @@ export type AiCompletion = {
   connection_id: string;
   connection_label: string;
   skipped: { label: string; reason: string }[];
+  /** Time spent waiting for a free AI connection. */
+  waited_ms: number;
 };
 
 export type AutoReplySettings = {
@@ -261,6 +278,8 @@ export type AutoReplySettings = {
   marker: boolean;
   /** The owner's extra instructions about tone and style (ADR-0030). */
   custom_prompt: string;
+  /** Also reply in one-to-one chats whose mode was never chosen. */
+  everyone: boolean;
 };
 
 export type DecisionSettings = {
@@ -276,6 +295,8 @@ export type TelegramAiAccess = {
   enabled: boolean;
   chats: string[];
   auto_chats: string[];
+  /** Chats explicitly set to Off; never answered by "reply to everyone". */
+  off_chats: string[];
   auto_reply: AutoReplySettings;
   decisions: DecisionSettings;
 };
@@ -307,6 +328,8 @@ export type AutoReplyLogEntry = {
   text: string | null;
   connection_label: string | null;
   model: string | null;
+  /** Time the reply waited for a free AI connection (ADR-0036). */
+  waited_ms?: number;
 };
 
 export type TelegramReplySuggestion = AiCompletion & { context_messages: number };
@@ -330,7 +353,142 @@ export type TaskAction =
       account_id: string;
       chat_id: string;
       body: string;
+    }
+  | {
+      /** Conversation task (ADR-0034): AI writes to one person and continues. */
+      type: "telegram_mission";
+      account_id: string;
+      chat_id: string;
+      chat_title: string;
+      goal: string;
+      /** Exact first message; empty lets AI write it. */
+      opening: string;
+      max_messages: number;
+      duration_hours: number;
+      /** One follow-up after this many silent hours; 0 = off. */
+      nudge_hours: number;
+    }
+  | {
+      /** Check-in (ADR-0037): assign work, track answers, remind the silent. */
+      type: "telegram_check_in";
+      account_id: string;
+      delivery: CheckInDelivery;
+      recipients: CheckInRecipient[];
+      goal: string;
+      /** Exact message; empty lets the AI write it from the goal. */
+      message: string;
+      check_after_minutes: number;
+      reminders: number;
+      reminder_interval_minutes: number;
+      answer_rule: CheckInAnswerRule;
+      close_after_hours: number;
     };
+
+export type CheckInDelivery =
+  | { type: "group"; chat_id: string; chat_title: string }
+  | { type: "direct" };
+
+export type CheckInRecipient = { user_id: number; name: string };
+
+export type CheckInAnswerRule = "reply_or_message" | "reply_only";
+
+export type CheckInRoundStatus = "open" | "closed" | "failed";
+
+export type CheckInReadState = "unknown" | "read" | "not_read";
+
+export type CheckInRoundRecipient = {
+  user_id: number;
+  name: string;
+  sent_message_id: string | null;
+  read: CheckInReadState;
+  answered_ms: number | null;
+  answer_message_id: string | null;
+  answer_text: string | null;
+  reminders_sent: number;
+  error: string | null;
+};
+
+export type CheckInRound = {
+  id: string;
+  task_id: string;
+  task_name: string;
+  account_id: string;
+  delivery: CheckInDelivery;
+  goal: string;
+  answer_rule: CheckInAnswerRule;
+  status: CheckInRoundStatus;
+  text: string | null;
+  started_ms: number;
+  closes_ms: number;
+  next_check_ms: number | null;
+  reminders: number;
+  reminders_done: number;
+  reminder_interval_minutes: number;
+  group_message_ids: string[];
+  recipients: CheckInRoundRecipient[];
+  log: { at_ms: number; detail: string }[];
+  error: string | null;
+  closed_ms: number | null;
+  updated_ms: number;
+};
+
+export type TelegramChatMember = {
+  user_id: number;
+  name: string;
+  is_bot: boolean;
+  /** The group's owner or an administrator. */
+  is_admin: boolean;
+};
+
+export type MissionStatus =
+  | "active"
+  | "paused"
+  | "done"
+  | "expired"
+  | "limit_reached"
+  | "stopped"
+  | "failed";
+
+export type MissionStepKind =
+  | "opened"
+  | "replied"
+  | "nudged"
+  | "asked_owner"
+  | "paused"
+  | "resumed"
+  | "finished"
+  | "skipped"
+  | "failed"
+  | "stopped";
+
+export type MissionStep = {
+  at_ms: number;
+  kind: MissionStepKind;
+  text: string | null;
+  detail: string;
+};
+
+export type TelegramMission = {
+  id: string;
+  account_id: string;
+  chat_id: string;
+  chat_title: string;
+  goal: string;
+  max_messages: number;
+  duration_hours: number;
+  nudge_hours: number;
+  status: MissionStatus;
+  messages_sent: number;
+  started_ms: number;
+  expires_ms: number;
+  nudge_due_ms: number | null;
+  last_incoming_id: string | null;
+  question: string | null;
+  summary: string | null;
+  finished_ms: number | null;
+  updated_ms: number;
+  steps: MissionStep[];
+};
 
 export type ScheduledTaskState = "enabled" | "disabled" | "cancelled";
 
@@ -720,8 +878,18 @@ export function completeAiPrompt(
   prompt: string,
   connectionId?: string,
   history: AiChatTurn[] = [],
+  requestId?: string,
 ): Promise<AiCompletion> {
-  return invoke<AiCompletion>("complete_ai_prompt", { prompt, connectionId: connectionId ?? null, history });
+  return invoke<AiCompletion>("complete_ai_prompt", {
+    prompt,
+    connectionId: connectionId ?? null,
+    history,
+    requestId: requestId ?? null,
+  });
+}
+
+export function getAiPoolUsage(): Promise<AiPoolUsage[]> {
+  return invoke<AiPoolUsage[]>("get_ai_pool_usage");
 }
 
 /** The owner's about.md (ADR-0031) and where the file is. */
@@ -816,8 +984,9 @@ export function suggestTelegramReply(
   return invoke<TelegramReplySuggestion>("suggest_telegram_reply", { accountId, chatId });
 }
 
-export function cancelAiRequest(): Promise<AiRequestStatus> {
-  return invoke<AiRequestStatus>("cancel_ai_request");
+/** Cancels one playground request by its ID, or every AI request without one. */
+export function cancelAiRequest(requestId?: string): Promise<AiRequestStatus> {
+  return invoke<AiRequestStatus>("cancel_ai_request", { requestId: requestId ?? null });
 }
 
 export function getTasks(): Promise<ScheduledTask[]> {
@@ -849,4 +1018,228 @@ export function getTaskHistory(taskId: string): Promise<TaskRun[]> {
 
 export function runTaskNow(taskId: string): Promise<boolean> {
   return invoke<boolean>("run_task_now", { taskId });
+}
+
+/** Conversation tasks (ADR-0034), newest first. */
+export function listTelegramMissions(): Promise<TelegramMission[]> {
+  return invoke<TelegramMission[]>("list_telegram_missions");
+}
+
+export function stopTelegramMission(id: string): Promise<TelegramMission> {
+  return invoke<TelegramMission>("stop_telegram_mission", { id });
+}
+
+export function resumeTelegramMission(id: string): Promise<TelegramMission> {
+  return invoke<TelegramMission>("resume_telegram_mission", { id });
+}
+
+export function deleteTelegramMission(id: string): Promise<void> {
+  return invoke<void>("delete_telegram_mission", { id });
+}
+
+export function onTelegramMission(handler: (mission: TelegramMission) => void): Promise<UnlistenFn> {
+  return listen<TelegramMission>("telegram-mission", (event) => handler(event.payload));
+}
+
+/** AI drafts the note about a chat's person from its history; nothing is saved. */
+export function draftTelegramChatAiNote(
+  accountId: string,
+  chatId: string,
+  existing: string,
+): Promise<string> {
+  return invoke<string>("draft_telegram_chat_ai_note", { accountId, chatId, existing });
+}
+
+/** Check-in rounds (ADR-0037), newest first. */
+export function listTelegramCheckInRounds(): Promise<CheckInRound[]> {
+  return invoke<CheckInRound[]>("list_telegram_check_in_rounds");
+}
+
+export function closeTelegramCheckInRound(id: string): Promise<CheckInRound> {
+  return invoke<CheckInRound>("close_telegram_check_in_round", { id });
+}
+
+export function remindTelegramCheckInNow(id: string): Promise<CheckInRound> {
+  return invoke<CheckInRound>("remind_telegram_check_in_now", { id });
+}
+
+/** Deletes one check-in result; an open one stops without a report. */
+export function deleteTelegramCheckInRound(id: string): Promise<void> {
+  return invoke<void>("delete_telegram_check_in_round", { id });
+}
+
+/** Members of a group you administer, to choose check-in recipients. */
+export function listGroupMembersForCheckIn(accountId: string, chatId: string): Promise<TelegramChatMember[]> {
+  return invoke<TelegramChatMember[]>("list_group_members_for_check_in", { accountId, chatId });
+}
+
+export function onTelegramCheckIn(handler: (round: CheckInRound) => void): Promise<UnlistenFn> {
+  return listen<CheckInRound>("telegram-check-in", (event) => handler(event.payload));
+}
+
+// ---- Task assistant (ADR-0038) ----
+
+export type AssistantClient = {
+  zone: { name: string; offset_minutes: number };
+  language: string;
+};
+export type DraftKind = "check_in" | "conversation" | "notification";
+export type DraftDelivery = "group" | "direct";
+export type DraftRepeat = "once" | "daily" | "weekly" | "hourly";
+export type AssistantSchedule = {
+  repeat?: DraftRepeat | null;
+  date?: string | null;
+  time?: string | null;
+  weekday?: number | null;
+  every_hours?: number | null;
+};
+export type AssistantCandidate = {
+  id: number;
+  name: string;
+  username: string | null;
+  last_message_ms: number | null;
+};
+export type AssistantRef = { query: string } & (
+  | { state: "pending" }
+  | { state: "resolved"; id: number; name: string }
+  | { state: "choose"; candidates: AssistantCandidate[] }
+  | { state: "not_found" }
+);
+export type AssistantMissing = {
+  draft: string;
+  field: string;
+  problem: string;
+  allowed: string | null;
+  choice: boolean;
+};
+export type AssistantDraft = {
+  id: string;
+  kind: DraftKind | null;
+  name: string;
+  schedule: AssistantSchedule;
+  delivery: DraftDelivery | null;
+  group: AssistantRef | null;
+  people: AssistantRef[];
+  goal: string;
+  message: string;
+  title: string;
+  body: string;
+  check_after_minutes: number | null;
+  reminders: number | null;
+  reminder_interval_minutes: number | null;
+  close_after_hours: number | null;
+  answer_rule: CheckInAnswerRule | null;
+  max_messages: number | null;
+  duration_hours: number | null;
+  nudge_hours: number | null;
+  source: string | null;
+  /** Every group member except the owner, admins and bots. */
+  everyone: boolean;
+  everyone_loaded: boolean;
+  missing: AssistantMissing[];
+};
+/** Field updates for one draft; only the given fields change. */
+export type AssistantPatch = Partial<{
+  draft: string;
+  remove: boolean;
+  kind: DraftKind;
+  name: string;
+  schedule: AssistantSchedule;
+  delivery: DraftDelivery;
+  group: string;
+  people: string[];
+  everyone: boolean;
+  add_people: string[];
+  remove_people: string[];
+  goal: string;
+  message: string;
+  title: string;
+  body: string;
+  check_after_minutes: number;
+  reminders: number;
+  reminder_interval_minutes: number;
+  close_after_hours: number;
+  answer_rule: CheckInAnswerRule;
+  max_messages: number;
+  duration_hours: number;
+  nudge_hours: number;
+}>;
+export type AssistantEntry = {
+  id: number;
+  role: "owner" | "assistant" | "notice";
+  kind: "text" | "question" | "explain" | "error" | "report" | "created";
+  text: string;
+  suggestions: string[];
+  at_ms: number;
+};
+export type AssistantReportTask = {
+  draft: string;
+  kind: DraftKind;
+  name: string;
+  delivery: DraftDelivery | null;
+  group: string | null;
+  recipients: string[];
+  text: string;
+  goal: string;
+  schedule: AssistantSchedule;
+  next_runs: string[];
+  check_after_minutes: number | null;
+  reminders: number | null;
+  reminder_interval_minutes: number | null;
+  close_after_hours: number | null;
+  max_messages: number | null;
+  duration_hours: number | null;
+  nudge_hours: number | null;
+  messages_per_day: number;
+};
+export type AssistantReport = {
+  id: string;
+  tasks: AssistantReportTask[];
+  total_tasks: number;
+  messages_per_day: number;
+};
+export type AssistantView = {
+  entries: AssistantEntry[];
+  drafts: AssistantDraft[];
+  report: AssistantReport | null;
+  ai_available: boolean;
+  telegram_ready: boolean;
+  busy: boolean;
+  zone: { name: string; offset_minutes: number };
+};
+
+export function assistantView(client: AssistantClient): Promise<AssistantView> {
+  return invoke<AssistantView>("assistant_view", { client });
+}
+export function assistantSend(client: AssistantClient, text: string): Promise<AssistantView> {
+  return invoke<AssistantView>("assistant_send", { client, text });
+}
+export function assistantEdit(client: AssistantClient, patch: AssistantPatch): Promise<AssistantView> {
+  return invoke<AssistantView>("assistant_edit", { client, patch });
+}
+export function assistantOptions(draft: string, slot: string): Promise<AssistantCandidate[]> {
+  return invoke<AssistantCandidate[]>("assistant_options", { draft, slot });
+}
+export function assistantChoose(
+  client: AssistantClient,
+  draft: string,
+  slot: string,
+  candidate: number,
+): Promise<AssistantView> {
+  return invoke<AssistantView>("assistant_choose", { client, draft, slot, candidate });
+}
+export function assistantDrop(client: AssistantClient, draft: string, slot: string): Promise<AssistantView> {
+  return invoke<AssistantView>("assistant_drop", { client, draft, slot });
+}
+export function assistantCancel(client: AssistantClient): Promise<AssistantView> {
+  return invoke<AssistantView>("assistant_cancel", { client });
+}
+export function assistantCreate(client: AssistantClient, report: string): Promise<AssistantView> {
+  return invoke<AssistantView>("assistant_create", { client, report });
+}
+export function assistantAttach(client: AssistantClient, text: string | null): Promise<AssistantView> {
+  return invoke<AssistantView>("assistant_attach", { client, text });
+}
+export function assistantSaveTemplate(language: string): Promise<boolean> {
+  return invoke<boolean>("assistant_save_template", { language });
 }

@@ -15,6 +15,8 @@ tauri-build = { version = "2", features = [] }
 
 [dependencies]
 async-trait.workspace = true
+base64.workspace = true
+calamine.workspace = true
 dotenvy.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -34,6 +36,7 @@ wall-e-core.workspace = true
 wall-e-platform.workspace = true
 wall-e-runtime.workspace = true
 wall-e-storage.workspace = true
+zip.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
 

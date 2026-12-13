@@ -1,6 +1,7 @@
 import {
   useEffect,
   useLayoutEffect,
+  useMemo,
   useRef,
   useState,
   type MouseEvent as ReactMouseEvent,
@@ -11,6 +12,7 @@ import { createPortal } from "react-dom";
 import {
   ArrowRight,
   Activity,
+  MessagesSquare,
   Bot,
   Check,
   ChevronDown,
@@ -61,7 +63,31 @@ import {
 } from "./lib/sidebarPreference";
 import { codeSegments } from "./lib/codeTokens";
 import { AiModelsPage } from "./components/AiConnections";
-import { chatAiMode } from "./lib/aiConnections";
+import { InfoTip } from "./components/InfoTip";
+import { TaskAssistantPage } from "./components/TaskAssistant";
+import { MissionFields, MissionsPanel } from "./components/TelegramMissions";
+import { CheckInFields, CheckInsPanel } from "./components/TelegramCheckIns";
+import {
+  TASK_CATEGORIES,
+  countByCategory,
+  filterTasks,
+  pruneSelection,
+  sortTasks,
+  type TaskCategory,
+} from "./lib/taskList";
+import {
+  checkInAction,
+  checkInFormFromAction,
+  defaultCheckInForm,
+  validateCheckInForm,
+} from "./lib/checkIns";
+import {
+  defaultMissionForm,
+  missionAction,
+  missionFormFromAction,
+  validateMissionForm,
+} from "./lib/missions";
+import { chatAiMode, coveredByEveryone } from "./lib/aiConnections";
 import { useTelegramAiAccess } from "./lib/aiAccessStore";
 import {
   fitWithin,
@@ -313,6 +339,8 @@ function App() {
             onNavigate={setActivePage}
           />
         );
+      case "assistant":
+        return <TaskAssistantPage />;
       case "ai-models":
         return <AiModelsPage />;
       case "tasks":
@@ -407,11 +435,11 @@ function App() {
         <div className="sidebar-footer">
           <div className="privacy-note" title={sidebarCollapsed ? t("Local-first workspace") : undefined}>
             <LockKeyhole size={15} />
-            <span className="sidebar-text">{t("Local-first workspace")}</span>
+            <span className="sidebar-text">
+              {t("Local-first workspace")}
+              <InfoTip text={t("WALL-E is a third-party application. Connections are always user-authorized.")} />
+            </span>
           </div>
-          <p>
-            {t("WALL-E is a third-party application. Connections are always user-authorized.")}
-          </p>
         </div>
       </aside>
       <div className="app-main">
@@ -745,13 +773,13 @@ function AccountsPage({
           <div className="panel-heading">
             <div>
               <span className="eyebrow">{t("Telegram accounts")}</span>
-              <h2>{t("Account sessions")}</h2>
+              <h2>
+                {t("Account sessions")}
+                <InfoTip text={t("Each account has its own TDLib session and vault key. Add another account only when the authorization gate is ready.")} />
+              </h2>
             </div>
             <span className="status-pill">{t("{count} known", { count: accounts.length })}</span>
           </div>
-          <p className="panel-copy">
-            {t("Each account has its own TDLib session and vault key. Add another account only when the authorization gate is ready.")}
-          </p>
           <div className="account-list">
             {accounts.map((account) => (
               <div className="account-row" key={account.account_id}>
@@ -962,6 +990,10 @@ function ChatsPage({
     setAiDraft(suggestion ? { chat: chatKey, suggestion } : null);
   const chatMode = aiAccess?.enabled ? chatAiMode(aiAccess, accountId, chatId) : "off";
   const chatAiAllowed = chatMode !== "off";
+  const everyoneCovers =
+    chatMode === "off" &&
+    !!selectedChat &&
+    coveredByEveryone(aiAccess, accountId, chatId, selectedChat.kind);
   const setChatMode = (mode: TelegramChatAiMode) => {
     if (!accountId || !chatId) return;
     void setTelegramChatAiMode(accountId, chatId, mode)
@@ -1135,11 +1167,19 @@ function ChatsPage({
                           key={option.mode}
                           className={chatMode === option.mode ? `is-selected is-${option.mode}` : undefined}
                           aria-pressed={chatMode === option.mode}
-                          disabled={option.mode === "auto" && selectedChat.kind !== "direct"}
+                          disabled={
+                            option.mode === "auto" &&
+                            selectedChat.kind !== "direct" &&
+                            selectedChat.kind !== "group"
+                          }
                           title={
-                            option.mode === "auto" && selectedChat.kind !== "direct"
-                              ? t("Automatic replies are only available in one-to-one chats.")
-                              : t(option.hint)
+                            option.mode === "auto" &&
+                            selectedChat.kind !== "direct" &&
+                            selectedChat.kind !== "group"
+                              ? t("Automatic replies are available in one-to-one chats and in groups you own or administer.")
+                              : option.mode === "auto" && selectedChat.kind === "group"
+                                ? t("Only in groups you own or administer. AI answers only when someone mentions you or replies to your message.")
+                                : t(option.hint)
                           }
                           onClick={() => setChatMode(option.mode)}
                         >
@@ -1179,9 +1219,22 @@ function ChatsPage({
                           seconds: aiAccess.auto_reply.delay_seconds,
                         })
                       : t("This chat is set to Auto, but automatic replies are turned off on the AI Models page.")}
+                    {selectedChat.kind === "group" && (
+                      <span className="auto-reply-group-note">
+                        {t("In this group AI answers only messages that mention you or reply to you, as a reply to that message. Members' recent messages are sent to the AI provider.")}
+                      </span>
+                    )}
                   </div>
                 )}
-                {chatMode === "auto" && (
+                {everyoneCovers && (
+                  <div className="auto-reply-banner">
+                    <Bot size={14} aria-hidden="true" />
+                    {t("\"Reply to everyone\" is on: AI replies to this person on your behalf after {seconds} s unless you read the message first. Choose Off to stop it for this chat.", {
+                      seconds: aiAccess?.auto_reply.delay_seconds ?? 0,
+                    })}
+                  </div>
+                )}
+                {(chatMode === "auto" || everyoneCovers) && (
                   <ChatAiNotePanel key={chatKey} accountId={accountId} chatId={chatId} />
                 )}
                 {replyTo && (
@@ -1813,13 +1866,11 @@ function ChatAiNotePanel({ accountId, chatId }: { accountId: string; chatId: str
               setDraft(event.target.value);
             }}
           />
-          <small className="field-hint">
-            {t("Only you see this note. It is kept in encrypted storage and sent to the AI provider with automatic replies in this chat, together with the last 15 messages.")}
-          </small>
           <div className="control-row">
             <Button disabled={busy || draft.trim() === saved} onClick={save}>
               {busy ? t("Working…") : t("Save note")}
             </Button>
+            <InfoTip text={t("Only you see this note. It is kept in encrypted storage and sent to the AI provider with automatic replies in this chat, together with the last 15 messages.")} />
             {status && <span role="status" className="inline-message">{status}</span>}
           </div>
         </div>
@@ -1909,6 +1960,7 @@ function TelegramAuthorizationPage({
 }
 function TasksPage() {
   const { t } = useI18n();
+  const [tab, setTab] = useState<(typeof TASK_PAGE_TABS)[number]["id"]>("tasks");
   return (
     <>
       <PageHeader
@@ -1916,10 +1968,30 @@ function TasksPage() {
         title={t("Scheduled automation")}
         description={t("Create reminders, standalone AI requests, and synthetic messenger actions that run inside the existing local runtime.")}
       />
-      <TasksPanel />
+      <div className="page-tabs" role="tablist" aria-label={t("Tasks")}>
+        {TASK_PAGE_TABS.map((item) => (
+          <button
+            key={item.id}
+            role="tab"
+            aria-selected={tab === item.id}
+            className={tab === item.id ? "is-selected" : ""}
+            onClick={() => setTab(item.id)}
+          >
+            {t(item.label)}
+          </button>
+        ))}
+      </div>
+      {tab === "tasks" && <TasksPanel />}
+      {tab === "check_ins" && <CheckInsPanel />}
+      {tab === "conversations" && <MissionsPanel />}
     </>
   );
 }
+const TASK_PAGE_TABS = [
+  { id: "tasks", label: "Scheduled tasks" },
+  { id: "check_ins", label: "Assignment results" },
+  { id: "conversations", label: "AI conversations" },
+] as const;
 function AutomationPage({
   status,
   settings,
@@ -2092,10 +2164,11 @@ function SettingsPage({
           </div>
         </section>
         <section className="panel">
-          <SectionHeading eyebrow={t("Language")} title={t("Interface language")} />
-          <p className="panel-copy">
-            {t("Choose the language used across the WALL-E interface.")}
-          </p>
+          <SectionHeading
+            eyebrow={t("Language")}
+            title={t("Interface language")}
+            info={t("Choose the language used across the WALL-E interface.")}
+          />
           <div className="theme-choice-grid language-choice-grid">
             {LANGUAGES.map((option) => (
               <button
@@ -2117,6 +2190,7 @@ function SettingsPage({
           <div className="toggle-stack">
             <Toggle
               label={t("Start with my user session")}
+          info={t("Starts WALL-E automatically when you log in to the computer.")}
               checked={settings.autostart_enabled}
               onChange={(checked) =>
                 updateSetting({ ...settings, autostart_enabled: checked })
@@ -2124,6 +2198,7 @@ function SettingsPage({
             />
             <Toggle
               label={t("Close the window to tray")}
+          info={t("Closing the window keeps WALL-E running in the tray, so automatic replies and tasks continue. Quit from the tray menu.")}
               checked={settings.close_to_tray}
               onChange={(checked) =>
                 updateSetting({ ...settings, close_to_tray: checked })
@@ -2131,6 +2206,7 @@ function SettingsPage({
             />
             <Toggle
               label={t("Show status notifications")}
+          info={t("Shows desktop notifications from WALL-E, for example about automatic replies and conversation tasks.")}
               checked={settings.notifications_enabled}
               onChange={(checked) =>
                 updateSetting({ ...settings, notifications_enabled: checked })
@@ -2140,10 +2216,11 @@ function SettingsPage({
         </section>
       </section>
       <section className="panel danger-panel">
-        <SectionHeading eyebrow={t("Safety")} title={t("Emergency controls")} />
-        <p className="panel-copy">
-          {t("Use the emergency stop when you need to prevent new automation dispatch immediately.")}
-        </p>
+        <SectionHeading
+          eyebrow={t("Safety")}
+          title={t("Emergency controls")}
+          info={t("Use the emergency stop when you need to prevent new automation dispatch immediately.")}
+        />
         <Button
           variant={status.emergency_stop ? "warning" : "danger"}
           icon={
@@ -2255,6 +2332,7 @@ function RuntimeCard({
       <div className="toggle-grid">
         <Toggle
           label={t("Start with user session")}
+          info={t("Starts WALL-E automatically when you log in to the computer.")}
           checked={settings.autostart_enabled}
           onChange={(checked) =>
             updateSetting({ ...settings, autostart_enabled: checked })
@@ -2262,6 +2340,7 @@ function RuntimeCard({
         />
         <Toggle
           label={t("Close to tray")}
+          info={t("Closing the window keeps WALL-E running in the tray, so automatic replies and tasks continue. Quit from the tray menu.")}
           checked={settings.close_to_tray}
           onChange={(checked) =>
             updateSetting({ ...settings, close_to_tray: checked })
@@ -2269,6 +2348,7 @@ function RuntimeCard({
         />
         <Toggle
           label={t("Status notifications")}
+          info={t("Shows desktop notifications from WALL-E, for example about automatic replies and conversation tasks.")}
           checked={settings.notifications_enabled}
           onChange={(checked) =>
             updateSetting({ ...settings, notifications_enabled: checked })
@@ -2296,10 +2376,12 @@ function TelegramPanel({
           </span>
           <div>
             <span className="eyebrow">{t("Telegram · official TDLib")}</span>
-            <h2>{t("Telegram account")}</h2>
-            <p>
-              {t("WALL-E presents TDLib's authorization state without impersonating Telegram or importing browser sessions.")}
-            </p>
+            <h2>
+              {t("Telegram account")}
+              <InfoTip
+                text={`${t("WALL-E presents TDLib's authorization state without impersonating Telegram or importing browser sessions.")} ${t("The authorization experience opens on its own page. Account status comes from TDLib.")}`}
+              />
+            </h2>
           </div>
         </div>
         <StateBadge
@@ -2345,9 +2427,6 @@ function TelegramPanel({
           <ExternalLink size={15} /> {t("Read official TDLib authorization guidance")}
         </a>
       </div>
-      <span className="inline-message">
-        {t("The authorization experience opens on its own page. Account status comes from TDLib.")}
-      </span>
     </section>
   );
 }
@@ -2608,10 +2687,10 @@ function TelegramAuthorizationFlow({
         </span>
         <div>
           <span className="eyebrow">{t("WALL-E · third-party client")}</span>
-          <h2>{t("Authorize Telegram securely")}</h2>
-          <p>
-            {t("Your approval happens here in WALL-E. Telegram remains the service you are connecting to.")}
-          </p>
+          <h2>
+            {t("Authorize Telegram securely")}
+            <InfoTip text={t("Your approval happens here in WALL-E. Telegram remains the service you are connecting to.")} />
+          </h2>
         </div>
       </div>
       <div
@@ -3017,10 +3096,10 @@ function PhoneAuthorizationView({
   return (
     <div className="phone-flow">
       <span className="eyebrow">{t("Phone authorization")}</span>
-      <h3>{t("Enter your Telegram number")}</h3>
-      <p>
-        {t("Use the international format for the account you own. Telegram will deliver the next verification step through its official flow.")}
-      </p>
+      <h3>
+        {t("Enter your Telegram number")}
+        <InfoTip text={t("Use the international format for the account you own. Telegram will deliver the next verification step through its official flow.")} />
+      </h3>
       <div className="phone-input-row">
         <select
           aria-label={t("Country calling code")}
@@ -3116,8 +3195,10 @@ function MessengerConnectionCard({
           <span className={`platform-icon ${tone}`}>{icon}</span>
           <div>
             <span className="eyebrow">{name}</span>
-            <h2>{accountType}</h2>
-            <p>{description}</p>
+            <h2>
+              {accountType}
+              <InfoTip text={description} />
+            </h2>
           </div>
         </div>
         <StateBadge value={availability} />
@@ -3193,10 +3274,10 @@ function MaxAccountPanel() {
           </span>
           <div>
             <span className="eyebrow">{t("MAX Bot API")}</span>
-            <h2>{t("Bot connection")}</h2>
-            <p>
-              {t("Only user-provided bot credentials are accepted. Tokens are written directly to the native credential vault.")}
-            </p>
+            <h2>
+              {t("Bot connection")}
+              <InfoTip text={t("Only user-provided bot credentials are accepted. Tokens are written directly to the native credential vault.")} />
+            </h2>
           </div>
         </div>
         <StateBadge
@@ -3204,7 +3285,8 @@ function MaxAccountPanel() {
         />
       </div>
       <div className="form-grid three">
-        <Field label={t("Account identifier")}>
+        <Field label={t("Account identifier")}
+          info={t("Your own name for this MAX bot account inside WALL-E, for example max-default.")}>
           <input
             aria-label={t("MAX account identifier")}
             value={accountId}
@@ -3213,7 +3295,8 @@ function MaxAccountPanel() {
             className="ui-input"
           />
         </Field>
-        <Field label={t("Bot token")}>
+        <Field label={t("Bot token")}
+          info={t("The token of your MAX bot. It goes straight to the system keyring and is never shown in the app.")}>
           <input
             aria-label={t("MAX bot token")}
             type="password"
@@ -3361,10 +3444,10 @@ function SyntheticTelegramPanel({
       <div className="panel-heading">
         <div>
           <span className="eyebrow">{t("Mock adapter")}</span>
-          <h2>{t("Local chat workspace")}</h2>
-          <p>
-            {t("Deterministic in-memory fixtures for product testing. This panel never calls TDLib, a network, or a live account.")}
-          </p>
+          <h2>
+            {t("Local chat workspace")}
+            <InfoTip text={t("Deterministic in-memory fixtures for product testing. This panel never calls TDLib, a network, or a live account.")} />
+          </h2>
         </div>
         <StateBadge value="Synthetic only" />
       </div>
@@ -3576,13 +3659,24 @@ function TasksPanel() {
     () => Intl.DateTimeFormat().resolvedOptions().timeZone || "Asia/Tashkent",
   );
   const [enabled, setEnabled] = useState(true);
+  const [mission, setMission] = useState(defaultMissionForm);
+  const [checkIn, setCheckIn] = useState(defaultCheckInForm);
   const [message, setMessage] = useState(t("Loading tasks…"));
   const [history, setHistory] = useState<Record<string, TaskRun[]>>({});
   const [busy, setBusy] = useState(false);
+  const [formOpen, setFormOpen] = useState(false);
+  const [category, setCategory] = useState<TaskCategory>("all");
+  const [selected, setSelected] = useState<Set<string>>(() => new Set());
+  const formRef = useRef<HTMLDivElement | null>(null);
+  const sorted = useMemo(() => sortTasks(tasks), [tasks]);
+  const counts = useMemo(() => countByCategory(tasks), [tasks]);
+  const visible = useMemo(() => filterTasks(sorted, category), [sorted, category]);
+  const visibleSelected = visible.filter((task) => selected.has(task.id));
   const refresh = () => {
     void getTasks()
       .then((next) => {
         setTasks(next);
+        setSelected((current) => pruneSelection(current, next));
         setMessage(t("Tasks are stored in protected local SQLite storage."));
       })
       .catch(() =>
@@ -3604,16 +3698,66 @@ function TasksPanel() {
     setTitle("WALL-E task");
     setBody("A scheduled synthetic reminder.");
     setPrompt("Summarize this scheduled synthetic note.");
+    setMission(defaultMissionForm());
+    setCheckIn(defaultCheckInForm());
     setEnabled(true);
   };
+  const openForm = () => {
+    setFormOpen(true);
+    window.setTimeout(() => formRef.current?.scrollIntoView({ behavior: "smooth", block: "start" }), 0);
+  };
+  const closeForm = () => {
+    clearForm();
+    setFormOpen(false);
+  };
+  const toggleSelected = (id: string) =>
+    setSelected((current) => {
+      const next = new Set(current);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  const selectAllVisible = (on: boolean) =>
+    setSelected((current) => {
+      const next = new Set(current);
+      for (const task of visible) {
+        if (on) next.add(task.id);
+        else next.delete(task.id);
+      }
+      return next;
+    });
+  const deleteSelected = async () => {
+    const targets = visibleSelected;
+    if (targets.length === 0) return;
+    if (!window.confirm(t("Delete {count} selected tasks? Their run history and assignment results are deleted too.", { count: targets.length })))
+      return;
+    setBusy(true);
+    let failed = 0;
+    for (const task of targets) {
+      try {
+        await deleteTask(task.id);
+      } catch {
+        failed += 1;
+      }
+    }
+    if (editing && targets.some((task) => task.id === editing.id)) closeForm();
+    setBusy(false);
+    refresh();
+    setMessage(
+      failed === 0
+        ? t("{count} tasks deleted.", { count: targets.length })
+        : t("{failed} of {count} tasks could not be deleted.", { failed, count: targets.length }),
+    );
+  };
   const loadTask = (task: ScheduledTask) => {
+    openForm();
     setEditing(task);
     setName(task.name);
     setTimezone(task.timezone);
     setEnabled(task.state === "enabled");
     setScheduleType(task.schedule.type);
     if (task.schedule.type === "one_time")
-      setFirstDue(task.schedule.at.slice(0, 16));
+      setFirstDue(utcToLocalInput(task.schedule.at));
     if (task.schedule.type === "interval")
       setIntervalSeconds(String(task.schedule.seconds));
     if (task.schedule.type === "weekly")
@@ -3622,13 +3766,17 @@ function TasksPanel() {
       setLocalTime(
         `${String(task.schedule.hour).padStart(2, "0")}:${String(task.schedule.minute).padStart(2, "0")}`,
       );
-    setFirstDue(task.next_due_at?.slice(0, 16) || defaultTaskDateTime());
+    setFirstDue(utcToLocalInput(task.next_due_at));
     setActionType(task.action.type);
     if (task.action.type === "notification") {
       setTitle(task.action.title);
       setBody(task.action.body);
     }
     if (task.action.type === "ai_prompt") setPrompt(task.action.prompt);
+    const missionForm = missionFormFromAction(task.action);
+    if (missionForm) setMission(missionForm);
+    const checkInForm = checkInFormFromAction(task.action);
+    if (checkInForm) setCheckIn(checkInForm);
     if (task.action.type === "synthetic_messenger") {
       setAccountId(task.action.account_id);
       setChatId(task.action.chat_id);
@@ -3668,6 +3816,14 @@ function TasksPanel() {
       (!accountId.trim() || !chatId.trim() || !body.trim())
     )
       return t("Add the synthetic account, chat, and message.");
+    if (actionType === "telegram_mission") {
+      const problem = validateMissionForm(mission);
+      if (problem) return t(problem);
+    }
+    if (actionType === "telegram_check_in") {
+      const problem = validateCheckInForm(checkIn);
+      if (problem) return t(problem);
+    }
     return null;
   };
   const makeSchedule = (): TaskSchedule => {
@@ -3683,7 +3839,11 @@ function TasksPanel() {
     return { type: "weekly", weekday: Number(weekday), hour, minute };
   };
   const makeAction = (): TaskAction =>
-    actionType === "notification"
+    actionType === "telegram_check_in"
+      ? checkInAction(checkIn)
+      : actionType === "telegram_mission"
+      ? missionAction(mission)
+      : actionType === "notification"
       ? { type: "notification", title, body }
       : actionType === "ai_prompt"
         ? { type: "ai_prompt", prompt }
@@ -3720,7 +3880,7 @@ function TasksPanel() {
     void request
       .then(() => {
         setMessage(editing ? t("Task updated.") : t("Task created."));
-        clearForm();
+        closeForm();
         refresh();
       })
       .catch((error: unknown) =>
@@ -3765,17 +3925,53 @@ function TasksPanel() {
       <div className="panel-heading">
         <div>
           <span className="eyebrow">{t("Task scheduler")}</span>
-          <h2>{editing ? t("Edit task") : t("Create a task")}</h2>
-          <p>
-            {t("Persisted locally. Missed recurring occurrences are skipped safely and unfinished runs are recovered by the runtime.")}
-          </p>
+          <h2>
+            {editing ? t("Edit task") : formOpen ? t("Create a task") : t("Tasks")}
+            <InfoTip text={t("Persisted locally. Missed recurring occurrences are skipped safely and unfinished runs are recovered by the runtime.")} />
+          </h2>
         </div>
-        <Button variant="secondary" onClick={clearForm}>
-          {t("New task")}
-        </Button>
+        <div className="control-row">
+          <Button
+            variant="secondary"
+            icon={<MessagesSquare size={15} />}
+            onClick={() => {
+              clearForm();
+              setName(t("Conversation task"));
+              setActionType("telegram_mission");
+              openForm();
+            }}
+          >
+            {t("New conversation (AI)")}
+          </Button>
+          <Button
+            variant="secondary"
+            icon={<ListTodo size={15} />}
+            onClick={() => {
+              clearForm();
+              setName(t("Daily assignment"));
+              setScheduleType("daily");
+              setActionType("telegram_check_in");
+              openForm();
+            }}
+          >
+            {t("New assignment")}
+          </Button>
+          <Button
+            variant="secondary"
+            onClick={() => {
+              clearForm();
+              openForm();
+            }}
+          >
+            {t("New task")}
+          </Button>
+        </div>
       </div>
+      {formOpen && (
+      <div className="task-form" ref={formRef}>
       <div className="form-grid two">
-        <Field label={t("Task name")}>
+        <Field label={t("Task name")}
+          info={t("Your own name for the task, shown in the task list and run history.")}>
           <input
             aria-label={t("Task name")}
             value={name}
@@ -3784,7 +3980,8 @@ function TasksPanel() {
             className="ui-input"
           />
         </Field>
-        <Field label={t("Timezone")}>
+        <Field label={t("Timezone")}
+          info={t("The time zone for the task's times, for example Asia/Tashkent.")}>
           <input
             aria-label={t("Task timezone")}
             value={timezone}
@@ -3793,7 +3990,8 @@ function TasksPanel() {
             className="ui-input"
           />
         </Field>
-        <Field label={t("Schedule")}>
+        <Field label={t("Schedule")}
+          info={t("One-time runs once. Recurring interval repeats every N seconds. Daily and Weekly run at a set local time.")}>
           <select
             aria-label={t("Schedule type")}
             value={scheduleType}
@@ -3809,7 +4007,8 @@ function TasksPanel() {
           </select>
         </Field>
         {scheduleType === "interval" ? (
-          <Field label={t("Interval (seconds)")}>
+          <Field label={t("Interval (seconds)")}
+          info={t("How many seconds pass between runs.")}>
             <input
               aria-label={t("Interval seconds")}
               type="number"
@@ -3820,18 +4019,38 @@ function TasksPanel() {
             />
           </Field>
         ) : (
-          <Field label={t("First execution")}>
-            <input
-              aria-label={t("First execution")}
-              type="datetime-local"
-              value={firstDue}
-              onChange={(event) => setFirstDue(event.target.value)}
-              className="ui-input"
-            />
+          <Field label={t("First execution")}
+          info={t("The date and time of the first (or only) run. Type the hour and minutes in the time box.")}>
+            {/* Separate date and time inputs: the WebKitGTK picker for
+                `datetime-local` only offers a calendar, so the hour could
+                not be chosen. The state keeps the `YYYY-MM-DDTHH:MM` form. */}
+            <div className="date-time-row">
+              <input
+                aria-label={t("First execution date")}
+                type="date"
+                value={firstDue.slice(0, 10)}
+                onChange={(event) =>
+                  event.target.value &&
+                  setFirstDue(`${event.target.value}T${firstDue.slice(11, 16) || "09:00"}`)
+                }
+                className="ui-input"
+              />
+              <input
+                aria-label={t("First execution time")}
+                type="time"
+                value={firstDue.slice(11, 16)}
+                onChange={(event) =>
+                  event.target.value &&
+                  setFirstDue(`${firstDue.slice(0, 10)}T${event.target.value}`)
+                }
+                className="ui-input"
+              />
+            </div>
           </Field>
         )}
         {(scheduleType === "daily" || scheduleType === "weekly") && (
-          <Field label={t("Local time")}>
+          <Field label={t("Local time")}
+          info={t("The time of day the task runs, in the task's time zone.")}>
             <input
               aria-label={t("Local execution time")}
               type="time"
@@ -3842,7 +4061,8 @@ function TasksPanel() {
           </Field>
         )}
         {scheduleType === "weekly" && (
-          <Field label={t("Weekday")}>
+          <Field label={t("Weekday")}
+          info={t("The day of the week the task runs.")}>
             <select
               aria-label={t("Weekday")}
               value={weekday}
@@ -3859,13 +4079,19 @@ function TasksPanel() {
             </select>
           </Field>
         )}
-        <Field label={t("Action")}>
+        <Field label={t("Action")}
+          info={t("What the task does: a desktop notification, a standalone AI request, a conversation with a person (AI), an assignment with reminders to several people, or a synthetic test message.")}>
           <select
             aria-label={t("Task action")}
             value={actionType}
-            onChange={(event) =>
-              setActionType(event.target.value as TaskAction["type"])
-            }
+            onChange={(event) => {
+              const next = event.target.value as TaskAction["type"];
+              if (next === "telegram_mission" && name === "Synthetic reminder")
+                setName(t("Conversation task"));
+              if (next === "telegram_check_in" && name === "Synthetic reminder")
+                setName(t("Daily assignment"));
+              setActionType(next);
+            }}
             className="ui-input ui-select"
           >
             <option value="notification">{t("Desktop notification")}</option>
@@ -3873,10 +4099,17 @@ function TasksPanel() {
             <option value="synthetic_messenger">
               {t("Synthetic messenger action")}
             </option>
+            <option value="telegram_mission">
+              {t("Conversation with a person (AI)")}
+            </option>
+            <option value="telegram_check_in">
+              {t("Assignment and reminders")}
+            </option>
           </select>
         </Field>
-        {actionType === "ai_prompt" ? (
-          <Field label={t("Prompt")}>
+        {actionType === "telegram_mission" || actionType === "telegram_check_in" ? null : actionType === "ai_prompt" ? (
+          <Field label={t("Prompt")}
+          info={t("The text sent to the AI when the task runs. The run history shows whether it succeeded.")}>
             <textarea
               aria-label={t("Task AI prompt")}
               value={prompt}
@@ -3890,6 +4123,7 @@ function TasksPanel() {
             label={
               actionType === "notification" ? t("Message") : t("Synthetic message")
             }
+            info={t("The text of the notification, or of the test message for the synthetic messenger.")}
           >
             <textarea
               aria-label={t("Task body")}
@@ -3901,7 +4135,8 @@ function TasksPanel() {
           </Field>
         )}
         {actionType === "notification" && (
-          <Field label={t("Notification title")}>
+          <Field label={t("Notification title")}
+          info={t("The title of the desktop notification.")}>
             <input
               aria-label={t("Notification title")}
               value={title}
@@ -3913,7 +4148,8 @@ function TasksPanel() {
         )}
         {actionType === "synthetic_messenger" && (
           <>
-            <Field label={t("Synthetic account")}>
+            <Field label={t("Synthetic account")}
+          info={t("An account of the built-in test messenger. Synthetic actions never reach real messengers.")}>
               <input
                 aria-label={t("Synthetic account")}
                 value={accountId}
@@ -3921,7 +4157,8 @@ function TasksPanel() {
                 className="ui-input"
               />
             </Field>
-            <Field label={t("Synthetic chat")}>
+            <Field label={t("Synthetic chat")}
+          info={t("A chat of the built-in test messenger.")}>
               <input
                 aria-label={t("Synthetic chat")}
                 value={chatId}
@@ -3932,17 +4169,57 @@ function TasksPanel() {
           </>
         )}
       </div>
+      {actionType === "telegram_mission" && (
+        <MissionFields form={mission} onChange={setMission} />
+      )}
+      {actionType === "telegram_check_in" && (
+        <CheckInFields form={checkIn} onChange={setCheckIn} />
+      )}
       <div className="control-row form-actions">
-        <Toggle label={t("Enabled")} checked={enabled} onChange={setEnabled} />
+        <Toggle label={t("Enabled")}
+          info={t("Off keeps the task but does not run it.")} checked={enabled} onChange={setEnabled} />
         <Button disabled={busy} onClick={save}>
           {busy ? t("Saving…") : editing ? t("Save changes") : t("Create task")}
         </Button>
-        {editing && (
-          <Button variant="ghost" onClick={clearForm}>
-            {t("Cancel edit")}
-          </Button>
-        )}
+        <Button variant="ghost" onClick={closeForm}>
+          {editing ? t("Cancel edit") : t("Close")}
+        </Button>
       </div>
+      </div>
+      )}
+      {tasks.length > 0 && (
+        <div className="task-toolbar">
+          <div className="filter-chips" role="group" aria-label={t("Show tasks")}>
+            {TASK_CATEGORIES.filter((item) => item.id === "all" || counts[item.id] > 0).map((item) => (
+              <button
+                key={item.id}
+                className={category === item.id ? "filter-chip is-selected" : "filter-chip"}
+                aria-pressed={category === item.id}
+                onClick={() => setCategory(item.id)}
+              >
+                {t(item.label)} <span className="mono">{counts[item.id]}</span>
+              </button>
+            ))}
+          </div>
+          <div className="control-row">
+            <label className="task-select-all">
+              <input
+                type="checkbox"
+                checked={visible.length > 0 && visibleSelected.length === visible.length}
+                onChange={(event) => selectAllVisible(event.target.checked)}
+              />
+              {t("Select all")}
+            </label>
+            <Button
+              variant="danger"
+              disabled={busy || visibleSelected.length === 0}
+              onClick={() => void deleteSelected()}
+            >
+              {t("Delete selected ({count})", { count: visibleSelected.length })}
+            </Button>
+          </div>
+        </div>
+      )}
       <div className="task-list">
         {tasks.length === 0 ? (
           <EmptyState
@@ -3951,10 +4228,12 @@ function TasksPanel() {
             body={t("Create a task to schedule a local notification or synthetic action.")}
           />
         ) : (
-          tasks.map((task) => (
+          visible.map((task) => (
             <TaskRow
               key={task.id}
               task={task}
+              selected={selected.has(task.id)}
+              onSelect={() => toggleSelected(task.id)}
               history={history[task.id]}
               onToggle={toggle}
               onRun={run}
@@ -3965,7 +4244,14 @@ function TasksPanel() {
               }
               onDelete={() => {
                 if (window.confirm(t("Delete this task?")))
-                  void deleteTask(task.id).then(refresh);
+                  void deleteTask(task.id)
+                    .then(() => {
+                      if (editing?.id === task.id) closeForm();
+                      refresh();
+                    })
+                    .catch((error: unknown) =>
+                      setMessage(typeof error === "string" ? error : t("Task could not be deleted.")),
+                    );
               }}
             />
           ))
@@ -3979,6 +4265,8 @@ function TasksPanel() {
 }
 function TaskRow({
   task,
+  selected,
+  onSelect,
   history,
   onToggle,
   onRun,
@@ -3988,6 +4276,8 @@ function TaskRow({
   onDelete,
 }: {
   task: ScheduledTask;
+  selected: boolean;
+  onSelect: () => void;
   history?: TaskRun[];
   onToggle: (task: ScheduledTask) => void;
   onRun: (task: ScheduledTask) => void;
@@ -4001,6 +4291,12 @@ function TaskRow({
     <article className="task-row" data-status={statusTone(task.state)}>
       <div>
         <div className="task-title-row">
+          <input
+            type="checkbox"
+            aria-label={t("Select {name}", { name: task.name })}
+            checked={selected}
+            onChange={onSelect}
+          />
           <strong>{task.name}</strong>
           <StateBadge value={task.state} />
         </div>
@@ -4067,7 +4363,16 @@ function TaskRow({
   );
 }
 function defaultTaskDateTime() {
-  return new Date(Date.now() + 60_000).toISOString().slice(0, 16);
+  return localDateTimeInput(new Date(Date.now() + 60_000));
+}
+/** `datetime-local` value in the computer's own time zone (not UTC). */
+function localDateTimeInput(date: Date) {
+  const pad = (value: number) => String(value).padStart(2, "0");
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(date.getMinutes())}`;
+}
+function utcToLocalInput(value: string | null | undefined) {
+  const date = value ? new Date(value) : null;
+  return date && !Number.isNaN(date.getTime()) ? localDateTimeInput(date) : defaultTaskDateTime();
 }
 function formatTaskTime(value: string, locale: string) {
   return new Date(value).toLocaleString(locale);
@@ -4109,26 +4414,44 @@ export function Button({
     </button>
   );
 }
-export function Field({ label, children }: { label: string; children: ReactNode }) {
+export function Field({
+  label,
+  info,
+  children,
+}: {
+  label: string;
+  /** Explanation shown by the "i" button next to the label. */
+  info?: string;
+  children: ReactNode;
+}) {
   return (
     <label className="field">
-      <span>{label}</span>
+      <span className="field-label">
+        {label}
+        {info && <InfoTip text={info} />}
+      </span>
       {children}
     </label>
   );
 }
 export function Toggle({
   label,
+  info,
   checked,
   onChange,
 }: {
   label: string;
+  /** Explanation shown by the "i" button next to the label. */
+  info?: string;
   checked: boolean;
   onChange: (checked: boolean) => void;
 }) {
   return (
     <label className="toggle-control">
-      <span>{label}</span>
+      <span className="toggle-label">
+        {label}
+        {info && <InfoTip text={info} />}
+      </span>
       <input
         type="checkbox"
         checked={checked}
@@ -4152,8 +4475,10 @@ export function PageHeader({
     <div className="page-header">
       <div>
         <span className="eyebrow">{eyebrow}</span>
-        <h1>{title}</h1>
-        <p>{description}</p>
+        <h1>
+          {title}
+          <InfoTip text={description} />
+        </h1>
       </div>
       {action && <div>{action}</div>}
     </div>
@@ -4162,17 +4487,23 @@ export function PageHeader({
 export function SectionHeading({
   eyebrow,
   title,
+  info,
   action,
 }: {
   eyebrow: string;
   title: string;
+  /** Explanation shown by the "i" button next to the title. */
+  info?: string;
   action?: ReactNode;
 }) {
   return (
     <div className="section-heading">
       <div>
         <span className="eyebrow">{eyebrow}</span>
-        <h2>{title}</h2>
+        <h2>
+          {title}
+          {info && <InfoTip text={info} />}
+        </h2>
       </div>
       {action}
     </div>

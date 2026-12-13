@@ -27,7 +27,8 @@ use wall_e_core::value_objects::{DisplayName, MessageBody};
 
 use crate::{
     TelegramAccountInfo, TelegramAccountSettings, TelegramAuthState, TelegramAuthorizationSnapshot,
-    TelegramChat, TelegramChatPhoto, TelegramConnectionState, TelegramMedia, TelegramMediaFile,
+    TelegramChat, TelegramChatMember, TelegramChatPhoto, TelegramChatRole, TelegramConnectionState,
+    TelegramContactCard, TelegramMedia, TelegramMediaFile, TelegramMentionSpan, TelegramMentions,
     TelegramMessage, TelegramMessageKind, TelegramMinithumbnail, TelegramNotifyTarget,
     TelegramTransport, TelegramTransportError, TelegramUpdatePage,
 };
@@ -1153,6 +1154,187 @@ impl TelegramTransport for NativeTdJsonTransport {
         Ok(chat)
     }
 
+    async fn get_own_chat_role(
+        &self,
+        account_id: &AccountId,
+        chat_id: &wall_e_core::RemoteId,
+    ) -> Result<TelegramChatRole, TelegramTransportError> {
+        let Some(session) = self.session(account_id)? else {
+            return Err(TelegramTransportError::AuthRequired);
+        };
+        let me = self.request(&session, json!({ "@type": "getMe" })).await?;
+        let user_id = me.get("id").and_then(Value::as_i64).filter(|id| *id > 0);
+        let user_id = user_id.ok_or(TelegramTransportError::InvalidResponse)?;
+        let member = self
+            .request(
+                &session,
+                json!({
+                    "@type": "getChatMember",
+                    "chat_id": chat_id.as_str(),
+                    "member_id": { "@type": "messageSenderUser", "user_id": user_id },
+                }),
+            )
+            .await?;
+        Ok(parse_chat_role(&member))
+    }
+
+    async fn is_private_chat_with_person(
+        &self,
+        account_id: &AccountId,
+        chat_id: &wall_e_core::RemoteId,
+    ) -> Result<bool, TelegramTransportError> {
+        let Some(session) = self.session(account_id)? else {
+            return Err(TelegramTransportError::AuthRequired);
+        };
+        let chat = self
+            .request(&session, json!({ "@type": "getChat", "chat_id": chat_id.as_str() }))
+            .await?;
+        let Some(user_id) = parse_private_chat_user(&chat) else {
+            return Ok(false);
+        };
+        if OFFICIAL_TELEGRAM_USER_IDS.contains(&user_id) {
+            return Ok(false);
+        }
+        let me = self.request(&session, json!({ "@type": "getMe" })).await?;
+        let own_id = me.get("id").and_then(Value::as_i64).filter(|id| *id > 0);
+        // Saved Messages is the chat with oneself.
+        if own_id.ok_or(TelegramTransportError::InvalidResponse)? == user_id {
+            return Ok(false);
+        }
+        let user =
+            self.request(&session, json!({ "@type": "getUser", "user_id": user_id })).await?;
+        Ok(is_regular_person(&user))
+    }
+
+    async fn get_last_read_inbox_message_id(
+        &self,
+        account_id: &AccountId,
+        chat_id: &wall_e_core::RemoteId,
+    ) -> Result<i64, TelegramTransportError> {
+        let Some(session) = self.session(account_id)? else {
+            return Err(TelegramTransportError::AuthRequired);
+        };
+        let response = self
+            .request(&session, json!({ "@type": "getChat", "chat_id": chat_id.as_str() }))
+            .await?;
+        parse_last_read_inbox(&response).ok_or(TelegramTransportError::InvalidResponse)
+    }
+
+    async fn get_last_read_outbox_message_id(
+        &self,
+        account_id: &AccountId,
+        chat_id: &wall_e_core::RemoteId,
+    ) -> Result<i64, TelegramTransportError> {
+        let Some(session) = self.session(account_id)? else {
+            return Err(TelegramTransportError::AuthRequired);
+        };
+        let response = self
+            .request(&session, json!({ "@type": "getChat", "chat_id": chat_id.as_str() }))
+            .await?;
+        parse_last_read_outbox(&response).ok_or(TelegramTransportError::InvalidResponse)
+    }
+
+    async fn get_contact_card(
+        &self,
+        account_id: &AccountId,
+        chat_id: &wall_e_core::RemoteId,
+    ) -> Result<TelegramContactCard, TelegramTransportError> {
+        let Some(session) = self.session(account_id)? else {
+            return Err(TelegramTransportError::AuthRequired);
+        };
+        let chat = self
+            .request(&session, json!({ "@type": "getChat", "chat_id": chat_id.as_str() }))
+            .await?;
+        if chat.get("@type").and_then(Value::as_str) != Some("chat") {
+            return Err(TelegramTransportError::InvalidResponse);
+        }
+        let mut card =
+            TelegramContactCard { username: None, last_message_ms: parse_last_message_ms(&chat) };
+        if let Some(user_id) = parse_private_chat_user(&chat) {
+            let user =
+                self.request(&session, json!({ "@type": "getUser", "user_id": user_id })).await?;
+            card.username = parse_username(&user);
+        }
+        Ok(card)
+    }
+
+    async fn list_chat_members(
+        &self,
+        account_id: &AccountId,
+        chat_id: &wall_e_core::RemoteId,
+        limit: u32,
+    ) -> Result<Vec<TelegramChatMember>, TelegramTransportError> {
+        let Some(session) = self.session(account_id)? else {
+            return Err(TelegramTransportError::AuthRequired);
+        };
+        let limit = limit.clamp(1, MAX_LISTED_MEMBERS);
+        // Works for basic groups and supergroups alike.
+        let response = self
+            .request(
+                &session,
+                json!({
+                    "@type": "searchChatMembers",
+                    "chat_id": chat_id.as_str(),
+                    "query": "",
+                    "limit": limit,
+                }),
+            )
+            .await?;
+        let mut members = Vec::new();
+        for (user_id, is_admin) in parse_member_ids(&response)? {
+            let user =
+                self.request(&session, json!({ "@type": "getUser", "user_id": user_id })).await?;
+            if let Some(member) = parse_member_user(&user, user_id) {
+                members.push(TelegramChatMember { is_admin, ..member });
+            }
+        }
+        Ok(members)
+    }
+
+    async fn get_message_viewers(
+        &self,
+        account_id: &AccountId,
+        chat_id: &wall_e_core::RemoteId,
+        message_id: &wall_e_core::RemoteId,
+    ) -> Result<Vec<i64>, TelegramTransportError> {
+        let Some(session) = self.session(account_id)? else {
+            return Err(TelegramTransportError::AuthRequired);
+        };
+        let message_id = message_id
+            .as_str()
+            .parse::<i64>()
+            .map_err(|_| TelegramTransportError::InvalidResponse)?;
+        let response = self
+            .request(
+                &session,
+                json!({
+                    "@type": "getMessageViewers",
+                    "chat_id": chat_id.as_str(),
+                    "message_id": message_id,
+                }),
+            )
+            .await?;
+        parse_message_viewers(&response).ok_or(TelegramTransportError::InvalidResponse)
+    }
+
+    async fn send_text_with_mentions(
+        &self,
+        account_id: &AccountId,
+        chat_id: &wall_e_core::RemoteId,
+        text: &str,
+        mentions: &[TelegramMentionSpan],
+        reply_to_message_id: Option<&wall_e_core::RemoteId>,
+    ) -> Result<(), TelegramTransportError> {
+        self.send_formatted(
+            account_id,
+            &RemoteTarget::Chat(chat_id.clone()),
+            text,
+            mentions,
+            reply_to_message_id,
+        )
+        .await
+    }
+
     async fn get_message(
         &self,
         account_id: &AccountId,
@@ -1298,6 +1480,17 @@ impl NativeTdJsonTransport {
         text: &str,
         reply_to_message_id: Option<&wall_e_core::RemoteId>,
     ) -> Result<(), TelegramTransportError> {
+        self.send_formatted(account_id, target, text, &[], reply_to_message_id).await
+    }
+
+    async fn send_formatted(
+        &self,
+        account_id: &AccountId,
+        target: &RemoteTarget,
+        text: &str,
+        mentions: &[TelegramMentionSpan],
+        reply_to_message_id: Option<&wall_e_core::RemoteId>,
+    ) -> Result<(), TelegramTransportError> {
         let Some(session) = self.session(account_id)? else {
             return Err(TelegramTransportError::AuthRequired);
         };
@@ -1312,7 +1505,11 @@ impl NativeTdJsonTransport {
             "chat_id": chat_id,
             "input_message_content": {
                 "@type": "inputMessageText",
-                "text": { "@type": "formattedText", "text": text },
+                "text": {
+                    "@type": "formattedText",
+                    "text": text,
+                    "entities": mention_entities(text, mentions)?,
+                },
             },
         });
         if let Some(message_id) = reply_to_message_id {
@@ -1469,6 +1666,245 @@ fn telegram_message_from_update(
     parse_telegram_message(message).map(Some)
 }
 
+/// Telegram's own accounts: service notifications (login codes, security
+/// alerts) and the official Telegram account. They are never answered.
+const OFFICIAL_TELEGRAM_USER_IDS: [i64; 2] = [777_000, 42_777];
+
+/// The other user of a `chatTypePrivate` chat; `None` for any other chat
+/// type (groups, channels, secret chats) or a malformed reply.
+fn parse_private_chat_user(chat: &Value) -> Option<i64> {
+    if chat.get("@type").and_then(Value::as_str) != Some("chat")
+        || chat.pointer("/type/@type").and_then(Value::as_str) != Some("chatTypePrivate")
+    {
+        return None;
+    }
+    chat.pointer("/type/user_id").and_then(Value::as_i64).filter(|id| *id > 0)
+}
+
+/// When the last message of a `chat` was sent, in milliseconds.
+fn parse_last_message_ms(chat: &Value) -> Option<i64> {
+    chat.pointer("/last_message/date")
+        .and_then(Value::as_i64)
+        .filter(|seconds| *seconds > 0)
+        .and_then(|seconds| seconds.checked_mul(1_000))
+}
+
+/// The first active public username of a `user`, without "@".
+fn parse_username(user: &Value) -> Option<String> {
+    if user.get("@type").and_then(Value::as_str) != Some("user") {
+        return None;
+    }
+    let active = user.pointer("/usernames/active_usernames").and_then(Value::as_array);
+    let name = active
+        .and_then(|names| names.iter().find_map(Value::as_str))
+        .or_else(|| user.get("username").and_then(Value::as_str))?;
+    let valid = (1..=64).contains(&name.len())
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+    valid.then(|| name.to_owned())
+}
+
+/// A `user` that is an ordinary person: not a bot, a deleted or unknown
+/// account, or Telegram support.
+fn is_regular_person(user: &Value) -> bool {
+    user.get("@type").and_then(Value::as_str) == Some("user")
+        && user.pointer("/type/@type").and_then(Value::as_str) == Some("userTypeRegular")
+        && user.get("is_support").and_then(Value::as_bool) != Some(true)
+}
+
+/// `last_read_inbox_message_id` of a `chat` object; TDLib updates it when the
+/// account reads the chat on any device. Missing or negative is invalid.
+fn parse_last_read_inbox(chat: &Value) -> Option<i64> {
+    if chat.get("@type").and_then(Value::as_str) != Some("chat") {
+        return None;
+    }
+    chat.get("last_read_inbox_message_id").and_then(Value::as_i64).filter(|id| *id >= 0)
+}
+
+/// Most members listed for a check-in (ADR-0037).
+const MAX_LISTED_MEMBERS: u32 = 200;
+
+/// `last_read_outbox_message_id` of a `chat` object: the newest outgoing
+/// message the other side has read.
+fn parse_last_read_outbox(chat: &Value) -> Option<i64> {
+    if chat.get("@type").and_then(Value::as_str) != Some("chat") {
+        return None;
+    }
+    chat.get("last_read_outbox_message_id").and_then(Value::as_i64).filter(|id| *id >= 0)
+}
+
+/// User IDs in a `chatMembers` response, without members who left or were
+/// banned and without chats (channels posting as a member).
+/// User IDs of current members, each with whether they are the owner or an
+/// administrator.
+fn parse_member_ids(response: &Value) -> Result<Vec<(i64, bool)>, TelegramTransportError> {
+    if response.get("@type").and_then(Value::as_str) != Some("chatMembers") {
+        return Err(TelegramTransportError::InvalidResponse);
+    }
+    let members = response
+        .get("members")
+        .and_then(Value::as_array)
+        .ok_or(TelegramTransportError::InvalidResponse)?;
+    let mut ids = Vec::new();
+    for member in members.iter().take(MAX_LISTED_MEMBERS as usize) {
+        if member.pointer("/member_id/@type").and_then(Value::as_str) != Some("messageSenderUser") {
+            continue;
+        }
+        let gone = matches!(
+            member.pointer("/status/@type").and_then(Value::as_str),
+            Some("chatMemberStatusLeft") | Some("chatMemberStatusBanned")
+        ) || (member.pointer("/status/@type").and_then(Value::as_str)
+            == Some("chatMemberStatusRestricted")
+            && member.pointer("/status/is_member").and_then(Value::as_bool) == Some(false));
+        if gone {
+            continue;
+        }
+        let is_admin = matches!(
+            member.pointer("/status/@type").and_then(Value::as_str),
+            Some("chatMemberStatusCreator") | Some("chatMemberStatusAdministrator")
+        );
+        if let Some(id) = member.pointer("/member_id/user_id").and_then(Value::as_i64)
+            && id > 0
+            && !ids.iter().any(|(known, _)| *known == id)
+        {
+            ids.push((id, is_admin));
+        }
+    }
+    Ok(ids)
+}
+
+/// A member's display name and kind from a `user` object; deleted accounts
+/// and malformed users are left out.
+fn parse_member_user(user: &Value, user_id: i64) -> Option<TelegramChatMember> {
+    if user.get("@type").and_then(Value::as_str) != Some("user")
+        || user.get("id").and_then(Value::as_i64) != Some(user_id)
+    {
+        return None;
+    }
+    let kind = user.pointer("/type/@type").and_then(Value::as_str);
+    if kind == Some("userTypeDeleted") {
+        return None;
+    }
+    let first = user.get("first_name").and_then(Value::as_str).unwrap_or_default();
+    let last = user.get("last_name").and_then(Value::as_str).unwrap_or_default();
+    let mut name: String = format!("{first} {last}")
+        .chars()
+        .filter(|c| !c.is_control())
+        .collect::<String>()
+        .trim()
+        .chars()
+        .take(128)
+        .collect();
+    if name.is_empty() {
+        name = format!("User {user_id}");
+    }
+    Some(TelegramChatMember { user_id, name, is_bot: kind == Some("userTypeBot"), is_admin: false })
+}
+
+/// User IDs of a `messageViewers` response.
+fn parse_message_viewers(response: &Value) -> Option<Vec<i64>> {
+    if response.get("@type").and_then(Value::as_str) != Some("messageViewers") {
+        return None;
+    }
+    let viewers = response.get("viewers")?.as_array()?;
+    Some(
+        viewers
+            .iter()
+            .take(1_000)
+            .filter_map(|viewer| viewer.get("user_id").and_then(Value::as_i64))
+            .filter(|id| *id > 0)
+            .collect(),
+    )
+}
+
+/// TDLib `textEntity` objects for mentions; spans outside the text are
+/// refused rather than sent.
+fn mention_entities(
+    text: &str,
+    mentions: &[TelegramMentionSpan],
+) -> Result<Vec<Value>, TelegramTransportError> {
+    let units = u32::try_from(text.encode_utf16().count()).unwrap_or(u32::MAX);
+    mentions
+        .iter()
+        .map(|mention| {
+            let end = mention.offset.checked_add(mention.length);
+            if mention.length == 0 || mention.user_id <= 0 || end.is_none_or(|end| end > units) {
+                return Err(TelegramTransportError::InvalidResponse);
+            }
+            Ok(json!({
+                "@type": "textEntity",
+                "offset": mention.offset,
+                "length": mention.length,
+                "type": { "@type": "textEntityTypeMentionName", "user_id": mention.user_id },
+            }))
+        })
+        .collect()
+}
+
+/// The role in a `chatMember` response; anything unexpected is `Other`.
+fn parse_chat_role(member: &Value) -> TelegramChatRole {
+    match member.pointer("/status/@type").and_then(Value::as_str) {
+        Some("chatMemberStatusCreator")
+            if member.pointer("/status/is_member").and_then(Value::as_bool) != Some(false) =>
+        {
+            TelegramChatRole::Owner
+        }
+        Some("chatMemberStatusAdministrator") => TelegramChatRole::Administrator,
+        Some("chatMemberStatusMember") => TelegramChatRole::Member,
+        _ => TelegramChatRole::Other,
+    }
+}
+
+const MAX_MENTIONS: usize = 20;
+const MAX_USERNAME_CHARS: usize = 32;
+
+/// Mentions in a `formattedText` (message text or caption). Entity offsets
+/// count UTF-16 code units of the raw text; malformed entities are skipped.
+fn parse_mentions(formatted: Option<&Value>) -> TelegramMentions {
+    let mut mentions = TelegramMentions::default();
+    let Some(formatted) = formatted else { return mentions };
+    let text: Vec<u16> =
+        formatted.get("text").and_then(Value::as_str).unwrap_or_default().encode_utf16().collect();
+    let entities = formatted.get("entities").and_then(Value::as_array);
+    for entity in entities.into_iter().flatten().take(64) {
+        if mentions.user_ids.len() + mentions.usernames.len() >= MAX_MENTIONS {
+            break;
+        }
+        match entity.pointer("/type/@type").and_then(Value::as_str) {
+            Some("textEntityTypeMentionName") => {
+                if let Some(id) = entity.pointer("/type/user_id").and_then(Value::as_i64)
+                    && id > 0
+                    && !mentions.user_ids.contains(&id)
+                {
+                    mentions.user_ids.push(id);
+                }
+            }
+            Some("textEntityTypeMention") => {
+                let offset = entity.get("offset").and_then(Value::as_u64);
+                let length = entity.get("length").and_then(Value::as_u64);
+                let (Some(offset), Some(length)) = (offset, length) else { continue };
+                let (Ok(offset), Ok(length)) = (usize::try_from(offset), usize::try_from(length))
+                else {
+                    continue;
+                };
+                let Some(units) = offset.checked_add(length).and_then(|end| text.get(offset..end))
+                else {
+                    continue;
+                };
+                let Ok(mention) = String::from_utf16(units) else { continue };
+                let username = mention.trim_start_matches('@').to_ascii_lowercase();
+                let valid = !username.is_empty()
+                    && username.len() <= MAX_USERNAME_CHARS
+                    && username.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+                if valid && !mentions.usernames.contains(&username) {
+                    mentions.usernames.push(username);
+                }
+            }
+            _ => {}
+        }
+    }
+    mentions
+}
+
 fn parse_telegram_message(message: &Value) -> Result<TelegramMessage, TelegramTransportError> {
     let ParsedContent { kind, text, media_name, media } =
         parse_message_content(message.get("content"))?;
@@ -1512,6 +1948,9 @@ fn parse_telegram_message(message: &Value) -> Result<TelegramMessage, TelegramTr
         media_name,
         media,
         reply_to_message_id,
+        mentions: parse_mentions(
+            message.pointer("/content/text").or_else(|| message.pointer("/content/caption")),
+        ),
     })
 }
 
@@ -1869,6 +2308,177 @@ fn restrict_directory(path: &Path) -> std::io::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn mentions_use_utf16_offsets_and_skip_bad_entities() {
+        // "Салом 👋 @Obiljon_Dev va Ali": the emoji is two UTF-16 units.
+        let text = "Салом 👋 @Obiljon_Dev va Ali";
+        let at = text.encode_utf16().take_while(|unit| *unit != u16::from(b'@')).count();
+        let formatted = json!({
+            "text": text,
+            "entities": [
+                { "offset": at, "length": 12, "type": { "@type": "textEntityTypeMention" } },
+                { "offset": 25, "length": 3,
+                  "type": { "@type": "textEntityTypeMentionName", "user_id": 777 } },
+                { "offset": 1000, "length": 5, "type": { "@type": "textEntityTypeMention" } },
+                { "offset": 0, "length": 3, "type": { "@type": "textEntityTypeBold" } },
+                { "offset": 0, "length": 5, "type": { "@type": "textEntityTypeMention" } }
+            ]
+        });
+        let mentions = parse_mentions(Some(&formatted));
+        assert_eq!(mentions.usernames, vec!["obiljon_dev".to_owned()]);
+        assert_eq!(mentions.user_ids, vec![777]);
+        assert!(mentions.includes(1, Some("@OBILJON_dev")));
+        assert!(mentions.includes(777, None));
+        assert!(!mentions.includes(1, Some("someone")));
+        assert_eq!(parse_mentions(None), TelegramMentions::default());
+    }
+
+    #[test]
+    fn only_private_chats_with_regular_people_count_as_persons() {
+        let chat = |kind: Value| parse_private_chat_user(&json!({ "@type": "chat", "type": kind }));
+        assert_eq!(chat(json!({ "@type": "chatTypePrivate", "user_id": 42 })), Some(42));
+        assert_eq!(chat(json!({ "@type": "chatTypePrivate", "user_id": 0 })), None);
+        assert_eq!(chat(json!({ "@type": "chatTypeSecret", "user_id": 42 })), None);
+        assert_eq!(chat(json!({ "@type": "chatTypeBasicGroup" })), None);
+        assert_eq!(chat(json!({ "@type": "chatTypeSupergroup", "is_channel": true })), None);
+        assert_eq!(parse_private_chat_user(&json!({ "@type": "error" })), None);
+
+        let user = |kind: &str, support: bool| {
+            is_regular_person(&json!({
+                "@type": "user", "type": { "@type": kind }, "is_support": support
+            }))
+        };
+        assert!(user("userTypeRegular", false));
+        assert!(!user("userTypeRegular", true));
+        assert!(!user("userTypeBot", false));
+        assert!(!user("userTypeDeleted", false));
+        assert!(!user("userTypeUnknown", false));
+        assert!(!is_regular_person(&json!({ "@type": "error" })));
+        assert!(OFFICIAL_TELEGRAM_USER_IDS.contains(&777_000));
+    }
+
+    #[test]
+    fn contact_cards_are_parsed_strictly() {
+        let chat = json!({"@type": "chat", "last_message": {"date": 1_765_000_000}});
+        assert_eq!(parse_last_message_ms(&chat), Some(1_765_000_000_000));
+        assert_eq!(parse_last_message_ms(&json!({"@type": "chat"})), None);
+        let user = json!({"@type": "user", "usernames": {"active_usernames": ["aziz_k", "other"]}});
+        assert_eq!(parse_username(&user).as_deref(), Some("aziz_k"));
+        let legacy = json!({"@type": "user", "username": "vali"});
+        assert_eq!(parse_username(&legacy).as_deref(), Some("vali"));
+        let bad = json!({"@type": "user", "usernames": {"active_usernames": ["no spaces!"]}});
+        assert_eq!(parse_username(&bad), None);
+        assert_eq!(parse_username(&json!({"@type": "chat", "username": "x"})), None);
+    }
+
+    #[test]
+    fn check_in_responses_are_parsed_strictly() {
+        let chat = json!({ "@type": "chat", "last_read_outbox_message_id": 77 });
+        assert_eq!(parse_last_read_outbox(&chat), Some(77));
+        assert_eq!(parse_last_read_outbox(&json!({ "@type": "error" })), None);
+
+        let members = json!({
+            "@type": "chatMembers",
+            "total_count": 5,
+            "members": [
+                { "member_id": { "@type": "messageSenderUser", "user_id": 11 },
+                  "status": { "@type": "chatMemberStatusMember" } },
+                { "member_id": { "@type": "messageSenderUser", "user_id": 12 },
+                  "status": { "@type": "chatMemberStatusLeft" } },
+                { "member_id": { "@type": "messageSenderChat", "chat_id": -100 },
+                  "status": { "@type": "chatMemberStatusMember" } },
+                { "member_id": { "@type": "messageSenderUser", "user_id": 13 },
+                  "status": { "@type": "chatMemberStatusRestricted", "is_member": false } },
+                { "member_id": { "@type": "messageSenderUser", "user_id": 14 },
+                  "status": { "@type": "chatMemberStatusAdministrator" } },
+                { "member_id": { "@type": "messageSenderUser", "user_id": 11 },
+                  "status": { "@type": "chatMemberStatusMember" } },
+            ],
+        });
+        assert_eq!(parse_member_ids(&members).unwrap(), vec![(11, false), (14, true)]);
+        let creator = json!({ "@type": "chatMembers", "members": [
+            { "member_id": { "@type": "messageSenderUser", "user_id": 21 },
+              "status": { "@type": "chatMemberStatusCreator" } } ] });
+        assert_eq!(parse_member_ids(&creator).unwrap(), vec![(21, true)]);
+        assert!(parse_member_ids(&json!({ "@type": "error" })).is_err());
+
+        let user = |id: i64, kind: &str, first: &str| {
+            json!({ "@type": "user", "id": id, "first_name": first, "last_name": "",
+                    "type": { "@type": kind } })
+        };
+        assert_eq!(
+            parse_member_user(&user(11, "userTypeRegular", "Aziz\n"), 11),
+            Some(TelegramChatMember {
+                user_id: 11,
+                name: "Aziz".to_owned(),
+                is_bot: false,
+                is_admin: false
+            })
+        );
+        assert!(parse_member_user(&user(15, "userTypeBot", "Bot"), 15).unwrap().is_bot);
+        assert_eq!(parse_member_user(&user(16, "userTypeDeleted", ""), 16), None);
+        assert_eq!(
+            parse_member_user(&user(17, "userTypeRegular", ""), 17).unwrap().name,
+            "User 17"
+        );
+        assert_eq!(parse_member_user(&user(18, "userTypeRegular", "X"), 19), None);
+
+        let viewers = json!({ "@type": "messageViewers", "viewers": [
+            { "user_id": 11, "view_date": 1 }, { "user_id": -3, "view_date": 1 } ] });
+        assert_eq!(parse_message_viewers(&viewers), Some(vec![11]));
+        assert_eq!(parse_message_viewers(&json!({ "@type": "error" })), None);
+
+        let entities = mention_entities(
+            "Hi Aziz",
+            &[TelegramMentionSpan { offset: 3, length: 4, user_id: 11 }],
+        )
+        .unwrap();
+        assert_eq!(entities[0]["type"]["user_id"], 11);
+        assert!(
+            mention_entities("Hi", &[TelegramMentionSpan { offset: 1, length: 4, user_id: 11 }])
+                .is_err()
+        );
+        assert!(mention_entities("Hi", &[]).unwrap().is_empty());
+    }
+
+    #[test]
+    fn last_read_inbox_comes_from_the_chat_object() {
+        let chat = |value: Value| {
+            parse_last_read_inbox(&json!({ "@type": "chat", "last_read_inbox_message_id": value }))
+        };
+        assert_eq!(chat(json!(1_048_576)), Some(1_048_576));
+        assert_eq!(chat(json!(0)), Some(0));
+        assert_eq!(chat(json!(-1)), None);
+        assert_eq!(chat(json!("12")), None);
+        assert_eq!(parse_last_read_inbox(&json!({ "@type": "chat" })), None);
+        assert_eq!(
+            parse_last_read_inbox(&json!({ "@type": "error", "last_read_inbox_message_id": 5 })),
+            None
+        );
+    }
+
+    #[test]
+    fn chat_roles_map_member_statuses() {
+        let role = |status: Value| parse_chat_role(&json!({ "status": status }));
+        assert_eq!(
+            role(json!({ "@type": "chatMemberStatusCreator", "is_member": true })),
+            TelegramChatRole::Owner
+        );
+        assert_eq!(
+            role(json!({ "@type": "chatMemberStatusCreator", "is_member": false })),
+            TelegramChatRole::Other
+        );
+        assert_eq!(
+            role(json!({ "@type": "chatMemberStatusAdministrator" })),
+            TelegramChatRole::Administrator
+        );
+        assert_eq!(role(json!({ "@type": "chatMemberStatusMember" })), TelegramChatRole::Member);
+        assert_eq!(role(json!({ "@type": "chatMemberStatusLeft" })), TelegramChatRole::Other);
+        assert_eq!(parse_chat_role(&json!({})), TelegramChatRole::Other);
+        assert!(TelegramChatRole::Administrator.is_owner_or_admin());
+        assert!(!TelegramChatRole::Member.is_owner_or_admin());
+    }
+
     use super::*;
 
     static OK_RESPONSE: &[u8] = b"{\"@type\":\"ok\"}\0";

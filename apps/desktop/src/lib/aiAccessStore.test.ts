@@ -6,7 +6,8 @@ const access = (enabled: boolean): TelegramAiAccess => ({
   enabled,
   chats: [],
   auto_chats: [],
-  auto_reply: { enabled, delay_seconds: 20, marker: true, custom_prompt: "" },
+  off_chats: [],
+  auto_reply: { enabled, delay_seconds: 20, marker: true, custom_prompt: "", everyone: false },
   decisions: {
     enabled: false,
     targets: [],

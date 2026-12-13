@@ -29,6 +29,7 @@ impl DesktopTaskExecutor {
 impl TaskActionExecutor for DesktopTaskExecutor {
     async fn execute(
         &self,
+        task_id: &wall_e_core::TaskId,
         action: &TaskAction,
         cancellation: &CancellationToken,
     ) -> Result<(), TaskExecutionError> {
@@ -47,32 +48,57 @@ impl TaskActionExecutor for DesktopTaskExecutor {
                     .map_err(|_| TaskExecutionError::Failed)
             }
             TaskAction::AiPrompt { prompt } => {
-                let (engine, configs, active) = {
-                    let runtime = self.ai.lock().map_err(|_| TaskExecutionError::Failed)?;
-                    let configs: Vec<_> =
-                        runtime.fallback_chain().into_iter().map(|(_, config)| config).collect();
-                    if configs.is_empty() {
-                        return Err(TaskExecutionError::Failed);
-                    }
-                    (
-                        runtime.engine.clone(),
-                        configs,
-                        runtime.begin_request().map_err(|_| TaskExecutionError::Failed)?,
-                    )
-                };
-                let messages = [wall_e_adapter_ai::AiMessage::new(
+                let messages = vec![wall_e_adapter_ai::AiMessage::new(
                     wall_e_adapter_ai::AiRole::User,
                     prompt.as_str(),
                 )];
-                let result = tokio::select! {
-                    _ = cancellation.cancelled() => Err(wall_e_adapter_ai::AiProviderError::Cancelled),
-                    _ = active.cancelled() => Err(wall_e_adapter_ai::AiProviderError::Cancelled),
-                    result = engine.complete_with_fallback(&configs, &messages, &active) => result,
-                };
-                if let Ok(runtime) = self.ai.lock() {
-                    runtime.finish_request();
-                }
-                result.map(|_| ()).map_err(|_| TaskExecutionError::Failed)
+                // Runs through the AI pool (ADR-0036); the task's own token
+                // cancels the request too.
+                crate::run_ai_request_with(
+                    &self.ai,
+                    messages,
+                    crate::AiRequestOptions { parent: Some(cancellation), ..Default::default() },
+                )
+                .await
+                .map(|_| ())
+                .map_err(|error| {
+                    if cancellation.is_cancelled() {
+                        TaskExecutionError::Cancelled
+                    } else {
+                        TaskExecutionError::FailedWith(String::from(error))
+                    }
+                })
+            }
+            TaskAction::TelegramMission {
+                account_id,
+                chat_id,
+                chat_title: _,
+                goal,
+                opening,
+                max_messages,
+                duration_hours,
+                nudge_hours,
+            } => crate::telegram_missions::start(
+                &self.app,
+                crate::telegram_missions::MissionStart {
+                    account_id,
+                    chat_id,
+                    goal,
+                    opening,
+                    max_messages: *max_messages,
+                    duration_hours: *duration_hours,
+                    nudge_hours: *nudge_hours,
+                },
+            )
+            .await
+            .map(|_| ())
+            .map_err(TaskExecutionError::FailedWith),
+            TaskAction::TelegramCheckIn { goal, .. } => {
+                let name: String =
+                    goal.lines().next().unwrap_or_default().chars().take(60).collect();
+                crate::telegram_check_ins::start(&self.app, task_id, name, action)
+                    .await
+                    .map_err(TaskExecutionError::FailedWith)
             }
             TaskAction::SyntheticMessenger { account_id, chat_id, body } => {
                 if cancellation.is_cancelled() {

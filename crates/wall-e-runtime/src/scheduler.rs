@@ -26,12 +26,19 @@ pub enum TaskExecutionError {
     PermissionDenied,
     #[error("task action failed")]
     Failed,
+    /// Failed with a reason safe to show the owner in the run history
+    /// (never credentials or message content).
+    #[error("{0}")]
+    FailedWith(String),
 }
 
 #[async_trait]
 pub trait TaskActionExecutor: Send + Sync {
+    /// Runs one due action. `task_id` identifies the scheduled task, so an
+    /// action that keeps state across runs (ADR-0037) can find its own.
     async fn execute(
         &self,
+        task_id: &TaskId,
         action: &TaskAction,
         cancellation: &CancellationToken,
     ) -> Result<(), TaskExecutionError>;
@@ -273,14 +280,14 @@ where
     let result = if cancellation.is_cancelled() || !gate.permits_execution() {
         Err(TaskExecutionError::Cancelled)
     } else {
-        executor.execute(&claim.task.action, cancellation).await
+        executor.execute(&claim.task.id, &claim.task.action, cancellation).await
     };
     let now = match &result {
         Ok(()) => TaskRunState::Succeeded,
         Err(TaskExecutionError::Cancelled | TaskExecutionError::PermissionDenied) => {
             TaskRunState::Cancelled
         }
-        Err(TaskExecutionError::Failed) => TaskRunState::Failed,
+        Err(TaskExecutionError::Failed | TaskExecutionError::FailedWith(_)) => TaskRunState::Failed,
     };
     let error = result.as_ref().err().map(ToString::to_string);
     let completed_at = clock.now();
@@ -337,6 +344,7 @@ mod tests {
     impl TaskActionExecutor for CountingExecutor {
         async fn execute(
             &self,
+            _task_id: &TaskId,
             _action: &TaskAction,
             cancellation: &CancellationToken,
         ) -> Result<(), TaskExecutionError> {

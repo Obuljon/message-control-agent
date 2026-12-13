@@ -1,0 +1,19 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "bundle": {
+    "active": true,
+    "targets": ["deb"],
+    "category": "SocialNetworking",
+    "shortDescription": "Local-first messaging automation",
+    "longDescription": "WALL-E is a local-first desktop app for user-approved Telegram messaging with AI assistance.",
+    "resources": {
+      "../../../.native/tdlib-build/libtdjson.so": "tdlib/libtdjson.so"
+    },
+    "linux": {
+      "deb": {
+        "depends": ["libssl3", "zlib1g", "libstdc++6", "gnome-keyring | kwalletmanager"],
+        "desktopTemplate": "linux/wall-e.desktop"
+      }
+    }
+  }
+}

@@ -12,9 +12,9 @@ use tokio_util::sync::CancellationToken;
 use wall_e_adapter_telegram::{
     NativeInitializationDiagnostics, NativeTdJsonTransport, NativeTdJsonTransportConfig,
     TelegramAccountInfo, TelegramAccountSettings, TelegramAuthState, TelegramAuthorizationSnapshot,
-    TelegramChat, TelegramMediaContent, TelegramMediaPlan, TelegramMediaUse, TelegramMessage,
-    TelegramNotifyTarget, TelegramTransport, TelegramTransportError, download_chat_photo,
-    download_planned_media, plan_media_download,
+    TelegramChat, TelegramChatRole, TelegramMediaContent, TelegramMediaPlan, TelegramMediaUse,
+    TelegramMessage, TelegramNotifyTarget, TelegramTransport, TelegramTransportError,
+    download_chat_photo, download_planned_media, plan_media_download,
 };
 use wall_e_core::ports::AccountRepository;
 use wall_e_core::{
@@ -533,6 +533,92 @@ impl TelegramAuthorizationHandle {
                 text,
                 reply_to_message_id,
             )
+            .await
+    }
+
+    pub(crate) async fn own_chat_role(
+        &self,
+        account_id: &AccountId,
+        chat_id: &RemoteId,
+    ) -> Result<TelegramChatRole, TelegramTransportError> {
+        self.authorized_transport(account_id).await?.get_own_chat_role(account_id, chat_id).await
+    }
+
+    pub(crate) async fn is_private_chat_with_person(
+        &self,
+        account_id: &AccountId,
+        chat_id: &RemoteId,
+    ) -> Result<bool, TelegramTransportError> {
+        self.authorized_transport(account_id)
+            .await?
+            .is_private_chat_with_person(account_id, chat_id)
+            .await
+    }
+
+    pub(crate) async fn last_read_inbox_message_id(
+        &self,
+        account_id: &AccountId,
+        chat_id: &RemoteId,
+    ) -> Result<i64, TelegramTransportError> {
+        self.authorized_transport(account_id)
+            .await?
+            .get_last_read_inbox_message_id(account_id, chat_id)
+            .await
+    }
+
+    pub(crate) async fn last_read_outbox_message_id(
+        &self,
+        account_id: &AccountId,
+        chat_id: &RemoteId,
+    ) -> Result<i64, TelegramTransportError> {
+        self.authorized_transport(account_id)
+            .await?
+            .get_last_read_outbox_message_id(account_id, chat_id)
+            .await
+    }
+
+    pub(crate) async fn contact_card(
+        &self,
+        account_id: &AccountId,
+        chat_id: &RemoteId,
+    ) -> Result<wall_e_adapter_telegram::TelegramContactCard, TelegramTransportError> {
+        self.authorized_transport(account_id).await?.get_contact_card(account_id, chat_id).await
+    }
+
+    pub(crate) async fn list_chat_members(
+        &self,
+        account_id: &AccountId,
+        chat_id: &RemoteId,
+    ) -> Result<Vec<wall_e_adapter_telegram::TelegramChatMember>, TelegramTransportError> {
+        self.authorized_transport(account_id)
+            .await?
+            .list_chat_members(account_id, chat_id, 200)
+            .await
+    }
+
+    pub(crate) async fn message_viewers(
+        &self,
+        account_id: &AccountId,
+        chat_id: &RemoteId,
+        message_id: &RemoteId,
+    ) -> Result<Vec<i64>, TelegramTransportError> {
+        self.authorized_transport(account_id)
+            .await?
+            .get_message_viewers(account_id, chat_id, message_id)
+            .await
+    }
+
+    pub(crate) async fn send_text_with_mentions(
+        &self,
+        account_id: &AccountId,
+        chat_id: &RemoteId,
+        text: &str,
+        mentions: &[wall_e_adapter_telegram::TelegramMentionSpan],
+        reply_to_message_id: Option<&RemoteId>,
+    ) -> Result<(), TelegramTransportError> {
+        self.authorized_transport(account_id)
+            .await?
+            .send_text_with_mentions(account_id, chat_id, text, mentions, reply_to_message_id)
             .await
     }
 

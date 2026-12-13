@@ -1863,3 +1863,556 @@ under `$XDG_DATA_HOME` so GNOME's dash shows the logo (debug builds:
 - Checks: `cargo fmt --all --check` exit 0; `cargo clippy -p wall-e-desktop
   --all-targets -- -D warnings` exit 0; `cargo test --workspace` 197 passed,
   0 failed, 2 ignored. Prompt text only: no startup smoke test required.
+
+## Automatic replies in groups the owner owns or administers (2026-12-12, ADR-0032 proposed)
+
+- Owner decisions: reply only when the owner is mentioned or replied to;
+  enable each group separately, accepting that members' messages reach the
+  AI provider. AGENTS.md rule and ADR-0027 point 3 amended accordingly.
+- Adapter (`adapters/telegram`): `TelegramMessage.mentions`
+  (`TelegramMentions`: mention-by-name user IDs and lowercase `@username`s,
+  parsed from text/caption entities with UTF-16 offsets, ≤ 20, malformed
+  entities skipped); `TelegramChatRole` and transport method
+  `get_own_chat_role` (native: `getMe` + `getChatMember`; default
+  `Unsupported`, so other transports fail closed). Tests:
+  `mentions_use_utf16_offsets_and_skip_bad_entities`,
+  `chat_roles_map_member_statuses`.
+- Desktop: `set_telegram_chat_ai_mode` allows Auto for groups only when the
+  role is owner/administrator; `offer` schedules group replies only for
+  messages with a mention or a reply (negative TDLib chat IDs);
+  `attempt` re-checks the role, finds the trigger with `group_trigger`
+  (newest incoming mention/reply-to-owner, none if the owner wrote after it
+  or it was already answered), skips quietly when there is none, uses the
+  group context (sender IDs), adds `GROUP_RULE`, disables owner decisions in
+  groups, records the answered ID before sending and sends as a reply to the
+  trigger. UI: Auto enabled for groups (channels still disabled) with a
+  group notice in the Auto banner. Tests:
+  `group_replies_answer_only_messages_addressed_to_the_owner`,
+  `group_chat_ids_are_negative`.
+- Checks: `cargo fmt --all --check` exit 0; `cargo clippy --workspace
+  --all-targets -- -D warnings` exit 0; `cargo clippy -p
+  wall-e-adapter-telegram --features native-tdlib --all-targets -- -D
+  warnings` exit 0; `cargo test --workspace` 201 passed, 0 failed,
+  2 ignored; `cargo test -p wall-e-adapter-telegram --features native-tdlib`
+  57 passed, 0 failed, 1 ignored; `apps/desktop`: `bun run lint` exit 0,
+  `bun run typecheck` exit 0, `bun test` 99 passed / 0 failed, `bun run
+  build` exit 0; secret guard PASS; `git diff --check` clean.
+- Startup smoke test (IPC and background-runtime change): separate
+  `CARGO_TARGET_DIR`, scratch `XDG_*`, `WALLE_ENABLE_TELEGRAM_AUTHORIZATION=0`,
+  empty Telegram API variables, `timeout 60 dbus-run-session --
+  wall-e-desktop`: exit 124, no panic. Not verified against live Telegram:
+  `getChatMember` and mention entities need the owner's live test in a real
+  group.
+
+## Linux release package (2026-12-12, ADR-0033 proposed)
+
+Owner decision: release builds allow live Telegram sign-in (the gate is open
+unless `WALLE_ENABLE_TELEGRAM_AUTHORIZATION=0`); the Telegram API ID/hash are
+compiled in at build time from the environment or `.env`; Linux `.deb` only for
+now. The package carries the API hash and is for the owner's own machines only;
+it must not be published.
+
+- `scripts/build-linux-release.sh`: reads the API values without printing them,
+  checks the ID is numeric and the source-built TDLib exists, then runs
+  `bun run tauri build --bundles deb`.
+- `tauri.linux.conf.json`: deb target, TDLib bundled as
+  `/usr/lib/WALL-E/tdlib/libtdjson.so`, dependencies `libssl3`, `zlib1g`,
+  `libstdc++6`, `gnome-keyring | kwalletmanager`; desktop template with
+  `StartupWMClass=wall-e-desktop`. The first build failed in the bundler with
+  `invalid category` (`Network`); it was changed to `SocialNetworking`, which
+  Tauri writes as `Categories=Network;`.
+- `linux_desktop_entry.rs`: a packaged install (release build, executable under
+  `/usr`) does not write the per-user `.desktop` entry.
+
+Checks:
+
+- `cargo fmt --all --check`: exit 0. Workspace clippy: exit 0. Workspace tests:
+  201 passed, 0 failed, 2 ignored.
+- `./scripts/build-linux-release.sh`: exit 0, produced
+  `target/release/bundle/deb/WALL-E_0.1.0_amd64.deb` (28.45 MiB). `dpkg-deb -c`
+  shows `usr/bin/wall-e-desktop`, `usr/lib/WALL-E/tdlib/libtdjson.so`,
+  `usr/share/applications/WALL-E.desktop` and icons.
+- The API hash does not appear in the build log; it is embedded in the binary,
+  as decided.
+- `bun run lint`: exit 0. `bun run typecheck`: exit 0. `bun run test`: 99
+  passed. `git diff --check`: exit 0.
+- Release binary startup smoke test (scratch XDG dirs,
+  `WALLE_ENABLE_TELEGRAM_AUTHORIZATION=0`, `timeout 60 dbus-run-session`):
+  exit 124 (still running at timeout), no panic.
+- Not tested: installing the `.deb` with `apt` (done by the owner), live sign-in
+  from the installed package, Windows packaging (deferred), signing.
+
+## Conversation tasks (ADR-0034)
+
+The Tasks page has a new action, "Conversation with a person (AI)": at the
+scheduled time an AI agent writes to one Telegram person about the owner's
+topic, then takes one bounded step per reply (reply / ask the owner / finish
+with a summary), within a message budget, a duration and one follow-up per
+silence. Missions are stored in SQLCipher (migration 0006), shown with their
+progress under "Conversation tasks", and can be stopped, resumed and deleted.
+The note about the person is edited in the task form with an AI draft.
+Also synced the owner's latest device changes (ADR-0029–0033) before the work.
+
+| Check | Result |
+|---|---|
+| `cargo fmt --all -- --check` / `cargo clippy --workspace --all-targets -- -D warnings` | PASS |
+| `cargo test --workspace` | PASS — mission plan parsing, prompt order, step bounds, single-step guard, task validation, storage round trip/binding/cascade |
+| `bun run lint` / `tsc -p tsconfig.app.json` / `bun run test` / `bun run build` | PASS — 102 frontend tests |
+| Browser preview with stubbed IPC (form, AI note draft, task creation, mission list, stop/resume) | PASS |
+| Desktop startup smoke test, live mission with a real Telegram account and AI provider | NOT RUN — owner desktop test |
+
+## Conversation tasks not visible: diagnosis (2026-12-13, ADR-0034 proposed)
+
+Report: the Tasks page did not show "New conversation (AI)", the "Conversation
+with a person (AI)" action or the "Conversation tasks" section.
+
+Findings:
+
+- No WALL-E process was running (`pgrep -fa wall-e`), and the `.deb` was not
+  installed (`dpkg -l` has no `wall-e`). The only launcher was the per-user
+  `~/.local/share/applications/wall-e-desktop.desktop`, which points at
+  `target/debug/wall-e-desktop`. That binary (03:46) was older than the last
+  `App.tsx` change (03:56). A debug binary run directly loads its UI from the
+  dev server, not from the bundled assets.
+- The code is present and wired: `TasksPage` renders `TasksPanel` and
+  `MissionsPanel` with no conditions, the "New conversation (AI)" button and
+  the `telegram_mission` option are in `TasksPanel`, the Uzbek translations
+  exist, and the built `dist` bundle contains the strings. No code change was
+  needed; the cause was running an out-of-date build.
+
+Checks:
+
+- `cargo fmt --all -- --check`: exit 0.
+- `cargo clippy --workspace --all-targets -- -D warnings`: exit 0.
+- `cargo test --workspace`: exit 0; 211 passed, 0 failed, 2 ignored (includes
+  `crates/wall-e-storage/tests/telegram_missions.rs`, which applies the
+  migrations through 0006).
+- `bun run lint`: exit 0. `bunx tsc -p tsconfig.app.json --noEmit`: exit 0.
+  `bun run test`: 14 files, 102 passed. `bun run build`: exit 0.
+- `bun run tauri dev` with scratch XDG dirs, a private D-Bus session and
+  `WALLE_ENABLE_TELEGRAM_AUTHORIZATION=0`: ran for 300 s until `timeout`, no
+  panic. The scratch keyring was locked, so the encrypted database was not
+  created (fail closed); migration 0006 could therefore not be confirmed from
+  this run's log. The window was not inspected visually (no screen access; the
+  Chrome extension was not connected).
+- `./scripts/build-linux-release.sh`: exit 0, `WALL-E_0.1.0_amd64.deb`
+  (28.66 MiB); the API hash is not in the build log.
+- Release binary smoke test (scratch XDG, `timeout 60 dbus-run-session`):
+  exit 124, no panic.
+- Not done by the agent: `sudo apt install` of the package (needs the owner's
+  password) and the live conversation-task test (needs owner consent).
+- Follow-up (owner's `tauri dev` run): Vite served the current `App.tsx` and
+  `TelegramMissions.tsx`; after the owner reloaded the window, the owner's
+  screenshot of the Tasks page shows the "Yangi suhbat (AI)" button next to
+  "Yangi vazifa". The earlier missing UI came from a stale page in the window,
+  not from the code.
+- Task form fix: the "First execution" field used `type="datetime-local"`,
+  whose WebKitGTK picker offers only a calendar, so the owner could set the
+  day but not the hour. It is now a `date` input plus a `time` input
+  (`.date-time-row`), both writing the same `YYYY-MM-DDTHH:MM` state; the
+  submitted value and its conversion are unchanged. New i18n keys "First
+  execution date" / "First execution time" (uz/ru). Checks: `bun run lint`
+  exit 0, `bunx tsc -p tsconfig.app.json --noEmit` exit 0, `bun run test` 102
+  passed, `bun run build` exit 0, `git diff --check` exit 0. Not yet confirmed
+  in the window by the owner.
+
+## Automatic replies wait for the owner to read (2026-12-13, ADR-0027 amended)
+
+Owner request: an automatic reply is sent only if the owner has not read the
+message within 20 seconds; if the owner reads it after that while the reply
+is still being prepared, the reply is cancelled.
+
+- The existing quiet period (`delay_seconds`, default 20 s, 5–600 s) is the
+  reading window. After it, `attempt` reads Telegram's
+  `last_read_inbox_message_id` for the chat and compares it with the message
+  the reply would answer (the newest incoming message, or the group trigger).
+  Read means skipped: "you read the message within N seconds". The check is
+  repeated after the AI answers, before sending or asking the owner for a
+  decision: "you read the message while the reply was being prepared; the
+  reply was cancelled". An unreadable read state fails closed (no reply).
+- Telegram adapter: new trait method `get_last_read_inbox_message_id`
+  (default `Unsupported`); the native transport uses `getChat`
+  (`parse_last_read_inbox`). Desktop: `TelegramAuthorizationHandle::
+  last_read_inbox_message_id`; `newest_incoming_id`, `is_read`, `owner_read`
+  in `telegram_auto_reply.rs`.
+- UI: a hint under "Wait before replying (seconds)" explains the rule (uz/ru
+  translations).
+- Limits: the AI request already running is not aborted (its cost is still
+  incurred); reading only inside WALL-E does not mark the chat read in
+  Telegram and does not count; conversation tasks (ADR-0034) are unchanged.
+- Tests: `reading_the_answered_message_cancels_the_reply` (desktop),
+  `last_read_inbox_comes_from_the_chat_object` (native adapter).
+
+Checks:
+
+- `cargo fmt --all -- --check`: exit 0.
+- `cargo clippy --workspace --all-targets -- -D warnings`: exit 0.
+- `cargo clippy -p wall-e-adapter-telegram --features native-tdlib
+  --all-targets -- -D warnings`: exit 0.
+- `cargo test --workspace`: exit 0; 213 passed, 0 failed, 2 ignored.
+- `cargo test -p wall-e-adapter-telegram --features native-tdlib`: 58 passed,
+  0 failed, 1 ignored.
+- `bun run lint`: exit 0. `bunx tsc -p tsconfig.app.json --noEmit`: exit 0.
+  `bun run test`: 102 passed. `bun run build`: exit 0. `git diff --check`:
+  exit 0.
+- Startup smoke test (separate `CARGO_TARGET_DIR`, scratch XDG dirs,
+  `WALLE_ENABLE_TELEGRAM_AUTHORIZATION=0`, `timeout 60 dbus-run-session`):
+  the first run exited 0 before the timeout after printing "A connection to
+  the bus can't be made" (no panic; cause not determined); the immediate
+  repeat ran until the timeout, exit 124, no panic.
+- Not tested live: reading a real chat during the window (needs the owner's
+  Telegram account).
+
+## Automatic replies to everyone in one-to-one chats (2026-12-13, ADR-0035 proposed)
+
+Owner request: WALL-E should also answer people whose chat the owner never
+opened (for example someone not in the contacts). Owner decision: every
+one-to-one chat with a user, except groups, bots, channels and Telegram's
+official notification chats.
+
+- `AutoReplySettings.everyone` (off by default) and
+  `TelegramAiAccess.off_chats`: choosing Off is now recorded, so
+  never-chosen chats differ from turned-off ones.
+  `allows_unset_chat_auto_reply` covers positive (one-to-one) chat IDs that
+  are in none of `chats`, `auto_chats`, `off_chats`, with global AI access
+  and automatic replies on.
+- `telegram_auto_reply.rs`: `offer` and `attempt` accept such chats; before
+  every reply `is_private_chat_with_person` must be true (otherwise quiet
+  skip, nothing logged); an unstored chat is fetched with `getChat` and
+  stored; groups are never covered; the switch is re-checked after the AI
+  answers. Reading-window and owner-read cancellation apply unchanged.
+- Telegram adapter: trait method `is_private_chat_with_person` (default
+  `Unsupported`); native: `getChat` → `chatTypePrivate`, not 777000/42777,
+  not the own user (Saved Messages), `getUser` → `userTypeRegular` and not
+  `is_support`.
+- UI: new toggle with an explanation on the AI Models page; a banner on
+  covered chats ("Choose Off to stop it for this chat"); the per-chat note
+  panel also shows there. `coveredByEveryone` helper with tests.
+- Docs: ADR-0035 (proposed); AGENTS.md Telegram rule updated.
+- Known limit: a chat turned Off before this change was stored like a
+  never-chosen chat; it is covered until the owner chooses Off again.
+
+Checks:
+
+- `cargo fmt --all -- --check`: exit 0.
+- `cargo clippy --workspace --all-targets -- -D warnings`: exit 0.
+- `cargo clippy -p wall-e-adapter-telegram --features native-tdlib
+  --all-targets -- -D warnings`: exit 0.
+- `cargo test --workspace`: exit 0; 215 passed, 0 failed, 2 ignored (new:
+  `reply_to_everyone_covers_only_unchosen_one_to_one_chats`).
+- `cargo test -p wall-e-adapter-telegram --features native-tdlib`: 59 passed,
+  0 failed, 1 ignored (new:
+  `only_private_chats_with_regular_people_count_as_persons`).
+- `bun run lint`: exit 0. `bunx tsc -p tsconfig.app.json --noEmit`: exit 0.
+  `bun run test`: 104 passed. `bun run build`: exit 0. `git diff --check`:
+  exit 0.
+- Startup smoke test (separate `CARGO_TARGET_DIR`, scratch XDG dirs,
+  `WALLE_ENABLE_TELEGRAM_AUTHORIZATION=0`, `timeout 60 dbus-run-session`):
+  exit 124, no panic.
+- Not tested live: a real first message from a non-contact.
+
+## "i" explanations next to every setting (2026-12-13)
+
+Owner request: every setting gets a round "i"; a click, or resting the
+pointer on it for two seconds, shows what the setting does.
+
+- `components/InfoTip.tsx`: a button inside the setting's label (the click
+  does not toggle or focus the setting). Click/Enter/Space opens at once and
+  stays open; hover opens after `HOVER_DELAY_MS` (2,000 ms) and closes on
+  leave; Escape, a click elsewhere, scrolling or resizing closes it. The text
+  is rendered into `<body>` (`role="tooltip"`, `aria-describedby`) so panels
+  cannot clip it; the theme class is copied and colours fall back to the base
+  tokens. `lib/infoTip.ts` `placeInfoTip` keeps it inside the window (below
+  the button, above near the bottom edge), with tests.
+- `Field` and `Toggle` take an optional `info`; all 47 settings rendered
+  with them (task form, conversation tasks, AI connections, Telegram AI and
+  automatic replies, owner decisions, playground, MAX bot, startup and
+  notifications on the Settings and Automation pages) now have one. 44 new
+  texts plus "About this setting", in English, Uzbek and Russian.
+- Not covered: controls that are not `Field`/`Toggle` (theme and language
+  pickers, chat AI mode buttons, answer list, about.md and chat note panels).
+
+Checks:
+
+- `bun run lint`: exit 0, no warnings (an `exhaustive-deps` warning in
+  `InfoTip` was fixed with `useCallback`).
+- `bunx tsc -p tsconfig.app.json --noEmit`: exit 0.
+- `bun run test`: 109 passed (new `infoTip.test.ts`).
+- `bun run build`: exit 0. `git diff --check`: exit 0.
+- No Rust, IPC or lifecycle code changed; no startup smoke test was needed.
+  Not yet checked in the window by the owner.
+- Follow-up (owner: the "i" exists so the UI shows less teaching text): the
+  explanations were moved out of the page into "i" buttons and the visible
+  copies removed. `PageHeader` descriptions (all pages) now show as an "i"
+  after the title; `SectionHeading` takes `info`; panel descriptions (AI
+  connections, Telegram AI access, owner decisions, about.md, answer list,
+  account sessions, language, emergency controls, Telegram account and
+  authorization, phone sign-in, platform cards, MAX bot, local chat
+  workspace, task form, conversation tasks, sidebar note, chat note, person
+  note) and the setting hints (reply delay, reply to everyone, limits, bell,
+  extra instructions, notify accounts, about.md editing, conversation-task
+  flow) are now "i" texts; where a setting already had one, the texts were
+  combined. Kept visible: status and error messages, counters, the file path,
+  the paused-task instruction and the demo values. The "i" label is now "More
+  information"; two superseded info texts were removed. Checks:
+  `bunx tsc -p tsconfig.app.json --noEmit` exit 0, `bun run lint` exit 0 with
+  no warnings, `bun run test` 109 passed, `bun run build` exit 0,
+  `git diff --check` exit 0. Not yet checked in the window.
+
+## Parallel AI connection pool (2026-12-13, ADR-0036 proposed)
+
+Owner request (ADR text supplied by the owner): all enabled AI connections
+work together; each request goes to a free connection, so several people are
+answered in parallel instead of one request at a time.
+
+- New `apps/desktop/src-tauri/src/ai_pool.rs`: `AiPool` (one semaphore per
+  connection with `max_concurrent` permits, a global cap of 16, least-loaded
+  choice with round-robin ties, cooldowns), `dispatch` (waits up to 60 s for
+  a free connection, moves to another untried connection on a fall-back
+  error, honours cancellation), `RequestRegistry` (one token per request) and
+  `ChatSlots` (one AI job per chat).
+- `AiConnection`/`AiConnectionInput.max_concurrent` (1-8, default 1, old
+  files load as 1); validated in `normalize_input`. `AiRuntime` lost
+  `active_request`/`begin_request`/`finish_request`/`cancel_request`; it now
+  holds `pool` and `requests`. Editing a connection or a successful test
+  clears its cooldown; deleting it forgets its slot.
+- `run_ai_request` (playground, suggestions, automatic replies, decisions,
+  missions) and the connection test go through `dispatch`; health is now also
+  recorded for connections that failed in a request that failed overall.
+  `AiCompletion.waited_ms` added. Scheduled AI-prompt tasks use the pool with
+  the task's token as parent.
+- `cancel_ai_request(request_id?)`: the playground sends its own ID and Stop
+  cancels only that request; no ID cancels all. Pause and emergency stop now
+  cancel every AI request in flight (also ones waiting for a connection).
+- Automatic replies: `AI_BUSY_RETRIES` removed; a busy pool logs Skipped "all
+  AI connections were busy"; the log entry has `waited_ms`. Missions:
+  `AI_BUSY_RETRIES` removed. Automatic replies, mission start/step/follow-up
+  and decided replies hold the chat's turn (wait up to 180 s, else skipped).
+- New IPC `get_ai_pool_usage` (no credential-vault access). UI: "Parallel
+  requests" field (1-8, with "i") in the connection editor; per connection
+  "b/c busy", "Resting N s" and "Resting until you edit or test it" badges,
+  refreshed every 3 s; the connection-list explanation now describes the
+  pool; the reply log shows "waited N s". Texts in English, Uzbek, Russian.
+- Docs: ADR-0036 (proposed, with implementation notes); amendment notes in
+  ADR-0018, ADR-0027 and ADR-0034.
+
+Checks:
+
+- `cargo fmt --all --check`: exit 0.
+- `cargo clippy --workspace --all-targets -- -D warnings`: exit 0.
+- `cargo test --workspace`: exit 0; 232 passed, 0 failed, 2 ignored (new: 16
+  `ai_pool` tests and `older_connections_run_one_request_at_a_time`).
+  During development two new tests were wrong (one locked the pool mutex
+  twice in one expression and hung; one dropped its permits early); both
+  were fixed in the tests, the pool code was unchanged.
+- `bunx tsc -p tsconfig.app.json --noEmit`: exit 0. `bun run lint`: exit 0.
+  `bun run test`: 111 passed (new clamp/cooldown helper tests).
+  `bun run build`: exit 0. `git diff --check`: exit 0.
+- Startup smoke test (separate `CARGO_TARGET_DIR`, scratch XDG dirs,
+  `WALLE_ENABLE_TELEGRAM_AUTHORIZATION=0`, empty Telegram API values,
+  `timeout 60 dbus-run-session`): exit 124 (alive for 60 s), no panic.
+- Native adapter crate unchanged; its separate check was not re-run.
+- Not tested live: several real people answered at once over several real
+  AI keys, a real rate limit, the badges in the window. The installed `.deb`
+  does not contain this change.
+
+## Check-in tasks proposed (2026-12-13, ADR-0037 proposed, not implemented)
+
+- `docs/adr/0037-check-in-tasks.md` added from the owner's text: a daily
+  assignment to a set of people (group post with mentions or direct
+  messages), rule-based answer tracking, read state where Telegram allows it,
+  up to 3 reminders to non-answered people only, and a report.
+- Owner choices recorded: both delivery modes offered; any answer counts by
+  default; AI writes the daily message from the goal; defaults 3 h / 2
+  reminders / 2 h; answer texts stored (encrypted, 30 days) and shown.
+- No code changed; no checks were needed. Implementation waits for the
+  owner's go-ahead.
+
+## Check-in tasks implemented (2026-12-13, ADR-0037, owner review pending)
+
+- Added the "Assignment and reminders" task action: a daily goal sent to
+  chosen people (one group post with mentions in a group the owner
+  administers, or a message in each existing one-to-one chat), rule-based
+  answer tracking, read state where Telegram allows it, up to 3 reminders
+  only to people who have not answered, and a report to the owner.
+- Files: `crates/wall-e-core/src/scheduler.rs`,
+  `crates/wall-e-runtime/src/scheduler.rs`,
+  `crates/wall-e-storage/migrations/0007_telegram_check_ins.sql`,
+  `crates/wall-e-storage/src/{lib,repositories}.rs`,
+  `crates/wall-e-storage/tests/telegram_check_ins.rs`,
+  `adapters/telegram/src/{lib,native}.rs`,
+  `apps/desktop/src-tauri/src/{telegram_check_ins,telegram_lifecycle,scheduler,lib}.rs`,
+  `apps/desktop/src/lib/{runtime,checkIns,checkIns.test}.ts`,
+  `apps/desktop/src/components/TelegramCheckIns.tsx`, `apps/desktop/src/App.tsx`,
+  `apps/desktop/src/lib/i18n/messages.ts`, `apps/desktop/src/index.css`,
+  `docs/adr/0037-check-in-tasks.md`.
+- No new dependencies. Recipient messages are never sent to an AI provider;
+  AI writes only from the owner's goal.
+- `cargo fmt --all --check`: exit 0.
+- `cargo clippy --workspace --all-targets -- -D warnings`: exit 0 (after
+  fixing `too_many_arguments` and `needless_question_mark`).
+- `cargo clippy -p wall-e-adapter-telegram --features native-tdlib
+  --all-targets -- -D warnings`: exit 0.
+- `cargo test --workspace`: exit 0; 248 passed, 0 failed, 2 ignored.
+- `cargo test -p wall-e-adapter-telegram --features native-tdlib`: 61 passed,
+  1 ignored.
+- `bunx tsc -p tsconfig.app.json --noEmit`: exit 0. `bun run lint`: exit 0.
+  `bun run test`: 117 passed (16 files). `bun run build`: exit 0.
+  `git diff --check`: exit 0.
+- Startup smoke test (separate `CARGO_TARGET_DIR`, scratch XDG dirs,
+  `WALLE_ENABLE_TELEGRAM_AUTHORIZATION=0`, empty Telegram API values,
+  `timeout 90 dbus-run-session`): exit 124 (alive for 90 s), no panic.
+- Not tested live: real group mentions, `getMessageViewers`,
+  `searchChatMembers`, a full day with reminders. The installed `.deb` does
+  not contain this change. Nothing committed.
+
+## Check-in mentions start with "@" (2026-12-13, ADR-0037)
+
+- Owner request after a live group post: each mentioned person now reads
+  "@Name" (for example "@Umida Atasheva"); the "@" is inside the clickable
+  mention, so the person is still notified by user id. Names already
+  starting with "@" are not doubled. Changed `compose_mentions` in
+  `apps/desktop/src-tauri/src/telegram_check_ins.rs` and its test.
+- `cargo test -p wall-e-desktop telegram_check_ins`: 9 passed.
+  `cargo clippy -p wall-e-desktop --all-targets -- -D warnings`: exit 0.
+  `cargo fmt --all --check`: exit 0.
+- No lifecycle or IPC change, so no new startup smoke test. The installed
+  `.deb` needs a rebuild to get this change. Nothing committed.
+
+## Tasks page tidied; bulk delete of tasks and check-in results (2026-12-13)
+
+- Owner request: tidy the Tasks page and make test tasks easy to delete.
+- Tasks page split into three tabs: "Scheduled tasks", "Assignment results"
+  (ADR-0037 rounds) and "AI conversations" (ADR-0034 missions).
+- Task list: sorted (enabled first, then next run, then name); filter chips
+  by kind with counts (All, Assignments, Conversations, Notifications, AI
+  requests, Test (synthetic)); a checkbox on every task, "Select all" for
+  the shown tasks and "Delete selected (N)" with a confirmation. The
+  per-task Delete button stays and now reports errors; deleting the task
+  being edited closes the form.
+- The create/edit form opens only from "New task", "New conversation (AI)",
+  "New assignment" or Edit, and closes after saving or with Close.
+- Check-in results: a Delete button on every round (an open round just
+  stops, no report) and "Delete closed results (N)". New IPC
+  `delete_telegram_check_in_round`, storage
+  `delete_check_in_round`; deleting a task now also drops its rounds from
+  memory (storage already cascaded), so they stop and leave the list.
+- Files: `apps/desktop/src/App.tsx`, `apps/desktop/src/lib/taskList.ts`
+  (new), `apps/desktop/src/lib/taskList.test.ts` (new),
+  `apps/desktop/src/components/TelegramCheckIns.tsx`,
+  `apps/desktop/src/lib/runtime.ts`, `apps/desktop/src/lib/i18n/messages.ts`,
+  `apps/desktop/src/index.css`, `apps/desktop/src-tauri/src/lib.rs`,
+  `apps/desktop/src-tauri/src/telegram_check_ins.rs`,
+  `crates/wall-e-storage/src/repositories.rs`,
+  `crates/wall-e-storage/tests/telegram_check_ins.rs`.
+- `cargo fmt --all --check`: exit 0.
+  `cargo clippy --workspace --all-targets -- -D warnings`: exit 0.
+  `cargo test --workspace`: exit 0; 249 passed, 0 failed, 2 ignored (new:
+  `one_round_can_be_deleted`).
+- `bunx tsc -p tsconfig.app.json --noEmit`: exit 0. `bun run lint`: exit 0.
+  `bun run test`: 120 passed, 17 files (new `taskList.test.ts`, 3 tests).
+  `bun run build`: exit 0. `git diff --check`: exit 0.
+- Startup smoke test (separate `CARGO_TARGET_DIR`, scratch XDG dirs,
+  `WALLE_ENABLE_TELEGRAM_AUTHORIZATION=0`, empty Telegram API values,
+  `timeout 60 dbus-run-session`): exit 124 (alive for 60 s), no panic.
+- Not checked by eye in the running window; the installed `.deb` needs a
+  rebuild. Nothing committed.
+
+## Task assistant implemented (2026-12-13, ADR-0038, owner review pending)
+
+- New "Assistant" page: an ordinary AI chat that also fills task forms
+  (check-ins, conversation tasks, desktop reminders). Forms appear on the
+  right once a task is recognised and can be edited by hand; unclear names
+  become choice cards (name, @username, last message date); missing fields
+  are listed with allowed values; a final report with the next three runs
+  and messages per day ends in Create / Cancel. Excel template import
+  (no AI), free Excel/Word import (text to the AI as untrusted data) and a
+  "Download template" button.
+- New dependencies (owner approved 2026-12-13): `calamine` 0.40
+  (default features off) and `zip` 9 (default features off, `deflate`),
+  both MIT; `zip` 9.9.0 was already pulled in by `calamine`.
+- Files: `apps/desktop/src-tauri/src/assistant/{mod,draft,plan,files}.rs`
+  (new), `apps/desktop/src-tauri/src/lib.rs` (10 IPC commands, managed
+  state), `apps/desktop/src-tauri/src/telegram_lifecycle.rs`,
+  `apps/desktop/src-tauri/src/telegram_check_ins.rs` (`ensure_group_admin`
+  now crate-visible), `adapters/telegram/src/{lib,native}.rs`
+  (`get_contact_card`), `crates/wall-e-storage/src/repositories.rs`
+  (`create_tasks_together`), `crates/wall-e-storage/tests/tasks_together.rs`
+  (new), `Cargo.toml`, `apps/desktop/src-tauri/Cargo.toml`, `Cargo.lock`,
+  `apps/desktop/src/components/TaskAssistant.tsx` (new),
+  `apps/desktop/src/lib/{assistant,assistant.test}.ts` (new),
+  `apps/desktop/src/lib/{runtime,navigation,navigation.test}.ts`,
+  `apps/desktop/src/App.tsx`, `apps/desktop/src/lib/i18n/messages.ts`,
+  `apps/desktop/src/index.css`, `docs/adr/0038-task-assistant.md`,
+  `AGENTS.md`.
+- `cargo fmt --all --check`: exit 0.
+- `cargo clippy --workspace --all-targets -- -D warnings`: exit 0 (after
+  `cargo clippy --fix` collapsed nested `if`s in the new assistant files).
+- `cargo clippy -p wall-e-adapter-telegram --features native-tdlib
+  --all-targets -- -D warnings`: exit 0.
+- `cargo test --workspace`: exit 0; 270 passed, 0 failed, 2 ignored (new:
+  19 assistant tests, 2 `tasks_together` tests). Two new tests failed first
+  (a date read as a time, Excel row numbers after empty rows); the code was
+  fixed.
+- `cargo test -p wall-e-adapter-telegram --features native-tdlib`: 62
+  passed (new `contact_cards_are_parsed_strictly`).
+- `bunx tsc -p tsconfig.app.json --noEmit`: exit 0. `bun run lint`: exit 0
+  (after replacing two effect-based state syncs). `bun run test`: 124
+  passed, 18 files. `bun run build`: exit 0. `git diff --check`: exit 0.
+- Startup smoke test (separate `CARGO_TARGET_DIR`, scratch XDG dirs,
+  `WALLE_ENABLE_TELEGRAM_AUTHORIZATION=0`, empty Telegram API values,
+  `timeout 60 dbus-run-session`): exit 124 (alive for 60 s), no panic. A
+  first attempt was cut off when the session ended; it was run again.
+- Not tested live: a real AI provider in the loop, real Telegram search and
+  choice cards, the file dialogs, the page in the running window. No
+  end-to-end Mock-provider test of the AI loop (it needs a Tauri
+  `AppHandle`; its parts are unit-tested). The installed `.deb` does not
+  contain this change. Nothing committed.
+
+## Assistant: "everyone except the owner, admins and bots" (2026-12-13, ADR-0038)
+
+- Owner report: in a group the assistant asked for each member's username.
+  Added `everyone` to assistant drafts: Rust loads the group's members and
+  takes all except the owner, administrators and bots; the AI prompt says
+  to use it for "all members" and never to ask for usernames. A checkbox in
+  the assistant form and a button in the Tasks page check-in form do the
+  same. `TelegramChatMember` now carries `is_admin` (creator or
+  administrator status from `searchChatMembers`).
+- Files: `adapters/telegram/src/{lib,native}.rs`,
+  `apps/desktop/src-tauri/src/assistant/{draft,mod,plan}.rs`,
+  `apps/desktop/src/components/{TaskAssistant,TelegramCheckIns}.tsx`,
+  `apps/desktop/src/lib/{runtime,checkIns,checkIns.test,assistant.test}.ts`,
+  `apps/desktop/src/lib/i18n/messages.ts`, `docs/adr/0038-task-assistant.md`.
+- `cargo fmt --all --check`: exit 0.
+  `cargo clippy --workspace --all-targets -- -D warnings`: exit 0.
+  `cargo clippy -p wall-e-adapter-telegram --features native-tdlib
+  --all-targets -- -D warnings`: exit 0.
+- `cargo test --workspace`: exit 0; 272 passed, 0 failed, 2 ignored (new:
+  `everyone_in_a_group_waits_for_members_and_resets_with_the_group`,
+  `everyone_skips_admins_and_loads_once_for_the_same_group`).
+  `cargo test -p wall-e-adapter-telegram --features native-tdlib`: 62
+  passed (member parsing now checks admin and creator roles).
+- `bunx tsc -p tsconfig.app.json --noEmit`: exit 0. `bun run lint`: exit 0.
+  `bun run test`: 125 passed, 18 files. `bun run build`: exit 0.
+  `git diff --check`: exit 0.
+- Startup smoke test (separate `CARGO_TARGET_DIR`, scratch XDG dirs,
+  `WALLE_ENABLE_TELEGRAM_AUTHORIZATION=0`, empty Telegram API values,
+  `timeout 60 dbus-run-session`): exit 124 (alive for 60 s), no panic.
+- Not tested live with a real group. The installed `.deb` does not contain
+  this change. Nothing committed.
+
+## Assistant: "tasks created" notice closes (2026-12-13, ADR-0038)
+
+- Owner report: after Create the "tasks were created" notice stayed in the
+  chat. It now has a close (×) button and closes on its own after 7 s;
+  closed notices stay closed while the app runs (also when the page is
+  opened again). Frontend only: `apps/desktop/src/components/TaskAssistant.tsx`,
+  `apps/desktop/src/lib/{assistant,assistant.test}.ts`,
+  `apps/desktop/src/index.css`.
+- `bunx tsc -p tsconfig.app.json --noEmit`: exit 0 (after moving two
+  declarations above the effect that uses them). `bun run lint`: exit 0.
+  `bun run test`: 126 passed. `bun run build`: exit 0. `git diff --check`:
+  exit 0.
+- No Rust, IPC or lifecycle change, so no new startup smoke test. Not checked
+  by eye in the running window; the installed `.deb` needs a rebuild.
+  Nothing committed.

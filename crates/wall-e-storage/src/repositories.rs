@@ -87,6 +87,31 @@ impl SqliteRepositories {
 
 /// Media bytes cached for one message. The bytes are untrusted remote
 /// content; callers must not forward them to AI, automation or outbound paths.
+/// A conversation task row (ADR-0034). The task itself is kept as JSON owned
+/// by the desktop shell; storage only binds it to its chat and account.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredMission {
+    pub id: String,
+    pub account_id: AccountId,
+    pub chat_id: ChatId,
+    pub status: String,
+    pub data_json: String,
+    pub updated_at_ms: i64,
+}
+
+/// One check-in round (ADR-0037). `data_json` is owned by the desktop shell;
+/// storage binds the row to its task and account.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredCheckInRound {
+    pub id: String,
+    pub task_id: TaskId,
+    pub account_id: AccountId,
+    pub status: String,
+    pub data_json: String,
+    pub started_at_ms: i64,
+    pub updated_at_ms: i64,
+}
+
 #[derive(Clone, PartialEq, Eq)]
 pub struct CachedMessageMedia {
     pub mime_type: String,
@@ -261,6 +286,185 @@ impl SqliteRepositories {
         .await
         .map_err(Self::map_db_error)?;
         transaction.commit().await.map_err(Self::map_db_error)
+    }
+
+    /// Stores (inserts or replaces) one conversation task (ADR-0034). The
+    /// chat must belong to the account.
+    pub async fn store_telegram_mission(&self, mission: &StoredMission) -> PortResult<()> {
+        let mut transaction = self.pool.begin().await.map_err(Self::map_db_error)?;
+        Self::ensure_chat_account(&mut transaction, &mission.chat_id, &mission.account_id).await?;
+        sqlx::query(
+            "INSERT INTO telegram_missions (
+                id, account_id, chat_id, status, data_json, updated_at_ms
+             ) VALUES (?, ?, ?, ?, ?, ?)
+             ON CONFLICT (id) DO UPDATE SET
+                status = excluded.status,
+                data_json = excluded.data_json,
+                updated_at_ms = excluded.updated_at_ms
+             WHERE telegram_missions.account_id = excluded.account_id
+               AND telegram_missions.chat_id = excluded.chat_id",
+        )
+        .bind(&mission.id)
+        .bind(mission.account_id.as_str())
+        .bind(mission.chat_id.as_str())
+        .bind(&mission.status)
+        .bind(&mission.data_json)
+        .bind(mission.updated_at_ms)
+        .execute(&mut *transaction)
+        .await
+        .map_err(Self::map_db_error)?;
+        transaction.commit().await.map_err(Self::map_db_error)
+    }
+
+    /// All stored conversation tasks, newest first, at most `limit`.
+    pub async fn list_telegram_missions(&self, limit: u32) -> PortResult<Vec<StoredMission>> {
+        let rows = sqlx::query_as::<_, (String, String, String, String, String, i64)>(
+            "SELECT id, account_id, chat_id, status, data_json, updated_at_ms
+             FROM telegram_missions ORDER BY updated_at_ms DESC, id DESC LIMIT ?",
+        )
+        .bind(i64::from(limit))
+        .fetch_all(&self.pool)
+        .await
+        .map_err(Self::map_db_error)?;
+        rows.into_iter()
+            .map(|(id, account_id, chat_id, status, data_json, updated_at_ms)| {
+                Ok(StoredMission {
+                    id,
+                    account_id: AccountId::new(account_id).map_err(PortError::from)?,
+                    chat_id: ChatId::new(chat_id).map_err(PortError::from)?,
+                    status,
+                    data_json,
+                    updated_at_ms,
+                })
+            })
+            .collect()
+    }
+
+    /// Removes one conversation task; removing a missing one is not an error.
+    pub async fn delete_telegram_mission(&self, id: &str) -> PortResult<()> {
+        sqlx::query("DELETE FROM telegram_missions WHERE id = ?")
+            .bind(id)
+            .execute(&self.pool)
+            .await
+            .map_err(Self::map_db_error)?;
+        Ok(())
+    }
+
+    /// Stores (inserts or updates) one check-in round (ADR-0037). A round
+    /// never moves to another task or account.
+    pub async fn store_check_in_round(&self, round: &StoredCheckInRound) -> PortResult<()> {
+        let result = sqlx::query(
+            "INSERT INTO telegram_check_in_rounds (
+                id, task_id, account_id, status, data_json, started_at_ms, updated_at_ms
+             ) VALUES (?, ?, ?, ?, ?, ?, ?)
+             ON CONFLICT (id) DO UPDATE SET
+                status = excluded.status,
+                data_json = excluded.data_json,
+                updated_at_ms = excluded.updated_at_ms
+             WHERE telegram_check_in_rounds.task_id = excluded.task_id
+               AND telegram_check_in_rounds.account_id = excluded.account_id",
+        )
+        .bind(&round.id)
+        .bind(round.task_id.as_str())
+        .bind(round.account_id.as_str())
+        .bind(&round.status)
+        .bind(&round.data_json)
+        .bind(round.started_at_ms)
+        .bind(round.updated_at_ms)
+        .execute(&self.pool)
+        .await
+        .map_err(Self::map_db_error)?;
+        if result.rows_affected() == 0 {
+            return Err(PortError::Conflict);
+        }
+        Ok(())
+    }
+
+    /// Check-in rounds, newest first, at most `limit`.
+    pub async fn list_check_in_rounds(&self, limit: u32) -> PortResult<Vec<StoredCheckInRound>> {
+        let rows = sqlx::query_as::<_, (String, String, String, String, String, i64, i64)>(
+            "SELECT id, task_id, account_id, status, data_json, started_at_ms, updated_at_ms
+             FROM telegram_check_in_rounds
+             ORDER BY started_at_ms DESC, id DESC LIMIT ?",
+        )
+        .bind(i64::from(limit))
+        .fetch_all(&self.pool)
+        .await
+        .map_err(Self::map_db_error)?;
+        rows.into_iter()
+            .map(|(id, task_id, account_id, status, data_json, started_at_ms, updated_at_ms)| {
+                Ok(StoredCheckInRound {
+                    id,
+                    task_id: TaskId::new(task_id).map_err(PortError::from)?,
+                    account_id: AccountId::new(account_id).map_err(PortError::from)?,
+                    status,
+                    data_json,
+                    started_at_ms,
+                    updated_at_ms,
+                })
+            })
+            .collect()
+    }
+
+    /// Creates several tasks together (ADR-0038): every task is inserted
+    /// disabled and then enabled inside one transaction, so either all of
+    /// them exist afterwards or none does. Each task keeps the state it asks
+    /// for (enabled or disabled).
+    pub async fn create_tasks_together(&self, tasks: &[ScheduledTask]) -> PortResult<()> {
+        for task in tasks {
+            task.validate()?;
+        }
+        let mut transaction = self.pool.begin().await.map_err(Self::map_db_error)?;
+        for task in tasks {
+            sqlx::query(
+                "INSERT INTO scheduled_tasks
+                 (id, name, schedule_json, action_json, state, timezone, next_due_at, revision, created_at, updated_at)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            )
+            .bind(task.id.as_str())
+            .bind(&task.name)
+            .bind(serde_json::to_string(&task.schedule).map_err(|_| PortError::Internal)?)
+            .bind(serde_json::to_string(&task.action).map_err(|_| PortError::Internal)?)
+            .bind(format_enum(ScheduledTaskState::Disabled))
+            .bind(task.timezone.as_str())
+            .bind(task.next_due_at.as_ref().map(|value| value.as_str().to_owned()))
+            .bind(i64::try_from(task.revision).map_err(|_| PortError::Internal)?)
+            .bind(task.created_at.as_str())
+            .bind(task.updated_at.as_str())
+            .execute(&mut *transaction)
+            .await
+            .map_err(|error| if is_constraint(&error) { PortError::Conflict } else { Self::map_db_error(error) })?;
+        }
+        for task in tasks.iter().filter(|task| task.state == ScheduledTaskState::Enabled) {
+            sqlx::query("UPDATE scheduled_tasks SET state = ? WHERE id = ?")
+                .bind(format_enum(ScheduledTaskState::Enabled))
+                .bind(task.id.as_str())
+                .execute(&mut *transaction)
+                .await
+                .map_err(Self::map_db_error)?;
+        }
+        transaction.commit().await.map_err(Self::map_db_error)?;
+        Ok(())
+    }
+
+    /// Deletes one check-in round; `false` when it did not exist.
+    pub async fn delete_check_in_round(&self, id: &str) -> PortResult<bool> {
+        let result = sqlx::query("DELETE FROM telegram_check_in_rounds WHERE id = ?")
+            .bind(id)
+            .execute(&self.pool)
+            .await
+            .map_err(Self::map_db_error)?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    /// Deletes rounds that started before `before_ms` (the 30-day limit).
+    pub async fn delete_check_in_rounds_before(&self, before_ms: i64) -> PortResult<u64> {
+        let result = sqlx::query("DELETE FROM telegram_check_in_rounds WHERE started_at_ms < ?")
+            .bind(before_ms)
+            .execute(&self.pool)
+            .await
+            .map_err(Self::map_db_error)?;
+        Ok(result.rows_affected())
     }
 
     /// The owner's note about the person in a chat (ADR-0030), if any.

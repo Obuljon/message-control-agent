@@ -10,7 +10,6 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
-use tokio_util::sync::CancellationToken;
 use wall_e_adapter_ai::{
     AiProviderConfig, AiProviderEngine, AiProviderError, PricingTier, ProviderKind, ProviderPreset,
     provider_preset,
@@ -18,11 +17,14 @@ use wall_e_adapter_ai::{
 use wall_e_core::{ProviderId, SecretValue};
 use wall_e_platform::OsCredentialStore;
 
+use crate::ai_pool::{AiPool, RequestRegistry};
+
 const STORE_VERSION: u32 = 1;
 const MAX_CONNECTIONS: usize = 64;
 const MAX_LABEL_CHARS: usize = 64;
 const MAX_MODEL_CHARS: usize = 128;
 const MAX_TELEGRAM_AI_CHATS: usize = 1_000;
+const MAX_TELEGRAM_OFF_CHATS: usize = 5_000;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -33,6 +35,9 @@ pub(crate) struct AiConnection {
     pub(crate) endpoint: String,
     pub(crate) model: String,
     pub(crate) enabled: bool,
+    /// How many requests this connection may run at once (ADR-0036, 1-8).
+    #[serde(default = "crate::ai_pool::default_max_concurrent")]
+    pub(crate) max_concurrent: u8,
 }
 
 pub(crate) const AUTO_REPLY_DEFAULT_DELAY_SECONDS: u32 = 20;
@@ -63,6 +68,12 @@ pub(crate) struct AutoReplySettings {
     /// as tone or style. They cannot override the fixed reply rules.
     #[serde(default)]
     pub(crate) custom_prompt: String,
+    /// Also reply in one-to-one chats with people whose AI mode the owner
+    /// never chose (owner decision, 2026-12-13, amending ADR-0027). Chats the
+    /// owner set to Off or Suggest are not affected; bots, channels, groups,
+    /// Saved Messages and Telegram service chats are never answered this way.
+    #[serde(default)]
+    pub(crate) everyone: bool,
 }
 
 pub(crate) const MAX_CUSTOM_PROMPT_CHARS: usize = 2_000;
@@ -74,6 +85,7 @@ impl Default for AutoReplySettings {
             delay_seconds: AUTO_REPLY_DEFAULT_DELAY_SECONDS,
             marker: true,
             custom_prompt: String::new(),
+            everyone: false,
         }
     }
 }
@@ -191,6 +203,10 @@ pub(crate) struct TelegramAiAccess {
     pub(crate) chats: BTreeSet<String>,
     #[serde(default)]
     pub(crate) auto_chats: BTreeSet<String>,
+    /// Chats the owner explicitly set to Off. They differ from chats whose
+    /// mode was never chosen, which `auto_reply.everyone` may answer.
+    #[serde(default)]
+    pub(crate) off_chats: BTreeSet<String>,
     #[serde(default)]
     pub(crate) auto_reply: AutoReplySettings,
     #[serde(default)]
@@ -210,6 +226,21 @@ impl TelegramAiAccess {
         self.allows(account_id, chat_id)
             && self.auto_reply.enabled
             && self.auto_chats.contains(&Self::chat_key(account_id, chat_id))
+    }
+
+    /// A chat whose AI mode the owner never chose may get automatic replies
+    /// when "reply to everyone" is on. Only one-to-one chats qualify here
+    /// (TDLib group and channel IDs are negative); whether the other side is
+    /// a real person is checked with Telegram before every reply.
+    pub(crate) fn allows_unset_chat_auto_reply(&self, account_id: &str, chat_id: &str) -> bool {
+        let key = Self::chat_key(account_id, chat_id);
+        self.enabled
+            && self.auto_reply.enabled
+            && self.auto_reply.everyone
+            && chat_id.parse::<i64>().is_ok_and(|id| id > 0)
+            && !self.chats.contains(&key)
+            && !self.auto_chats.contains(&key)
+            && !self.off_chats.contains(&key)
     }
 
     #[cfg(test)]
@@ -249,6 +280,8 @@ pub(crate) struct AiConnectionInput {
     pub(crate) endpoint: String,
     pub(crate) model: String,
     pub(crate) enabled: bool,
+    #[serde(default = "crate::ai_pool::default_max_concurrent")]
+    pub(crate) max_concurrent: u8,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -288,6 +321,23 @@ pub(crate) struct AiConnectionView {
     pub(crate) health: Option<AiHealth>,
     /// Why the provider can no longer be used, when it shut the service down.
     pub(crate) retired: Option<String>,
+    /// Parallel requests allowed, and how many run right now (ADR-0036).
+    pub(crate) max_concurrent: u8,
+    pub(crate) busy: u8,
+    /// When the connection may be used again after an error; with
+    /// `cooldown_until_owner` it waits for the owner to edit or re-test it.
+    pub(crate) cooldown_until_ms: Option<i64>,
+    pub(crate) cooldown_until_owner: bool,
+}
+
+/// One connection's live load (ADR-0036).
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct AiPoolUsage {
+    pub(crate) id: String,
+    pub(crate) max_concurrent: u8,
+    pub(crate) busy: u8,
+    pub(crate) cooldown_until_ms: Option<i64>,
+    pub(crate) cooldown_until_owner: bool,
 }
 
 pub(crate) fn health_from_error(error: &AiProviderError, message: String, now_ms: i64) -> AiHealth {
@@ -323,6 +373,15 @@ pub(crate) fn normalize_input(
         return Err(reason.to_owned());
     }
     let label = clean_text(&input.label, MAX_LABEL_CHARS, "connection name")?;
+    if !(crate::ai_pool::MIN_CONCURRENT..=crate::ai_pool::MAX_CONCURRENT)
+        .contains(&input.max_concurrent)
+    {
+        return Err(format!(
+            "parallel requests must be between {} and {}",
+            crate::ai_pool::MIN_CONCURRENT,
+            crate::ai_pool::MAX_CONCURRENT
+        ));
+    }
     let model = clean_text(&input.model, MAX_MODEL_CHARS, "model")?;
     if model.chars().any(char::is_whitespace) {
         return Err(
@@ -352,6 +411,7 @@ pub(crate) fn normalize_input(
             endpoint,
             model,
             enabled: input.enabled,
+            max_concurrent: input.max_concurrent,
         },
     ))
 }
@@ -383,6 +443,9 @@ pub(crate) fn load_store(path: &Path) -> AiStoreFile {
     // Drop entries this build cannot use rather than failing startup.
     store.connections.retain(|connection| provider_preset(&connection.preset_id).is_some());
     store.connections.truncate(MAX_CONNECTIONS);
+    for connection in &mut store.connections {
+        connection.max_concurrent = crate::ai_pool::clamp_concurrent(connection.max_concurrent);
+    }
     store.version = STORE_VERSION;
     store
 }
@@ -411,7 +474,10 @@ pub(crate) struct AiRuntime {
     pub(crate) store: AiStoreFile,
     store_path: Option<PathBuf>,
     pub(crate) health: BTreeMap<String, AiHealth>,
-    active_request: Arc<Mutex<Option<CancellationToken>>>,
+    /// Capacity, cooldowns and dispatch across connections (ADR-0036).
+    pub(crate) pool: Arc<Mutex<AiPool>>,
+    /// Cancellation tokens of the AI requests in flight.
+    pub(crate) requests: RequestRegistry,
 }
 
 impl AiRuntime {
@@ -422,7 +488,8 @@ impl AiRuntime {
             store,
             store_path,
             health: BTreeMap::new(),
-            active_request: Arc::new(Mutex::new(None)),
+            pool: Arc::new(Mutex::new(AiPool::default())),
+            requests: RequestRegistry::default(),
         }
     }
 
@@ -470,12 +537,15 @@ impl AiRuntime {
     }
 
     pub(crate) fn views(&self) -> Vec<AiConnectionView> {
+        let now_ms = crate::telegram_now_ms();
+        let pool = self.pool.lock().ok();
         self.store
             .connections
             .iter()
             .enumerate()
             .filter_map(|(priority, connection)| {
                 let preset = provider_preset(&connection.preset_id)?;
+                let cooldown = pool.as_ref().and_then(|pool| pool.cooldown(&connection.id, now_ms));
                 let api_key_configured = ProviderId::new(connection.id.clone())
                     .ok()
                     .and_then(|id| self.engine.api_key_configured(&id, preset.kind).ok())
@@ -496,7 +566,36 @@ impl AiRuntime {
                     free_tier_data_use_warning: preset.free_tier_data_use_warning,
                     health: self.health.get(&connection.id).cloned(),
                     retired: preset.retired.map(ToOwned::to_owned),
+                    max_concurrent: connection.max_concurrent,
+                    busy: pool.as_ref().map_or(0, |pool| pool.busy(&connection.id)),
+                    cooldown_until_ms: cooldown.and_then(|cooldown| cooldown.until_ms),
+                    cooldown_until_owner: cooldown
+                        .is_some_and(|cooldown| cooldown.until_ms.is_none()),
                 })
+            })
+            .collect()
+    }
+
+    /// Live load and cooldowns per connection, without touching the
+    /// credential vault, so the AI Models page can refresh it often.
+    pub(crate) fn pool_usage(&self) -> Vec<AiPoolUsage> {
+        let now_ms = crate::telegram_now_ms();
+        let Ok(pool) = self.pool.lock() else {
+            return Vec::new();
+        };
+        self.store
+            .connections
+            .iter()
+            .map(|connection| {
+                let cooldown = pool.cooldown(&connection.id, now_ms);
+                AiPoolUsage {
+                    id: connection.id.clone(),
+                    max_concurrent: connection.max_concurrent,
+                    busy: pool.busy(&connection.id),
+                    cooldown_until_ms: cooldown.and_then(|cooldown| cooldown.until_ms),
+                    cooldown_until_owner: cooldown
+                        .is_some_and(|cooldown| cooldown.until_ms.is_none()),
+                }
             })
             .collect()
     }
@@ -535,6 +634,7 @@ impl AiRuntime {
             endpoint: input.endpoint,
             model: input.model,
             enabled: input.enabled,
+            max_concurrent: input.max_concurrent,
         });
         if let Err(error) = self.persist() {
             self.store.connections.pop();
@@ -569,8 +669,13 @@ impl AiRuntime {
             connection.endpoint = input.endpoint;
             connection.model = input.model;
             connection.enabled = input.enabled;
+            connection.max_concurrent = input.max_concurrent;
         }
         self.health.remove(id);
+        // Editing a connection is the owner's answer to a rejected key.
+        if let Ok(mut pool) = self.pool.lock() {
+            pool.clear_cooldown(id);
+        }
         self.persist().inspect_err(|_| self.store = previous)
     }
 
@@ -589,6 +694,9 @@ impl AiRuntime {
             self.remove_key(preset, id);
         }
         self.health.remove(id);
+        if let Ok(mut pool) = self.pool.lock() {
+            pool.forget(id);
+        }
         Ok(())
     }
 
@@ -627,10 +735,17 @@ impl AiRuntime {
         let telegram = &mut self.store.telegram;
         match mode {
             TelegramChatAiMode::Off => {
+                if !telegram.off_chats.contains(&key)
+                    && telegram.off_chats.len() >= MAX_TELEGRAM_OFF_CHATS
+                {
+                    return Err("too many chats are turned off for AI".to_owned());
+                }
                 telegram.chats.remove(&key);
                 telegram.auto_chats.remove(&key);
+                telegram.off_chats.insert(key);
             }
             TelegramChatAiMode::Suggest | TelegramChatAiMode::Auto => {
+                telegram.off_chats.remove(&key);
                 if !telegram.chats.contains(&key) && telegram.chats.len() >= MAX_TELEGRAM_AI_CHATS {
                     return Err("too many chats are allowed for AI access".to_owned());
                 }
@@ -687,35 +802,6 @@ impl AiRuntime {
         self.store.answers = entries;
         self.persist().inspect_err(|_| self.store = previous)
     }
-
-    pub(crate) fn begin_request(&self) -> Result<CancellationToken, String> {
-        let mut active =
-            self.active_request.lock().map_err(|_| "AI request state is unavailable".to_owned())?;
-        if active.is_some() {
-            return Err("another AI request is already running".to_owned());
-        }
-        let token = CancellationToken::new();
-        *active = Some(token.clone());
-        Ok(token)
-    }
-
-    pub(crate) fn finish_request(&self) {
-        if let Ok(mut active) = self.active_request.lock() {
-            *active = None;
-        }
-    }
-
-    pub(crate) fn cancel_request(&self) -> bool {
-        self.active_request
-            .lock()
-            .ok()
-            .and_then(|active| active.as_ref().cloned())
-            .map(|token| {
-                token.cancel();
-                true
-            })
-            .unwrap_or(false)
-    }
 }
 
 pub(crate) fn map_ai_store_error(error: AiProviderError) -> String {
@@ -733,6 +819,7 @@ mod tests {
             endpoint: "https://evil.example/v1".to_owned(),
             model: " llama-3.3-70b-versatile ".to_owned(),
             enabled: true,
+            max_concurrent: 1,
         }
     }
 
@@ -768,6 +855,14 @@ mod tests {
         let mut control = input("groq");
         control.label = "a\nb".to_owned();
         assert!(normalize_input(&control).is_err());
+        for parallel in [0, 9] {
+            let mut capacity = input("groq");
+            capacity.max_concurrent = parallel;
+            assert!(normalize_input(&capacity).is_err());
+        }
+        let mut eight = input("groq");
+        eight.max_concurrent = 8;
+        assert_eq!(normalize_input(&eight).unwrap().1.max_concurrent, 8);
     }
 
     #[test]
@@ -783,6 +878,7 @@ mod tests {
             endpoint: "https://api.groq.com/openai/v1".to_owned(),
             model: "m".to_owned(),
             enabled: true,
+            max_concurrent: 3,
         });
         store
             .connections
@@ -792,6 +888,7 @@ mod tests {
         save_store(&path, &store).unwrap();
         let loaded = load_store(&path);
         assert_eq!(loaded.connections.len(), 1);
+        assert_eq!(loaded.connections[0].max_concurrent, 3);
         assert!(loaded.telegram.allows("acc", "42"));
         assert!(!loaded.telegram.allows("acc", "43"));
         let _ = std::fs::remove_dir_all(directory);
@@ -810,6 +907,26 @@ mod tests {
         access.enabled = false;
         assert!(!access.allows_auto_reply("acc", "42"), "global AI access is off");
         assert_eq!(access.mode("acc", "43"), TelegramChatAiMode::Off);
+    }
+
+    #[test]
+    fn reply_to_everyone_covers_only_unchosen_one_to_one_chats() {
+        let mut access = TelegramAiAccess { enabled: true, ..TelegramAiAccess::default() };
+        access.auto_reply.enabled = true;
+        assert!(!access.allows_unset_chat_auto_reply("acc", "42"), "switch is off by default");
+        access.auto_reply.everyone = true;
+        assert!(access.allows_unset_chat_auto_reply("acc", "42"));
+        assert!(!access.allows_unset_chat_auto_reply("acc", "-100500"), "groups and channels");
+        assert!(!access.allows_unset_chat_auto_reply("acc", "abc"));
+        access.off_chats.insert(TelegramAiAccess::chat_key("acc", "43"));
+        assert!(!access.allows_unset_chat_auto_reply("acc", "43"), "explicitly Off");
+        access.chats.insert(TelegramAiAccess::chat_key("acc", "44"));
+        assert!(!access.allows_unset_chat_auto_reply("acc", "44"), "explicitly Suggest");
+        access.auto_reply.enabled = false;
+        assert!(!access.allows_unset_chat_auto_reply("acc", "42"), "auto replies are off");
+        access.auto_reply.enabled = true;
+        access.enabled = false;
+        assert!(!access.allows_unset_chat_auto_reply("acc", "42"), "global AI access is off");
     }
 
     #[test]
@@ -844,6 +961,20 @@ mod tests {
     }
 
     #[test]
+    fn older_connections_run_one_request_at_a_time() {
+        let connection: AiConnection = serde_json::from_str(
+            r#"{"id":"ai-1","label":"Groq","preset_id":"groq","endpoint":"https://api.groq.com/openai/v1","model":"m","enabled":true}"#,
+        )
+        .unwrap();
+        assert_eq!(connection.max_concurrent, 1);
+        let input: AiConnectionInput = serde_json::from_str(
+            r#"{"label":"Groq","preset_id":"groq","model":"m","enabled":true}"#,
+        )
+        .unwrap();
+        assert_eq!(input.max_concurrent, 1);
+    }
+
+    #[test]
     fn older_settings_files_get_safe_auto_reply_defaults() {
         let access: TelegramAiAccess =
             serde_json::from_str(r#"{"enabled":true,"chats":["acc:42"]}"#).unwrap();
@@ -851,6 +982,8 @@ mod tests {
         assert!(access.auto_reply.marker);
         assert_eq!(access.auto_reply.delay_seconds, AUTO_REPLY_DEFAULT_DELAY_SECONDS);
         assert!(access.auto_chats.is_empty());
+        assert!(!access.auto_reply.everyone);
+        assert!(access.off_chats.is_empty());
     }
 
     #[test]

@@ -127,6 +127,9 @@ export function NotificationBell({ onOpenChats }: { onOpenChats: () => void }) {
                     <small>
                       {new Date(entry.at_ms).toLocaleString(locale)} · {t(OUTCOME_LABEL[entry.outcome])}
                       {entry.connection_label ? ` · ${entry.connection_label}` : ""}
+                      {entry.waited_ms && entry.waited_ms >= 1_000
+                        ? ` · ${t("waited {seconds} s", { seconds: Math.round(entry.waited_ms / 1_000) })}`
+                        : ""}
                     </small>
                   </div>
                   {entry.text ? <p>{entry.text}</p> : <p className="muted">{tx(entry.detail)}</p>}

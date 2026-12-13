@@ -18,7 +18,9 @@ automatic reply is sent only when, at send time, all of the following hold:
 1. Telegram AI access is on (global switch).
 2. Automatic replies are on (separate switch, default off).
 3. The chat is in Auto mode. Auto can be set only for one-to-one chats;
-   groups and channels stay at Suggest at most.
+   groups and channels stay at Suggest at most. (Amended by ADR-0032:
+   groups the owner owns or administers may be set to Auto, with replies
+   only to messages addressed to the owner.)
 4. The runtime automation gate is open: automation is running, not paused,
    and no emergency stop is latched. Pausing or the emergency stop silences
    automatic replies immediately.
@@ -34,6 +36,16 @@ Behaviour:
 - Before calling the AI, the newest message is checked; if the owner already
   replied, nothing is sent. All switches are re-checked again after the AI
   answers and right before sending.
+- (Amended 2026-12-13, owner request.) The quiet period is also the owner's
+  reading window. After it, Telegram's `last_read_inbox_message_id` for the
+  chat (updated when the owner reads on any device) is compared with the
+  message the reply would answer: if the owner has read it, no reply is
+  prepared. The check is repeated after the AI answers and before sending
+  (or before asking the owner for a decision); reading in between cancels
+  the reply. If the read state cannot be fetched, no reply is sent (fail
+  closed). The AI request already in progress is not aborted, so its cost is
+  still incurred. Reading a chat only in WALL-E does not mark it read in
+  Telegram and does not count.
 - The reply uses the ADR-0026 context (last 30 messages, untrusted-data
   system prompt) and the AI connection fallback chain.
 - By default the reply starts with "WALL-E:" so recipients can see that AI
@@ -52,3 +64,10 @@ Behaviour:
   limits reduce but do not remove that risk.
 - Automatic sending remains impossible unless the owner turns on three
   switches and resumes automation.
+
+## Amendment (2026-12-13, ADR-0036)
+
+Automatic replies no longer retry when another AI request runs: they go to a
+free AI connection through the pool (ADR-0036), wait at most 60 s for one,
+and are logged as Skipped ("all AI connections were busy") otherwise. One
+chat is worked on by one job at a time.

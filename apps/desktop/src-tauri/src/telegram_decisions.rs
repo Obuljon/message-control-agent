@@ -422,7 +422,7 @@ async fn target_chats(
     Ok(chats)
 }
 
-async fn notify_owner(
+pub(crate) async fn notify_owner(
     app: &AppHandle,
     account_id: &AccountId,
     settings: &DecisionSettings,
@@ -683,6 +683,15 @@ async fn send_decided_reply(
         AccountId::new(decision.account_id.clone()).map_err(|_| "account is invalid".to_owned())?;
     let chat_id =
         RemoteId::new(decision.chat_id.clone()).map_err(|_| "chat is invalid".to_owned())?;
+    // One AI job per person at a time (ADR-0036).
+    let _turn = app
+        .state::<crate::telegram_auto_reply::AutoReplies>()
+        .chat_turn(&crate::ai_connections::TelegramAiAccess::chat_key(
+            account_id.as_str(),
+            chat_id.as_str(),
+        ))
+        .await
+        .map_err(ToOwned::to_owned)?;
     let handle = crate::telegram_client_gate(&state)?;
     let history = handle
         .list_chat_history(&account_id, &chat_id, None)

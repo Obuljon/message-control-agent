@@ -12,6 +12,7 @@ use std::time::Duration;
 
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager};
+use wall_e_adapter_telegram::TelegramMessage;
 use wall_e_core::models::ChatKind;
 use wall_e_core::ports::ChatRepository;
 use wall_e_core::{AccountId, RemoteId};
@@ -27,8 +28,6 @@ const MAX_PER_HOUR: usize = 60;
 const HOUR_MS: i64 = 3_600_000;
 const MAX_LOG_ENTRIES: usize = 100;
 const MAX_REPLY_CHARS: usize = 4_000;
-const AI_BUSY_RETRIES: u32 = 3;
-const AI_BUSY_RETRY_DELAY: Duration = Duration::from_secs(5);
 /// Recent messages an automatic reply reads (ADR-0030).
 pub(crate) const AUTO_REPLY_CONTEXT_MESSAGES: usize = 15;
 /// Longest owner note about one chat's person (ADR-0030).
@@ -46,7 +45,7 @@ personally.";
 
 /// Automatic replies may answer general knowledge questions; facts about the
 /// owner still come only from the owner's own texts.
-const GENERAL_KNOWLEDGE_RULE: &str = "\n\nWhen the other person asks a general factual or \
+pub(crate) const GENERAL_KNOWLEDGE_RULE: &str = "\n\nWhen the other person asks a general factual or \
 knowledge question (for example arithmetic such as 2+2, science, technology such as how a BIOS \
 works, history, language or definitions), answer it correctly and clearly in the conversation's \
 language, as a knowledgeable friend would: a few sentences or a short list, longer only when the \
@@ -56,7 +55,7 @@ conversation. If you are not sure of a fact, say so instead of guessing. Facts a
 never invent them.";
 
 /// The owner's current state is never made up (ADR-0030 follow-up).
-const NO_INVENTED_STATUS_RULE: &str = "\n\nNever make up what the owner is doing right now or \
+pub(crate) const NO_INVENTED_STATUS_RULE: &str = "\n\nNever make up what the owner is doing right now or \
 their state: do not say they are resting, sleeping, busy, at work, travelling, ill, nearby or \
 away, and do not invent their mood, location, plans or when they will reply, unless the owner's \
 own texts below say so. If the other person asks where the owner is or what they are doing, say \
@@ -77,6 +76,20 @@ pub(crate) fn auto_reply_instructions(
     instructions.push_str(NO_DECISIONS_RULE);
     instructions.push_str(GENERAL_KNOWLEDGE_RULE);
     instructions.push_str(NO_INVENTED_STATUS_RULE);
+    instructions.push_str(&owner_sections(custom_prompt, about, note, answers));
+    instructions
+}
+
+/// The owner's own texts for a prompt, in a fixed order: extra
+/// instructions, about.md, the note about this person, the answer list.
+/// Shared by automatic replies and conversation tasks (ADR-0034).
+pub(crate) fn owner_sections(
+    custom_prompt: &str,
+    about: Option<&str>,
+    note: Option<&str>,
+    answers: &[crate::ai_answers::AnswerEntry],
+) -> String {
+    let mut instructions = String::new();
     let custom_prompt = custom_prompt.trim();
     if !custom_prompt.is_empty() {
         instructions.push_str(
@@ -127,6 +140,9 @@ pub(crate) struct AutoReplyLogEntry {
     pub(crate) text: Option<String>,
     pub(crate) connection_label: Option<String>,
     pub(crate) model: Option<String>,
+    /// Time the reply waited for a free AI connection (ADR-0036).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) waited_ms: Option<u64>,
 }
 
 /// Shared state managed by Tauri: debounced jobs per chat, sent history for
@@ -134,8 +150,14 @@ pub(crate) struct AutoReplyLogEntry {
 #[derive(Default)]
 pub(crate) struct AutoReplies {
     pending: Mutex<HashMap<String, tokio::task::AbortHandle>>,
+    /// Per group chat, the newest message already answered (ADR-0032), so a
+    /// mention is answered once.
+    answered: Mutex<HashMap<String, i64>>,
     sent: Mutex<VecDeque<(i64, String)>>,
     log: Mutex<VecDeque<AutoReplyLogEntry>>,
+    /// Chats with an AI job in flight, shared with conversation tasks and
+    /// decided replies, so one person is never answered twice at once.
+    chats: crate::ai_pool::ChatSlots,
 }
 
 impl AutoReplies {
@@ -154,7 +176,16 @@ impl AutoReplies {
         let _ = app.emit(AUTO_REPLY_EVENT, entry);
     }
 
-    fn reserve(&self, chat: &str, now_ms: i64) -> Result<(), &'static str> {
+    /// Waits until no other AI job works in `chat`, then holds it until the
+    /// returned turn is dropped (ADR-0036).
+    pub(crate) async fn chat_turn(
+        &self,
+        chat: &str,
+    ) -> Result<crate::ai_pool::ChatTurn, &'static str> {
+        self.chats.take(chat, crate::ai_pool::CHAT_TURN_WAIT).await
+    }
+
+    pub(crate) fn reserve(&self, chat: &str, now_ms: i64) -> Result<(), &'static str> {
         let mut sent = self.sent.lock().map_err(|_| "auto-reply state is unavailable")?;
         check_rate(&mut sent, chat, now_ms)?;
         sent.push_back((now_ms, chat.to_owned()));
@@ -258,6 +289,47 @@ pub(crate) fn prepare_reply_text(text: &str, marker: bool) -> Option<String> {
     Some(if marker { format!("{AI_MARKER} {cleaned}") } else { cleaned.to_owned() })
 }
 
+/// Group instructions added to an automatic reply in a group (ADR-0032).
+const GROUP_RULE: &str = "\n\nThis is a group chat where the owner is an owner or administrator. \
+Messages from members start with [their id]. Reply only to the latest message that mentions the \
+owner or replies to the owner, as one short message to that person; ignore the rest of the \
+members' conversation, do not address everyone and do not moderate or warn anyone.";
+
+/// TDLib gives groups and channels negative chat IDs, one-to-one chats
+/// positive ones.
+pub(crate) fn is_group_chat_id(chat_id: &str) -> bool {
+    chat_id.starts_with('-')
+}
+
+/// In a group, the newest message from someone else that mentions the owner
+/// or replies to one of the owner's messages in `history`, unless the owner
+/// wrote after it (they answered personally) or it was already answered.
+pub(crate) fn group_trigger<'a>(
+    history: &'a [TelegramMessage],
+    owner_id: i64,
+    owner_username: Option<&str>,
+    answered: Option<i64>,
+) -> Option<&'a TelegramMessage> {
+    let mut ordered: Vec<&TelegramMessage> = history.iter().collect();
+    ordered.sort_by_key(|message| message.timestamp_ms);
+    let owner_message =
+        |id: &RemoteId| history.iter().any(|message| message.outgoing && message.message_id == *id);
+    let trigger_index = ordered.iter().rposition(|message| {
+        !message.outgoing
+            && (message.mentions.includes(owner_id, owner_username)
+                || message.reply_to_message_id.as_ref().is_some_and(owner_message))
+    })?;
+    if ordered[trigger_index + 1..].iter().any(|message| message.outgoing) {
+        return None;
+    }
+    let trigger = ordered[trigger_index];
+    let id = trigger.message_id.as_str().parse::<i64>().ok()?;
+    if answered.is_some_and(|answered| id <= answered) {
+        return None;
+    }
+    Some(trigger)
+}
+
 /// Called for every batch of incoming messages. Schedules (or reschedules) a
 /// reply for each chat in auto mode that received a message from someone else.
 pub(crate) fn offer(app: &AppHandle, batch: &TelegramIncomingMessages) {
@@ -278,12 +350,25 @@ pub(crate) fn offer(app: &AppHandle, batch: &TelegramIncomingMessages) {
         .messages
         .iter()
         .filter(|message| !message.outgoing)
+        // In groups only a mention or a reply can address the owner; other
+        // group messages never schedule a reply (ADR-0032).
+        .filter(|message| {
+            !is_group_chat_id(message.chat_id.as_str())
+                || !message.mentions.user_ids.is_empty()
+                || !message.mentions.usernames.is_empty()
+                || message.reply_to_message_id.is_some()
+        })
         .map(|message| &message.chat_id)
-        .filter(|chat| access.allows_auto_reply(account, chat.as_str()))
+        .filter(|chat| {
+            access.allows_auto_reply(account, chat.as_str())
+                || access.allows_unset_chat_auto_reply(account, chat.as_str())
+        })
         // Chats where the owner is asked for decisions never get auto-replies.
         .filter(|chat| {
             !decisions.as_ref().is_some_and(|d| d.is_target_chat(account, chat.as_str()))
         })
+        // A running conversation task (ADR-0034) answers in its own chat.
+        .filter(|chat| !crate::telegram_missions::owns_chat(app, account, chat.as_str()))
         .collect();
     chats.sort();
     chats.dedup();
@@ -327,6 +412,7 @@ async fn reply(app: &AppHandle, account_id: AccountId, chat_id: RemoteId) {
         text: None,
         connection_label: None,
         model: None,
+        waited_ms: None,
     };
     match attempt(app, &replies, &account_id, &chat_id, &key, &mut entry).await {
         Ok(Done::Sent) => entry.outcome = AutoReplyOutcome::Sent,
@@ -342,14 +428,47 @@ async fn reply(app: &AppHandle, account_id: AccountId, chat_id: RemoteId) {
             entry.outcome = AutoReplyOutcome::Failed;
             entry.detail = reason;
         }
+        // A group message that did not address the owner: nothing to log.
+        Err(Stop::Quiet) => return,
     }
     entry.at_ms = crate::telegram_now_ms();
     replies.record(app, entry);
 }
 
+/// The ID of the newest message from someone else in the history.
+pub(crate) fn newest_incoming_id(history: &[TelegramMessage]) -> Option<i64> {
+    history
+        .iter()
+        .filter(|message| !message.outgoing)
+        .max_by_key(|message| message.timestamp_ms)
+        .and_then(|message| message.message_id.as_str().parse::<i64>().ok())
+}
+
+/// Whether the owner has read `message_id`. Telegram tracks reading as the
+/// newest read incoming message ID, so every older message counts as read.
+pub(crate) fn is_read(last_read_inbox_message_id: i64, message_id: i64) -> bool {
+    last_read_inbox_message_id >= message_id
+}
+
+/// Asks Telegram whether the owner has read `message_id`. If that cannot be
+/// told, no reply is sent (fail closed).
+async fn owner_read(
+    handle: &crate::TelegramAuthorizationHandle,
+    account_id: &AccountId,
+    chat_id: &RemoteId,
+    message_id: i64,
+) -> Result<bool, Stop> {
+    let last_read = handle
+        .last_read_inbox_message_id(account_id, chat_id)
+        .await
+        .map_err(|error| Stop::Fail(crate::map_telegram_transport_error(error)))?;
+    Ok(is_read(last_read, message_id))
+}
+
 enum Stop {
     Skip(String),
     Fail(String),
+    Quiet,
 }
 
 enum Done {
@@ -375,7 +494,12 @@ async fn attempt(
         .lock()
         .map(|runtime| (runtime.store.telegram.clone(), runtime.store.answers.clone()))
         .map_err(|_| Stop::Fail("AI state is unavailable".to_owned()))?;
-    if !access.allows_auto_reply(account_id.as_str(), chat_id.as_str()) {
+    // Either the owner set this chat to Auto, or the owner never chose a
+    // mode for it and "reply to everyone" is on.
+    let chosen = access.allows_auto_reply(account_id.as_str(), chat_id.as_str());
+    let everyone =
+        !chosen && access.allows_unset_chat_auto_reply(account_id.as_str(), chat_id.as_str());
+    if !chosen && !everyone {
         return Err(Stop::Skip("automatic replies were turned off for this chat".to_owned()));
     }
     if !gate.permits_execution() {
@@ -389,7 +513,40 @@ async fn attempt(
     {
         return Err(Stop::Skip(format!("waiting for your decision #D{code}")));
     }
+    if crate::telegram_missions::owns_chat(app, account_id.as_str(), chat_id.as_str()) {
+        return Err(Stop::Skip("a conversation task is running in this chat".to_owned()));
+    }
+    // One AI job per person at a time: a reply still being prepared for this
+    // chat finishes first, and this one then sees it in the history.
+    let _turn = replies.chat_turn(key).await.map_err(|reason| Stop::Skip(reason.to_owned()))?;
     let repositories = crate::telegram_repositories(&state).map_err(Stop::Fail)?;
+    let handle = crate::telegram_client_gate(&state).map_err(Stop::Fail)?;
+    if everyone {
+        // Only real people: bots, Saved Messages and Telegram's own service
+        // chats are never answered, and nothing is logged for them.
+        let person = handle
+            .is_private_chat_with_person(account_id, chat_id)
+            .await
+            .map_err(|error| Stop::Fail(crate::map_telegram_transport_error(error)))?;
+        if !person {
+            return Err(Stop::Quiet);
+        }
+        // A first message from someone new (or an archived chat) may not be
+        // in the stored chat list yet.
+        let stored = repositories
+            .load_chat(&crate::telegram_chat_id(account_id, chat_id).map_err(Stop::Fail)?)
+            .await
+            .map_err(|error| Stop::Fail(format!("Telegram chat could not be loaded: {error}")))?;
+        if stored.is_none() {
+            let chat = handle
+                .get_chat(account_id, chat_id)
+                .await
+                .map_err(|error| Stop::Fail(crate::map_telegram_transport_error(error)))?;
+            crate::persist_telegram_chats(&repositories, account_id, &[chat])
+                .await
+                .map_err(Stop::Fail)?;
+        }
+    }
     let chat = repositories
         .load_chat(&crate::telegram_chat_id(account_id, chat_id).map_err(Stop::Fail)?)
         .await
@@ -399,9 +556,13 @@ async fn attempt(
     if chat.account_id != *account_id {
         return Err(Stop::Fail("Telegram chat is not part of the selected account".to_owned()));
     }
-    if chat.kind != ChatKind::Direct {
-        return Err(Stop::Skip("automatic replies are only sent in one-to-one chats".to_owned()));
-    }
+    let group = match chat.kind {
+        ChatKind::Direct => false,
+        // "Reply to everyone" never covers groups (ADR-0032 needs Auto).
+        ChatKind::Group if everyone => return Err(Stop::Quiet),
+        ChatKind::Group => true,
+        _ => return Err(Stop::Skip("automatic replies are not sent in channels".to_owned())),
+    };
     let note = repositories.load_chat_ai_note(account_id, &chat.id).await.map_err(|error| {
         Stop::Fail(format!("the note about this chat could not be read: {error}"))
     })?;
@@ -410,25 +571,72 @@ async fn attempt(
     let about = crate::owner_about::about_path(app)
         .and_then(|path| crate::owner_about::read_about(&path))
         .map_err(Stop::Fail)?;
-    let handle = crate::telegram_client_gate(&state).map_err(Stop::Fail)?;
+    if group {
+        // The role is checked again for every reply: losing admin rights
+        // stops automatic replies at once (fail closed).
+        let role = handle
+            .own_chat_role(account_id, chat_id)
+            .await
+            .map_err(|error| Stop::Fail(crate::map_telegram_transport_error(error)))?;
+        if !role.is_owner_or_admin() {
+            return Err(Stop::Skip(
+                "you are no longer an owner or administrator of this group".to_owned(),
+            ));
+        }
+    }
     let history = handle
         .list_chat_history(account_id, chat_id, None)
         .await
         .map_err(|error| Stop::Fail(crate::map_telegram_transport_error(error)))?;
-    match history.iter().max_by_key(|message| message.timestamp_ms) {
-        None => return Err(Stop::Skip("the chat has no messages".to_owned())),
-        Some(newest) if newest.outgoing => {
-            return Err(Stop::Skip("you already replied in this chat".to_owned()));
+    let trigger = if group {
+        let me = handle
+            .account_info(account_id)
+            .await
+            .map_err(|error| Stop::Fail(crate::map_telegram_transport_error(error)))?;
+        let owner_id = me
+            .user_id
+            .as_str()
+            .parse::<i64>()
+            .map_err(|_| Stop::Fail("the account's user ID is invalid".to_owned()))?;
+        let answered = replies.answered.lock().ok().and_then(|map| map.get(key).copied());
+        let trigger = group_trigger(&history, owner_id, me.username.as_deref(), answered)
+            .ok_or(Stop::Quiet)?;
+        Some(trigger.message_id.clone())
+    } else {
+        match history.iter().max_by_key(|message| message.timestamp_ms) {
+            None => return Err(Stop::Skip("the chat has no messages".to_owned())),
+            Some(newest) if newest.outgoing => {
+                return Err(Stop::Skip("you already replied in this chat".to_owned()));
+            }
+            Some(_) => {}
         }
-        Some(_) => {}
+        None
+    };
+    // The message the reply would answer. The owner reading it (in any
+    // Telegram app) during the delay, or while the reply is being prepared,
+    // cancels the reply.
+    let answered_message = match trigger.as_ref() {
+        Some(id) => id.as_str().parse::<i64>().ok(),
+        None => newest_incoming_id(&history),
+    }
+    .ok_or_else(|| Stop::Skip("the message to answer has no valid ID".to_owned()))?;
+    if owner_read(&handle, account_id, chat_id, answered_message).await? {
+        return Err(Stop::Skip(format!(
+            "you read the message within {} seconds; no automatic reply",
+            access.auto_reply.delay_seconds
+        )));
     }
     let decision_settings = access.decisions.clone();
-    let ask_owner = decision_settings.enabled && !decision_settings.targets.is_empty();
-    let base = if ask_owner {
+    // Owner decisions (ADR-0028) are for one-to-one chats only.
+    let ask_owner = !group && decision_settings.enabled && !decision_settings.targets.is_empty();
+    let mut base = if ask_owner {
         crate::telegram_decisions::decision_instructions(&decision_settings)
     } else {
         crate::TELEGRAM_REPLY_INSTRUCTIONS.to_owned()
     };
+    if group {
+        base.push_str(GROUP_RULE);
+    }
     let instructions = auto_reply_instructions(
         base,
         &access.auto_reply.custom_prompt,
@@ -438,7 +646,7 @@ async fn attempt(
     );
     let messages = crate::telegram_context_messages_limited(
         &history,
-        false,
+        group,
         instructions,
         AUTO_REPLY_CONTEXT_MESSAGES,
     );
@@ -446,19 +654,22 @@ async fn attempt(
         return Err(Stop::Skip("this chat has no text messages to reply to".to_owned()));
     }
 
-    let mut retries = 0;
-    let completion = loop {
-        match crate::run_ai_request(&ai, None, messages.clone()).await {
-            Ok(completion) => break completion,
-            Err(error) if error.contains("already running") && retries < AI_BUSY_RETRIES => {
-                retries += 1;
-                tokio::time::sleep(AI_BUSY_RETRY_DELAY).await;
-            }
-            Err(error) => return Err(Stop::Fail(error)),
+    let completion = match crate::run_ai_request(&ai, None, messages).await {
+        Ok(completion) => completion,
+        Err(crate::AiRequestError::Busy) => {
+            return Err(Stop::Skip(crate::ai_pool::BUSY_MESSAGE.to_owned()));
         }
+        Err(crate::AiRequestError::Other(error)) => return Err(Stop::Fail(error)),
     };
     entry.connection_label = Some(completion.connection_label.clone());
     entry.model = Some(completion.model.clone());
+    entry.waited_ms = Some(completion.waited_ms);
+    if owner_read(&handle, account_id, chat_id, answered_message).await? {
+        return Err(Stop::Skip(
+            "you read the message while the reply was being prepared; the reply was cancelled"
+                .to_owned(),
+        ));
+    }
     let reply = if ask_owner {
         match crate::telegram_decisions::parse_ai_plan(&completion.text) {
             Some(crate::telegram_decisions::AiPlan::Reply(text)) => text,
@@ -495,15 +706,26 @@ async fn attempt(
         .lock()
         .map(|runtime| runtime.store.telegram.clone())
         .map_err(|_| Stop::Fail("AI state is unavailable".to_owned()))?;
-    if !access.allows_auto_reply(account_id.as_str(), chat_id.as_str()) || !gate.permits_execution()
-    {
+    let still_allowed = if everyone {
+        access.allows_unset_chat_auto_reply(account_id.as_str(), chat_id.as_str())
+    } else {
+        access.allows_auto_reply(account_id.as_str(), chat_id.as_str())
+    };
+    if !still_allowed || !gate.permits_execution() {
         return Err(Stop::Skip("automatic replies were turned off before sending".to_owned()));
     }
     replies
         .reserve(key, crate::telegram_now_ms())
         .map_err(|reason| Stop::Skip(reason.to_owned()))?;
+    // Remember the answered mention before sending, so a slow send cannot
+    // lead to a second reply to the same message.
+    if let Some(id) = trigger.as_ref().and_then(|id| id.as_str().parse::<i64>().ok())
+        && let Ok(mut answered) = replies.answered.lock()
+    {
+        answered.insert(key.to_owned(), id);
+    }
     handle
-        .send_text(account_id, chat_id, &text, None)
+        .send_text(account_id, chat_id, &text, trigger.as_ref())
         .await
         .map_err(|error| Stop::Fail(crate::map_telegram_transport_error(error)))?;
     entry.detail = "reply sent".to_owned();
@@ -513,6 +735,94 @@ async fn attempt(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn group_message(
+        id: u32,
+        outgoing: bool,
+        mention: bool,
+        reply_to: Option<u32>,
+    ) -> TelegramMessage {
+        TelegramMessage {
+            message_id: RemoteId::new(id.to_string()).unwrap(),
+            chat_id: RemoteId::new("-100500").unwrap(),
+            sender_id: RemoteId::new(if outgoing { "1" } else { "7" }).unwrap(),
+            text: wall_e_core::value_objects::MessageBody::new(format!("message {id}")).unwrap(),
+            timestamp_ms: i64::from(id) * 1_000,
+            outgoing,
+            kind: wall_e_adapter_telegram::TelegramMessageKind::Text,
+            media_name: None,
+            media: None,
+            reply_to_message_id: reply_to.map(|to| RemoteId::new(to.to_string()).unwrap()),
+            mentions: wall_e_adapter_telegram::TelegramMentions {
+                user_ids: Vec::new(),
+                usernames: if mention { vec!["obiljon".to_owned()] } else { Vec::new() },
+            },
+        }
+    }
+
+    #[test]
+    fn reading_the_answered_message_cancels_the_reply() {
+        let history = vec![
+            group_message(10, false, false, None),
+            group_message(12, false, false, None),
+            group_message(11, true, false, None),
+        ];
+        assert_eq!(newest_incoming_id(&history), Some(12));
+        assert_eq!(newest_incoming_id(&[group_message(3, true, false, None)]), None);
+        assert_eq!(newest_incoming_id(&[]), None);
+        // Telegram reports the newest read incoming message: equal or newer
+        // means the owner has seen the message, older means not yet.
+        assert!(is_read(12, 12));
+        assert!(is_read(20, 12));
+        assert!(!is_read(10, 12));
+        assert!(!is_read(0, 12));
+    }
+
+    #[test]
+    fn group_replies_answer_only_messages_addressed_to_the_owner() {
+        let id = |message: Option<&TelegramMessage>| {
+            message.map(|message| message.message_id.as_str().to_owned())
+        };
+        // Plain group chatter never triggers a reply.
+        let chatter = [group_message(1, false, false, None), group_message(2, false, false, None)];
+        assert_eq!(id(group_trigger(&chatter, 1, Some("obiljon"), None)), None);
+
+        // A mention by username (any case) triggers; the newest one wins.
+        let mentioned = [
+            group_message(1, false, true, None),
+            group_message(2, false, false, None),
+            group_message(3, false, true, None),
+        ];
+        assert_eq!(id(group_trigger(&mentioned, 1, Some("@ObilJon"), None)).as_deref(), Some("3"));
+        assert_eq!(id(group_trigger(&mentioned, 1, None, None)), None);
+
+        // A reply to the owner's own message triggers; a reply to someone else does not.
+        let replies = [
+            group_message(1, true, false, None),
+            group_message(2, false, false, None),
+            group_message(3, false, false, Some(1)),
+            group_message(4, false, false, Some(2)),
+        ];
+        assert_eq!(id(group_trigger(&replies, 1, None, None)).as_deref(), Some("3"));
+
+        // The owner wrote after the mention: they answered personally.
+        let answered_personally =
+            [group_message(1, false, true, None), group_message(2, true, false, None)];
+        assert_eq!(id(group_trigger(&answered_personally, 1, Some("obiljon"), None)), None);
+
+        // A mention already answered is not answered again.
+        assert_eq!(id(group_trigger(&mentioned, 1, Some("obiljon"), Some(3))), None);
+        assert_eq!(
+            id(group_trigger(&mentioned, 1, Some("obiljon"), Some(2))).as_deref(),
+            Some("3")
+        );
+    }
+
+    #[test]
+    fn group_chat_ids_are_negative() {
+        assert!(is_group_chat_id("-1001234"));
+        assert!(!is_group_chat_id("1234"));
+    }
 
     #[test]
     fn desktop_notifications_name_the_chat_but_not_the_reply() {
@@ -526,6 +836,7 @@ mod tests {
             text: Some("WALL-E: private reply".to_owned()),
             connection_label: None,
             model: None,
+            waited_ms: None,
         };
         let body = desktop_notification_body(&entry, "uz").unwrap();
         assert_eq!(body, "opam: avto-javob yuborildi");

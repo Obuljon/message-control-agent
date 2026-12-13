@@ -35,12 +35,18 @@ impl TelegramApplicationConfig {
         #[cfg(not(test))]
         {
             load_local_development_env();
+            // Process variables win; a packaged build falls back to the
+            // values compiled in by the release script (ADR-0033).
             let api_id = env::var("WALLE_TELEGRAM_API_ID")
                 .or_else(|_| env::var("TG_API_ID"))
-                .map_err(|_| TelegramApplicationConfigError::MissingApiId)?;
+                .ok()
+                .or_else(|| option_env!("WALLE_BUILD_TELEGRAM_API_ID").map(str::to_owned))
+                .ok_or(TelegramApplicationConfigError::MissingApiId)?;
             let api_hash = env::var("WALLE_TELEGRAM_API_HASH")
                 .or_else(|_| env::var("TG_API_HASH"))
-                .map_err(|_| TelegramApplicationConfigError::MissingApiHash)?;
+                .ok()
+                .or_else(|| option_env!("WALLE_BUILD_TELEGRAM_API_HASH").map(str::to_owned))
+                .ok_or(TelegramApplicationConfigError::MissingApiHash)?;
             Self::from_values(&api_id, &api_hash)
         }
     }

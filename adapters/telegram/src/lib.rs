@@ -203,6 +203,43 @@ pub struct TelegramMedia {
     pub has_caption: bool,
 }
 
+/// Who a message mentions: users mentioned by name (their IDs) and
+/// `@username` mentions (lowercase, without `@`). Bounded; used only to tell
+/// whether the owner was addressed in a group (ADR-0032).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TelegramMentions {
+    pub user_ids: Vec<i64>,
+    pub usernames: Vec<String>,
+}
+
+impl TelegramMentions {
+    /// Whether the message mentions this user, by ID or by username.
+    pub fn includes(&self, user_id: i64, username: Option<&str>) -> bool {
+        self.user_ids.contains(&user_id)
+            || username.is_some_and(|username| {
+                let username = username.trim_start_matches('@');
+                self.usernames.iter().any(|mention| mention.eq_ignore_ascii_case(username))
+            })
+    }
+}
+
+/// The owner's own role in a chat.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TelegramChatRole {
+    Owner,
+    Administrator,
+    Member,
+    /// Restricted, left, banned or unknown.
+    Other,
+}
+
+impl TelegramChatRole {
+    pub fn is_owner_or_admin(self) -> bool {
+        matches!(self, Self::Owner | Self::Administrator)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TelegramMessage {
     pub message_id: RemoteId,
@@ -215,6 +252,68 @@ pub struct TelegramMessage {
     pub media_name: Option<String>,
     pub media: Option<TelegramMedia>,
     pub reply_to_message_id: Option<RemoteId>,
+    pub mentions: TelegramMentions,
+}
+
+/// A member of a group (ADR-0037).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct TelegramChatMember {
+    pub user_id: i64,
+    pub name: String,
+    pub is_bot: bool,
+    /// The group's owner or an administrator.
+    pub is_admin: bool,
+}
+
+/// What a choice card shows about a chat (ADR-0038): the person's public
+/// username, if any, and when the last message in the chat was sent.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct TelegramContactCard {
+    pub username: Option<String>,
+    pub last_message_ms: Option<i64>,
+}
+
+/// A mention of a user by ID inside a text. `offset` and `length` count
+/// UTF-16 code units, as Telegram does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TelegramMentionSpan {
+    pub offset: u32,
+    pub length: u32,
+    pub user_id: i64,
+}
+
+/// A piece of a message built with mentions.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TelegramTextPart<'a> {
+    Text(&'a str),
+    /// Shown as `name`, linked to the user so they are notified even without
+    /// a username.
+    Mention {
+        user_id: i64,
+        name: &'a str,
+    },
+}
+
+/// Joins `parts` into one text and the mention spans Telegram needs.
+pub fn text_with_mentions(parts: &[TelegramTextPart<'_>]) -> (String, Vec<TelegramMentionSpan>) {
+    let mut text = String::new();
+    let mut spans = Vec::new();
+    let mut offset: u32 = 0;
+    for part in parts {
+        let (piece, user_id) = match part {
+            TelegramTextPart::Text(piece) => (*piece, None),
+            TelegramTextPart::Mention { user_id, name } => (*name, Some(*user_id)),
+        };
+        let length = u32::try_from(piece.encode_utf16().count()).unwrap_or(u32::MAX);
+        if let Some(user_id) = user_id
+            && length > 0
+        {
+            spans.push(TelegramMentionSpan { offset, length, user_id });
+        }
+        text.push_str(piece);
+        offset = offset.saturating_add(length);
+    }
+    (text, spans)
 }
 
 /// A person the owner is notified at: their own Saved Messages, a username or
@@ -568,6 +667,93 @@ pub trait TelegramTransport: Send + Sync {
         _account_id: &AccountId,
         _chat_id: &RemoteId,
     ) -> Result<TelegramChat, TelegramTransportError> {
+        Err(TelegramTransportError::Unsupported)
+    }
+
+    /// The signed-in account's own role in a chat. Transports that cannot
+    /// tell fail closed.
+    async fn get_own_chat_role(
+        &self,
+        _account_id: &AccountId,
+        _chat_id: &RemoteId,
+    ) -> Result<TelegramChatRole, TelegramTransportError> {
+        Err(TelegramTransportError::Unsupported)
+    }
+
+    /// Whether a chat is a one-to-one chat with a real person: not a bot, a
+    /// channel, a group, Saved Messages, a secret chat or an official Telegram
+    /// service account. Transports that cannot tell fail closed.
+    async fn is_private_chat_with_person(
+        &self,
+        _account_id: &AccountId,
+        _chat_id: &RemoteId,
+    ) -> Result<bool, TelegramTransportError> {
+        Err(TelegramTransportError::Unsupported)
+    }
+
+    /// The ID of the newest incoming message the signed-in account has read
+    /// in a chat, on any of its devices (0 when nothing was read). Transports
+    /// that cannot tell fail closed.
+    async fn get_last_read_inbox_message_id(
+        &self,
+        _account_id: &AccountId,
+        _chat_id: &RemoteId,
+    ) -> Result<i64, TelegramTransportError> {
+        Err(TelegramTransportError::Unsupported)
+    }
+
+    /// The ID of the newest outgoing message the other side has read in a
+    /// one-to-one chat (0 when none). Transports that cannot tell fail closed.
+    async fn get_last_read_outbox_message_id(
+        &self,
+        _account_id: &AccountId,
+        _chat_id: &RemoteId,
+    ) -> Result<i64, TelegramTransportError> {
+        Err(TelegramTransportError::Unsupported)
+    }
+
+    /// Members of a group, at most `limit`, without those who left or were
+    /// banned (ADR-0037).
+    async fn list_chat_members(
+        &self,
+        _account_id: &AccountId,
+        _chat_id: &RemoteId,
+        _limit: u32,
+    ) -> Result<Vec<TelegramChatMember>, TelegramTransportError> {
+        Err(TelegramTransportError::Unsupported)
+    }
+
+    /// User IDs that viewed a message in a group. Telegram allows this only
+    /// in small groups, for recent messages, and people may hide it; callers
+    /// treat an error as "unknown".
+    async fn get_message_viewers(
+        &self,
+        _account_id: &AccountId,
+        _chat_id: &RemoteId,
+        _message_id: &RemoteId,
+    ) -> Result<Vec<i64>, TelegramTransportError> {
+        Err(TelegramTransportError::Unsupported)
+    }
+
+    /// The username and last message time of a chat, for choice cards
+    /// (ADR-0038).
+    async fn get_contact_card(
+        &self,
+        _account_id: &AccountId,
+        _chat_id: &RemoteId,
+    ) -> Result<TelegramContactCard, TelegramTransportError> {
+        Err(TelegramTransportError::Unsupported)
+    }
+
+    /// Sends a text with mentions of users by ID (ADR-0037).
+    async fn send_text_with_mentions(
+        &self,
+        _account_id: &AccountId,
+        _chat_id: &RemoteId,
+        _text: &str,
+        _mentions: &[TelegramMentionSpan],
+        _reply_to_message_id: Option<&RemoteId>,
+    ) -> Result<(), TelegramTransportError> {
         Err(TelegramTransportError::Unsupported)
     }
 
@@ -1471,6 +1657,7 @@ mod tests {
                 media_name: None,
                 media: None,
                 reply_to_message_id: None,
+                mentions: TelegramMentions::default(),
             }],
             cursor: Some("cursor-7".to_owned()),
         });
@@ -1508,6 +1695,7 @@ mod tests {
                 media_name: None,
                 media: None,
                 reply_to_message_id: None,
+                mentions: TelegramMentions::default(),
             }],
             cursor: None,
         });
@@ -1874,6 +2062,7 @@ mod tests {
                 ..TelegramMedia::default()
             }),
             reply_to_message_id: None,
+            mentions: TelegramMentions::default(),
         }
     }
 
@@ -2023,5 +2212,31 @@ mod tests {
         {
             assert!(TelegramNotifyTarget::parse(invalid).is_err(), "{invalid}");
         }
+    }
+}
+
+#[cfg(test)]
+mod mention_tests {
+    use super::*;
+
+    #[test]
+    fn mentions_count_utf16_units() {
+        let (text, spans) = text_with_mentions(&[
+            TelegramTextPart::Text("Salom 👋 "),
+            TelegramTextPart::Mention { user_id: 11, name: "Aziz" },
+            TelegramTextPart::Text(", "),
+            TelegramTextPart::Mention { user_id: 12, name: "Dilnoza" },
+            TelegramTextPart::Mention { user_id: 13, name: "" },
+            TelegramTextPart::Text("!"),
+        ]);
+        assert_eq!(text, "Salom 👋 Aziz, Dilnoza!");
+        // "Salom " is 6 units, the emoji 2, the space 1.
+        assert_eq!(
+            spans,
+            vec![
+                TelegramMentionSpan { offset: 9, length: 4, user_id: 11 },
+                TelegramMentionSpan { offset: 15, length: 7, user_id: 12 },
+            ]
+        );
     }
 }

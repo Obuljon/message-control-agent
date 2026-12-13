@@ -3,7 +3,6 @@ import {
   ArrowDown,
   ArrowLeft,
   ArrowUp,
-  Bell,
   Bot,
   MessageCircleQuestion,
   ExternalLink,
@@ -16,6 +15,7 @@ import {
   TriangleAlert,
 } from "lucide-react";
 import { Button, EmptyState, Field, PageHeader, SectionHeading, Toggle } from "../App";
+import { InfoTip } from "./InfoTip";
 import { useI18n, type MessageKey } from "../lib/i18n";
 import { aiAccessStore, useTelegramAiAccess } from "../lib/aiAccessStore";
 import {
@@ -25,6 +25,7 @@ import {
   deleteAiConnection,
   fetchAiModels,
   getAiAnswers,
+  getAiPoolUsage,
   getOwnerAbout,
   importOwnerAbout,
   setOwnerAbout,
@@ -45,6 +46,7 @@ import {
   type AiCompletion,
   type AiConnection,
   type AiHealthState,
+  type AiPoolUsage,
   type AiPricingTier,
   type AiProviderPreset,
   type AutoReplySettings,
@@ -53,9 +55,13 @@ import {
   type TelegramAiAccess,
 } from "../lib/runtime";
 import {
+  clampConcurrent,
+  cooldownSecondsLeft,
   groupPresets,
   healthLabel,
   initialConnectionForm,
+  MAX_CONCURRENT,
+  MIN_CONCURRENT,
   mergeDecision,
   type ConnectionForm,
 } from "../lib/aiConnections";
@@ -169,6 +175,29 @@ function ConnectionList({
   const { t } = useI18n();
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState("");
+  const [usage, setUsage] = useState<Record<string, AiPoolUsage>>({});
+  const [now, setNow] = useState(() => Date.now());
+
+  // Live load and cooldowns (ADR-0036); this call never reads the keyring.
+  useEffect(() => {
+    if (connections.length === 0) return;
+    let active = true;
+    const refresh = () => {
+      void getAiPoolUsage()
+        .then((list) => {
+          if (!active) return;
+          setUsage(Object.fromEntries(list.map((item) => [item.id, item])));
+          setNow(Date.now());
+        })
+        .catch(() => undefined);
+    };
+    refresh();
+    const timer = window.setInterval(refresh, 3_000);
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+    };
+  }, [connections.length]);
 
   const run = (id: string, action: () => Promise<AiConnection[]>) => {
     setBusy(id);
@@ -195,12 +224,19 @@ function ConnectionList({
 
   return (
     <section className="panel ai-connection-list">
-      <SectionHeading eyebrow={t("Fallback order")} title={t("Your AI connections")} />
-      <p className="panel-copy">
-        {t("Requests use the first enabled connection. If it is rate-limited, unreachable or its key is rejected, the next one is tried.")}
-      </p>
+      <SectionHeading
+        eyebrow={t("Working together")}
+        title={t("Your AI connections")}
+        info={t("All enabled connections work at the same time: each request goes to a free connection, so several people are answered in parallel. A connection that is rate-limited, unreachable or has a rejected key rests for a while, and its request moves to another one. The order only breaks ties.")}
+      />
       <ol className="ai-connection-rows">
-        {connections.map((connection, index) => (
+        {connections.map((connection, index) => {
+          const live = usage[connection.id];
+          const capacity = live?.max_concurrent ?? connection.max_concurrent;
+          const inFlight = live?.busy ?? connection.busy;
+          const untilOwner = live?.cooldown_until_owner ?? connection.cooldown_until_owner;
+          const restSeconds = cooldownSecondsLeft(live ? live.cooldown_until_ms : connection.cooldown_until_ms, now);
+          return (
           <li key={connection.id} className="ai-connection-row" data-enabled={connection.enabled}>
             <span className="ai-priority mono">{index + 1}</span>
             <div className="ai-connection-main">
@@ -227,6 +263,25 @@ function ConnectionList({
                     {t(healthLabel(connection.health.state))}
                   </span>
                 )}
+                {connection.enabled && !connection.retired && (
+                  <span
+                    className="state-badge"
+                    data-status={inFlight > 0 ? "pending" : "disconnected"}
+                    title={t("Requests running now / parallel requests allowed")}
+                  >
+                    {t("{busy}/{capacity} busy", { busy: inFlight, capacity })}
+                  </span>
+                )}
+                {connection.enabled && !connection.retired && untilOwner && (
+                  <span className="state-badge" data-status="error">
+                    {t("Resting until you edit or test it")}
+                  </span>
+                )}
+                {connection.enabled && !connection.retired && !untilOwner && restSeconds > 0 && (
+                  <span className="state-badge" data-status="pending">
+                    {t("Resting {seconds} s", { seconds: restSeconds })}
+                  </span>
+                )}
               </div>
             </div>
             <div className="ai-connection-actions">
@@ -245,6 +300,7 @@ function ConnectionList({
                           endpoint: connection.endpoint,
                           model: connection.model,
                           enabled: event.target.checked,
+                          max_concurrent: connection.max_concurrent,
                         },
                         "",
                       ),
@@ -283,7 +339,8 @@ function ConnectionList({
               </Button>
             </div>
           </li>
-        ))}
+          );
+        })}
       </ol>
       {error && <p className="inline-message warning-text">{error}</p>}
     </section>
@@ -341,6 +398,7 @@ function ConnectionEditor({
       endpoint: form.endpoint,
       model: form.model,
       enabled: form.enabled,
+      max_concurrent: clampConcurrent(form.maxConcurrent),
     };
     const request = connection
       ? updateAiConnection(connection.id, input, form.apiKey)
@@ -430,7 +488,8 @@ function ConnectionEditor({
           </p>
         )}
         <div className="form-grid two">
-          <Field label={t("Connection name")}>
+          <Field label={t("Connection name")}
+          info={t("Your own name for this connection, shown in lists and in the reply log.")}>
             <input
               className="ui-input"
               value={form.label}
@@ -439,7 +498,8 @@ function ConnectionEditor({
             />
           </Field>
           {preset.requires_api_key || preset.kind === "ollama" ? (
-            <Field label={t("API key")}>
+            <Field label={t("API key")}
+          info={t("The secret key from the provider's website. It is kept in the system keyring, never in a file, and is not shown again.")}>
               <input
                 className="ui-input"
                 type="password"
@@ -457,7 +517,8 @@ function ConnectionEditor({
             </Field>
           ) : null}
           {preset.endpoint_editable && (
-            <Field label={t("Endpoint URL")}>
+            <Field label={t("Endpoint URL")}
+          info={t("The address of the provider's API. It is filled in for known providers; change it only for your own or a compatible server.")}>
               <input
                 className="ui-input mono"
                 value={form.endpoint}
@@ -466,7 +527,8 @@ function ConnectionEditor({
               />
             </Field>
           )}
-          <Field label={t("Model")}>
+          <Field label={t("Model")}
+          info={t("Which AI model of this provider answers. Larger models are usually smarter, but slower and more expensive.")}>
             <div className="ai-model-row">
               <input
                 className="ui-input mono"
@@ -485,9 +547,24 @@ function ConnectionEditor({
               </Button>
             </div>
           </Field>
+          <Field
+            label={t("Parallel requests")}
+            info={t("How many requests this connection may answer at the same time. Keep 1 for free keys; raise it only for paid keys with higher limits.")}
+          >
+            <input
+              className="ui-input"
+              type="number"
+              min={MIN_CONCURRENT}
+              max={MAX_CONCURRENT}
+              step={1}
+              value={form.maxConcurrent}
+              onChange={(event) => setForm({ ...form, maxConcurrent: clampConcurrent(Number(event.target.value)) })}
+            />
+          </Field>
         </div>
         <Toggle
           label={t("Use this connection")}
+          info={t("Off keeps the connection saved but skips it. When several are on, the next one is tried if one fails.")}
           checked={form.enabled}
           onChange={(enabled) => setForm({ ...form, enabled })}
         />
@@ -535,12 +612,14 @@ function TelegramAiAccessPanel({
   };
   return (
     <section className={`panel ai-telegram-access${access.enabled ? " is-on" : ""}`}>
-      <SectionHeading eyebrow={t("Transparency")} title={t("AI access to Telegram messages")} />
-      <p className="panel-copy">
-        {t("When enabled, you choose per chat on the Chats page: off, suggestions only, or automatic replies. AI reads a chat only for that chat's mode: the last 30 messages for suggestions, the last 15 for automatic replies.")}
-      </p>
+      <SectionHeading
+        eyebrow={t("Transparency")}
+        title={t("AI access to Telegram messages")}
+        info={t("When enabled, you choose per chat on the Chats page: off, suggestions only, or automatic replies. AI reads a chat only for that chat's mode: the last 30 messages for suggestions, the last 15 for automatic replies.")}
+      />
       <Toggle
         label={t("Allow AI to read messages of chats I choose")}
+          info={t("The main switch for Telegram and AI. When it is off, no Telegram text is sent to an AI provider, whatever the chat settings are.")}
         checked={access.enabled}
         onChange={(enabled) => {
           setError("");
@@ -564,11 +643,13 @@ function TelegramAiAccessPanel({
         </p>
         <Toggle
           label={t("Reply automatically in chats set to Auto")}
+          info={`${t("Lets WALL-E send AI replies in your name in chats set to Auto. Automation must also be running on the Automation page.")} ${t("If you reply yourself during the wait, AI stays silent. Limits: one reply per chat every 15 seconds, 20 per chat and 60 in total per hour.")} ${t("Every automatic reply appears under the bell at the top of the window. With status notifications on (Settings), you also get a system notification.")}`}
           checked={access.auto_reply.enabled}
           onChange={(enabled) => saveAutoReply({ ...access.auto_reply, enabled })}
         />
         <div className="form-grid two">
-          <Field label={t("Wait before replying (seconds)")}>
+          <Field label={t("Wait before replying (seconds)")}
+          info={`${t("How long WALL-E waits after the last message before replying (5–600). Each new message restarts the wait, so several messages get one reply.")} ${t("If you read the message in Telegram within this time, no reply is sent. If you read it while the reply is being prepared, the reply is cancelled.")}`}>
             <input
               className="ui-input"
               type="number"
@@ -585,20 +666,21 @@ function TelegramAiAccessPanel({
           </Field>
         </div>
         <Toggle
+          label={t("Also reply to everyone in one-to-one chats whose mode you never chose")}
+          info={t("New people who write to you get replies too, with no per-chat step. Messages from these chats are sent to your AI provider. Chats you set to Off or Suggest, groups, channels, bots and Telegram's service chats are never answered this way.")}
+          checked={access.auto_reply.everyone}
+          onChange={(everyone) => saveAutoReply({ ...access.auto_reply, everyone })}
+        />
+        <Toggle
           label={t("Start automatic replies with \"WALL-E:\" so people know AI wrote them")}
+          info={t("Adds \"WALL-E:\" at the start of automatic replies so the other person knows AI wrote them.")}
           checked={access.auto_reply.marker}
           onChange={(marker) => saveAutoReply({ ...access.auto_reply, marker })}
         />
-        <p className="inline-message">
-          {t("If you reply yourself during the wait, AI stays silent. Limits: one reply per chat every 15 seconds, 20 per chat and 60 in total per hour.")}
-        </p>
         <CustomPromptField
           value={access.auto_reply.custom_prompt}
           onSave={(custom_prompt) => saveAutoReply({ ...access.auto_reply, custom_prompt })}
         />
-        <p className="inline-message">
-          <Bell size={13} aria-hidden="true" /> {t("Every automatic reply appears under the bell at the top of the window. With status notifications on (Settings), you also get a system notification.")}
-        </p>
       </div>
       <DecisionPanel access={access} onChange={onChange} />
       {error && <p className="inline-message warning-text">{error}</p>}
@@ -620,7 +702,8 @@ function CustomPromptField({ value, onSave }: { value: string; onSave: (next: st
   const dirty = draft.trim() !== value.trim();
   return (
     <div className="custom-prompt">
-      <Field label={t("Extra instructions for the AI")}>
+      <Field label={t("Extra instructions for the AI")}
+          info={t("About you and how to reply. The AI cannot open websites or links, so write the facts here (for example what kind of developer you are and which technologies you use). Automatic replies read the last 15 messages and your note about the person, and never give a decisive answer for you (no agreeing, promising or money); these rules cannot be changed here.")}>
         <textarea
           className="ui-input"
           rows={3}
@@ -630,9 +713,6 @@ function CustomPromptField({ value, onSave }: { value: string; onSave: (next: st
           onChange={(event) => setDraft(event.target.value)}
         />
       </Field>
-      <small className="field-hint">
-        {t("About you and how to reply. The AI cannot open websites or links, so write the facts here (for example what kind of developer you are and which technologies you use). Automatic replies read the last 15 messages and your note about the person, and never give a decisive answer for you (no agreeing, promising or money); these rules cannot be changed here.")}
-      </small>
       {dirty && (
         <div className="control-row">
           <Button onClick={() => onSave(draft)}>{t("Save instructions")}</Button>
@@ -685,13 +765,13 @@ function DecisionPanel({
     <div className={`ai-auto-reply ai-decisions${access.decisions.enabled ? " is-on" : ""}`}>
       <h3>
         <MessageCircleQuestion size={16} aria-hidden="true" /> {t("Ask me when a decision is needed")}
+        <InfoTip text={t("When a conversation needs your own decision (a meeting, money, a promise, sharing someone's details), AI does not answer it. It asks you on up to two Telegram accounts; you reply there, and AI answers the person according to your decision.")} />
       </h3>
-      <p className="panel-copy">
-        {t("When a conversation needs your own decision (a meeting, money, a promise, sharing someone's details), AI does not answer it. It asks you on up to two Telegram accounts; you reply there, and AI answers the person according to your decision.")}
-      </p>
       <div className="form-grid two">
         {[0, 1].map((index) => (
-          <Field key={index} label={t("Account to notify {number}", { number: index + 1 })}>
+          <Field key={index} label={t("Account to notify {number}", { number: index + 1 })}
+            info={t("Where WALL-E asks you for decisions: me for your Saved Messages, or the @username or numeric ID of your other account. Answers are accepted only from these accounts.")}
+          >
             <input
               className="ui-input mono"
               value={targets[index]}
@@ -705,11 +785,9 @@ function DecisionPanel({
           </Field>
         ))}
       </div>
-      <small className="field-hint">
-        {t("Use me for your Saved Messages, @username or a numeric user ID for your other accounts.")}
-      </small>
       <div className="form-grid two">
-        <Field label={t("Message to the person while waiting (empty: stay silent)")}>
+        <Field label={t("Message to the person while waiting (empty: stay silent)")}
+          info={t("Sent to the person while WALL-E waits for your decision, for example \"I'll get back to you soon\". Leave it empty to send nothing.")}>
           <input
             className="ui-input"
             value={draft.holding_message}
@@ -717,7 +795,8 @@ function DecisionPanel({
             onChange={(event) => setDraft({ ...draft, holding_message: event.target.value })}
           />
         </Field>
-        <Field label={t("Remind me after (minutes, 0 = never)")}>
+        <Field label={t("Remind me after (minutes, 0 = never)")}
+          info={t("If you do not answer a decision within this time, WALL-E reminds you once. 0 means no reminder.")}>
           <input
             className="ui-input"
             type="number"
@@ -730,7 +809,8 @@ function DecisionPanel({
           />
         </Field>
       </div>
-      <Field label={t("My own rules (optional)")}>
+      <Field label={t("My own rules (optional)")}
+          info={t("Extra rules for when the AI must ask you instead of answering, for example: always ask me about prices.")}>
         <textarea
           className="ui-input"
           rows={3}
@@ -742,6 +822,7 @@ function DecisionPanel({
       </Field>
       <Toggle
         label={t("Ask me instead of deciding")}
+          info={t("When an answer would need a decision from you (agree, promise, set a time), the AI asks you on your notify accounts instead of answering itself.")}
         checked={draft.enabled}
         onChange={(enabled) => {
           const next = { ...draft, enabled };
@@ -899,10 +980,11 @@ function OwnerAboutPanel() {
 
   return (
     <section className="panel subpanel owner-about">
-      <SectionHeading eyebrow="about.md" title={t("About me")} />
-      <p className="panel-copy">
-        {t("Write about yourself in Markdown: who you are, what you do, which technologies you use, how people can reach or learn more about you. Automatic replies use it to answer questions about you. The AI cannot open links, so write the facts themselves.")}
-      </p>
+      <SectionHeading
+        eyebrow="about.md"
+        title={t("About me")}
+        info={`${t("Write about yourself in Markdown: who you are, what you do, which technologies you use, how people can reach or learn more about you. Automatic replies use it to answer questions about you. The AI cannot open links, so write the facts themselves.")} ${t("You can also edit the file in any text editor; the next automatic reply reads the new text. It is sent to the AI provider with every automatic reply, so do not put passwords or private data in it.")}`}
+      />
       <textarea
         className="ui-input owner-about-editor"
         rows={10}
@@ -933,9 +1015,6 @@ function OwnerAboutPanel() {
           </Button>
         )}
       </div>
-      <small className="field-hint">
-        {t("You can also edit the file in any text editor; the next automatic reply reads the new text. It is sent to the AI provider with every automatic reply, so do not put passwords or private data in it.")}
-      </small>
       {status && <p role="status" className="inline-message">{status}</p>}
     </section>
   );
@@ -997,10 +1076,11 @@ function AnswerListPanel() {
 
   return (
     <section className="panel subpanel answer-list">
-      <SectionHeading eyebrow={t("Knowledge")} title={t("Answer list")} />
-      <p className="panel-copy">
-        {t("Questions people often ask you, with your standard answers. Automatic replies use them as facts: the AI recognises a question even when it is worded differently and answers from your text in the chat's language. It does not change who gets automatic replies.")}
-      </p>
+      <SectionHeading
+        eyebrow={t("Knowledge")}
+        title={t("Answer list")}
+        info={t("Questions people often ask you, with your standard answers. Automatic replies use them as facts: the AI recognises a question even when it is worded differently and answers from your text in the chat's language. It does not change who gets automatic replies.")}
+      />
       {draft.length === 0 ? (
         <p className="inline-message">{t("No answers yet.")}</p>
       ) : (
@@ -1091,6 +1171,7 @@ function PlaygroundPanel({
   const [turns, setTurns] = useState<PlaygroundTurn[]>([]);
   const [busy, setBusy] = useState(false);
   const nextId = useRef(1);
+  const requestId = useRef<string | null>(null);
   const composerRef = useRef<HTMLTextAreaElement>(null);
   const endRef = useRef<HTMLDivElement>(null);
   const enabled = useMemo(() => connections.filter((connection) => connection.enabled), [connections]);
@@ -1126,10 +1207,14 @@ function PlaygroundPanel({
     setBusy(true);
     const update = (patch: Partial<PlaygroundTurn>) =>
       setTurns((current) => current.map((turn) => (turn.id === id ? { ...turn, ...patch } : turn)));
-    void completeAiPrompt(text, connectionId || undefined, history)
+    // Its own ID, so Stop cancels only this request, never an automatic reply.
+    const ownId = `playground-${Date.now().toString(36)}-${id}`;
+    requestId.current = ownId;
+    void completeAiPrompt(text, connectionId || undefined, history, ownId)
       .then((result) => update({ result }))
       .catch((reason: unknown) => update({ error: errorText(reason, t("AI request could not be completed.")) }))
       .finally(() => {
+        requestId.current = null;
         setBusy(false);
         onHealthChange();
         composerRef.current?.focus();
@@ -1150,7 +1235,8 @@ function PlaygroundPanel({
         )}
       </div>
       <div className="form-grid two">
-        <Field label={t("Connection")}>
+        <Field label={t("Connection")}
+          info={t("Which AI connection answers in this test chat. Nothing here is sent to Telegram.")}>
           <select
             className="ui-input ui-select"
             value={connectionId}
@@ -1230,7 +1316,9 @@ function PlaygroundPanel({
             className="composer-send is-stop"
             title={t("Cancel request")}
             aria-label={t("Cancel request")}
-            onClick={() => void cancelAiRequest()}
+            onClick={() => {
+              if (requestId.current) void cancelAiRequest(requestId.current);
+            }}
           >
             <Square size={13} fill="currentColor" />
           </button>

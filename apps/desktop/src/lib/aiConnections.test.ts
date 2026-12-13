@@ -1,5 +1,14 @@
 import { describe, expect, it } from "vitest";
-import { chatAiMode, groupPresets, healthLabel, initialConnectionForm, mergeDecision } from "./aiConnections";
+import {
+  chatAiMode,
+  clampConcurrent,
+  cooldownSecondsLeft,
+  coveredByEveryone,
+  groupPresets,
+  healthLabel,
+  initialConnectionForm,
+  mergeDecision,
+} from "./aiConnections";
 import type { AiConnection, AiProviderPreset } from "./runtime";
 
 const preset = (overrides: Partial<AiProviderPreset>): AiProviderPreset => ({
@@ -26,6 +35,7 @@ describe("initialConnectionForm", () => {
       endpoint: "",
       model: "llama-3.3-70b-versatile",
       enabled: true,
+      maxConcurrent: 1,
     });
     expect(
       initialConnectionForm(preset({ id: "ollama", endpoint_editable: true, base_url: "http://127.0.0.1:11434" }))
@@ -39,6 +49,7 @@ describe("initialConnectionForm", () => {
       endpoint: "https://x/v1",
       model: "m",
       enabled: false,
+      max_concurrent: 3,
     } as AiConnection;
     expect(initialConnectionForm(preset({}), connection)).toEqual({
       label: "Work",
@@ -46,6 +57,7 @@ describe("initialConnectionForm", () => {
       endpoint: "https://x/v1",
       model: "m",
       enabled: false,
+      maxConcurrent: 3,
     });
   });
 });
@@ -89,5 +101,45 @@ describe("mergeDecision", () => {
     const merged = mergeDecision(list, { code: 1, status: "open", created_ms: 30 });
     expect(merged.map((item) => item.code)).toEqual([1, 2]);
     expect(mergeDecision(merged, { code: 1, status: "answered", created_ms: 30 })[0].code).toBe(2);
+  });
+});
+
+describe("coveredByEveryone", () => {
+  const access = {
+    enabled: true,
+    chats: ["a:1"],
+    auto_chats: [],
+    off_chats: ["a:2"],
+    auto_reply: { enabled: true, everyone: true },
+  };
+  it("covers only one-to-one chats whose mode was never chosen", () => {
+    expect(coveredByEveryone(access, "a", "3", "direct")).toBe(true);
+    expect(coveredByEveryone(access, "a", "1", "direct")).toBe(false);
+    expect(coveredByEveryone(access, "a", "2", "direct")).toBe(false);
+    expect(coveredByEveryone(access, "a", "-100", "group")).toBe(false);
+    expect(coveredByEveryone(access, "a", "3", "channel")).toBe(false);
+  });
+  it("needs every switch", () => {
+    expect(coveredByEveryone({ ...access, auto_reply: { enabled: true, everyone: false } }, "a", "3", "direct")).toBe(false);
+    expect(coveredByEveryone({ ...access, auto_reply: { enabled: false, everyone: true } }, "a", "3", "direct")).toBe(false);
+    expect(coveredByEveryone({ ...access, enabled: false }, "a", "3", "direct")).toBe(false);
+    expect(coveredByEveryone(null, "a", "3", "direct")).toBe(false);
+  });
+});
+
+describe("parallel requests (ADR-0036)", () => {
+  it("keeps the count between 1 and 8", () => {
+    expect(clampConcurrent(0)).toBe(1);
+    expect(clampConcurrent(3)).toBe(3);
+    expect(clampConcurrent(2.6)).toBe(3);
+    expect(clampConcurrent(40)).toBe(8);
+    expect(clampConcurrent(Number.NaN)).toBe(1);
+  });
+
+  it("counts the seconds left in a cooldown", () => {
+    expect(cooldownSecondsLeft(null, 1_000)).toBe(0);
+    expect(cooldownSecondsLeft(31_000, 1_000)).toBe(30);
+    expect(cooldownSecondsLeft(1_500, 1_000)).toBe(1);
+    expect(cooldownSecondsLeft(500, 1_000)).toBe(0);
   });
 });

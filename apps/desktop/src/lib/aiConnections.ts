@@ -7,6 +7,7 @@ export type ConnectionForm = {
   endpoint: string;
   model: string;
   enabled: boolean;
+  maxConcurrent: number;
 };
 
 /** Form values for a new connection of `preset`, or for editing `connection`. */
@@ -21,6 +22,7 @@ export function initialConnectionForm(
       endpoint: connection.endpoint,
       model: connection.model,
       enabled: connection.enabled,
+      maxConcurrent: connection.max_concurrent,
     };
   }
   return {
@@ -29,6 +31,7 @@ export function initialConnectionForm(
     endpoint: preset?.endpoint_editable ? preset.base_url : "",
     model: preset?.suggested_model ?? "",
     enabled: true,
+    maxConcurrent: 1,
   };
 }
 
@@ -72,6 +75,33 @@ export function chatAiMode(
   return "off";
 }
 
+/**
+ * Whether "reply to everyone" covers a chat: a one-to-one chat whose AI mode
+ * the owner never chose. Rust re-checks this, and that the other side is a
+ * real person, before every reply.
+ */
+export function coveredByEveryone(
+  access: {
+    enabled: boolean;
+    chats: string[];
+    auto_chats: string[];
+    off_chats?: string[];
+    auto_reply: { enabled: boolean; everyone?: boolean };
+  } | null,
+  accountId: string,
+  chatId: string,
+  kind: string,
+): boolean {
+  if (!access?.enabled || !access.auto_reply.enabled || !access.auto_reply.everyone) return false;
+  if (kind !== "direct" || !(Number(chatId) > 0)) return false;
+  const key = `${accountId}:${chatId}`;
+  return (
+    !access.chats.includes(key) &&
+    !access.auto_chats.includes(key) &&
+    !(access.off_chats ?? []).includes(key)
+  );
+}
+
 /** Keeps the newest copy of each decision (by code), open ones first. */
 export function mergeDecision<T extends { code: number; status: string; created_ms: number }>(
   list: T[],
@@ -81,4 +111,20 @@ export function mergeDecision<T extends { code: number; status: string; created_
   return merged.sort(
     (a, b) => Number(b.status === "open") - Number(a.status === "open") || b.created_ms - a.created_ms,
   );
+}
+
+/** Parallel requests a connection may run (ADR-0036). */
+export const MIN_CONCURRENT = 1;
+export const MAX_CONCURRENT = 8;
+
+/** A typed parallel-request count, kept within 1-8. */
+export function clampConcurrent(value: number): number {
+  if (!Number.isFinite(value)) return MIN_CONCURRENT;
+  return Math.min(MAX_CONCURRENT, Math.max(MIN_CONCURRENT, Math.round(value)));
+}
+
+/** Whole seconds left in a cooldown, or 0 when it is over. */
+export function cooldownSecondsLeft(untilMs: number | null, nowMs: number): number {
+  if (untilMs === null) return 0;
+  return Math.max(0, Math.ceil((untilMs - nowMs) / 1000));
 }

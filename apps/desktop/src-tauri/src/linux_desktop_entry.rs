@@ -23,9 +23,18 @@ pub fn ensure_installed() {
     let Ok(exe) = std::env::current_exe() else {
         return;
     };
+    // A packaged install (.deb under /usr) ships its own launcher entry;
+    // writing a second per-user one would show WALL-E twice in the app grid.
+    if is_packaged_install(&exe) {
+        return;
+    }
     if let Err(error) = install(&data_home, &exe, cfg!(debug_assertions)) {
         eprintln!("WALL-E: could not install the Linux desktop entry: {error}");
     }
+}
+
+fn is_packaged_install(exe: &Path) -> bool {
+    !cfg!(debug_assertions) && exe.starts_with("/usr")
 }
 
 fn data_home() -> Option<PathBuf> {

@@ -31,6 +31,8 @@ use wall_e_runtime::{
 
 mod ai_answers;
 mod ai_connections;
+mod ai_pool;
+mod assistant;
 #[cfg(target_os = "linux")]
 mod linux_desktop_entry;
 mod mvp_state;
@@ -39,8 +41,10 @@ mod scheduler;
 mod storage;
 mod telegram;
 mod telegram_auto_reply;
+mod telegram_check_ins;
 mod telegram_decisions;
 mod telegram_lifecycle;
+mod telegram_missions;
 
 pub(crate) use ai_connections::AiRuntime;
 use ai_connections::{
@@ -292,7 +296,11 @@ async fn forward_incoming_telegram_messages(
         }
         // Owner-enabled automatic replies (ADR-0027) are scheduled from here;
         // the forwarder itself never calls an AI provider or sends.
+        // Conversation tasks (ADR-0034) take their chats first.
+        telegram_missions::offer(&app, &batch);
         telegram_auto_reply::offer(&app, &batch);
+        // Check-ins (ADR-0037) only mark answers; they never reply.
+        telegram_check_ins::offer(&app, &batch);
         let _ = app.emit(TELEGRAM_MESSAGES_EVENT, telegram_messages_event(batch));
     }
 }
@@ -762,7 +770,9 @@ fn telegram_authorization_gate_diagnostics_for(
     TelegramAuthorizationGateDiagnostics {
         debug_build,
         opt_in_present: gate_value.is_some(),
-        open: debug_build && gate_value == Some("1"),
+        // Debug builds need an explicit opt-in; release builds are open
+        // unless the owner sets the variable to "0" (ADR-0033).
+        open: if debug_build { gate_value == Some("1") } else { gate_value != Some("0") },
     }
 }
 
@@ -782,17 +792,14 @@ fn telegram_authorization_blocked_reason(
     application_config: &TelegramApplicationConfigState,
     authorization_enabled: bool,
 ) -> Option<String> {
-    if !cfg!(debug_assertions) {
-        return Some(
-            "Live Telegram authorization is unavailable in release builds; use a separately approved debug test."
-                .to_owned(),
-        );
-    }
     if !authorization_enabled {
-        return Some(
+        return Some(if cfg!(debug_assertions) {
             "Live Telegram authorization is disabled. A separately approved debug test must set WALLE_ENABLE_TELEGRAM_AUTHORIZATION=1; TDLib readiness alone does not enable account authorization."
-                .to_owned(),
-        );
+                .to_owned()
+        } else {
+            "Live Telegram authorization was turned off with WALLE_ENABLE_TELEGRAM_AUTHORIZATION=0."
+                .to_owned()
+        });
     }
     match application_config {
         TelegramApplicationConfigState::ConfigurationUnavailable => {
@@ -1722,6 +1729,16 @@ fn list_ai_connections(
     Ok(lock_ai(&ai)?.views())
 }
 
+/// Live load and cooldown of each AI connection (ADR-0036).
+#[tauri::command]
+fn get_ai_pool_usage(
+    state: tauri::State<'_, Mutex<AppRuntime>>,
+) -> Result<Vec<ai_connections::AiPoolUsage>, String> {
+    let ai = ai_runtime(&state)?;
+    let runtime = lock_ai(&ai)?;
+    Ok(runtime.pool_usage())
+}
+
 #[tauri::command]
 fn create_ai_connection(
     state: tauri::State<'_, Mutex<AppRuntime>>,
@@ -1776,24 +1793,53 @@ async fn test_ai_connection(
     id: String,
 ) -> Result<Vec<AiConnectionView>, String> {
     let ai = ai_runtime(&state)?;
-    let (engine, config, active) = {
+    let (engine, candidate, pool, request) = {
         let runtime = lock_ai(&ai)?;
         let connection = runtime.connection(&id)?.clone();
         let mut config = runtime.config_for(&connection)?;
         // Testing is allowed for a disabled connection.
         config.enabled = true;
-        (runtime.engine.clone(), config, runtime.begin_request()?)
+        let candidate = ai_pool::Candidate {
+            id: connection.id.clone(),
+            capacity: connection.max_concurrent,
+            payload: config,
+        };
+        (
+            runtime.engine.clone(),
+            candidate,
+            runtime.pool.clone(),
+            runtime.requests.register(None, None)?,
+        )
     };
-    let result = engine.test_connection(&config, &active).await;
+    // The test waits for a free slot on this connection only (ADR-0036).
+    let result = ai_pool::dispatch(
+        &pool,
+        || Ok(vec![candidate.clone()]),
+        true,
+        request.token(),
+        ai_pool::AI_POOL_WAIT,
+        |candidate| {
+            let engine = engine.clone();
+            let config = candidate.payload.clone();
+            let token = request.token().clone();
+            async move { engine.test_connection(&config, &token).await }
+        },
+    )
+    .await;
+    drop(request);
     let mut runtime = lock_ai(&ai)?;
-    runtime.finish_request();
-    let health = match &result {
-        Ok(()) => ai_connections::AiHealth {
+    let health = match result {
+        Ok(_) => ai_connections::AiHealth {
             state: ai_connections::AiHealthState::Ready,
             message: "AI connection is ready.".to_owned(),
             checked_at_ms: telegram_now_ms(),
         },
-        Err(error) => health_from_error(error, map_ai_error(error.clone()), telegram_now_ms()),
+        Err(failure) => match failure.error {
+            ai_pool::DispatchError::Provider(error) => {
+                health_from_error(&error, map_ai_error(error.clone()), telegram_now_ms())
+            }
+            other => return Err(ai_request_error(other).into()),
+        },
     };
     runtime.health.insert(id, health);
     Ok(runtime.views())
@@ -1822,6 +1868,7 @@ async fn fetch_ai_models(
             endpoint,
             model: "lookup".to_owned(),
             enabled: true,
+            max_concurrent: 1,
         })?;
         let config = ai_connections::provider_config(preset, &id, &input.endpoint, "lookup", true)?;
         (runtime.engine.clone(), config, preset.requires_api_key)
@@ -1850,18 +1897,93 @@ struct AiCompletion {
     connection_id: String,
     connection_label: String,
     skipped: Vec<AiSkippedConnection>,
+    /// Time spent waiting for a free AI connection (ADR-0036).
+    waited_ms: u64,
 }
 
-/// Runs a request on one connection (`connection_id`) or across all enabled
-/// connections in priority order, recording health as it goes.
-async fn run_ai_request(
+/// Why an AI request did not produce an answer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum AiRequestError {
+    /// Every connection stayed busy for the whole wait (ADR-0036).
+    Busy,
+    Other(String),
+}
+
+impl From<AiRequestError> for String {
+    fn from(error: AiRequestError) -> Self {
+        match error {
+            AiRequestError::Busy => ai_pool::BUSY_MESSAGE.to_owned(),
+            AiRequestError::Other(message) => message,
+        }
+    }
+}
+
+fn ai_request_error(error: ai_pool::DispatchError) -> AiRequestError {
+    match error {
+        ai_pool::DispatchError::Busy => AiRequestError::Busy,
+        ai_pool::DispatchError::Cancelled => {
+            AiRequestError::Other(map_ai_error(wall_e_adapter_ai::AiProviderError::Cancelled))
+        }
+        ai_pool::DispatchError::NoConnection => AiRequestError::Other(
+            "no AI connection is enabled; add one on the AI Models page".to_owned(),
+        ),
+        ai_pool::DispatchError::CoolingDown => AiRequestError::Other(
+            "every AI connection is resting after an error (rate limit, outage or rejected key); \
+             try again later or check the AI Models page"
+                .to_owned(),
+        ),
+        ai_pool::DispatchError::Invalid(message) => AiRequestError::Other(message),
+        ai_pool::DispatchError::Provider(error) => AiRequestError::Other(map_ai_error(error)),
+    }
+}
+
+/// A connection the pool may use, with its config.
+type PoolCandidate =
+    ai_pool::Candidate<(ai_connections::AiConnection, wall_e_adapter_ai::AiProviderConfig)>;
+
+/// Options of one AI request.
+#[derive(Default)]
+pub(crate) struct AiRequestOptions<'a> {
+    /// Use only this connection and never fall back.
+    pub(crate) connection_id: Option<&'a str>,
+    /// An ID the UI chose, so it can cancel just this request.
+    pub(crate) request_id: Option<&'a str>,
+    /// Cancelling this token cancels the request too.
+    pub(crate) parent: Option<&'a CancellationToken>,
+}
+
+/// Runs a request on all enabled connections through the pool: each request
+/// goes to a free connection, so several run in parallel (ADR-0036).
+pub(crate) async fn run_ai_request(
     ai: &Arc<Mutex<AiRuntime>>,
     connection_id: Option<&str>,
     messages: Vec<AiMessage>,
-) -> Result<AiCompletion, String> {
-    let (engine, chain, active) = {
+) -> Result<AiCompletion, AiRequestError> {
+    run_ai_request_with(ai, messages, AiRequestOptions { connection_id, ..Default::default() })
+        .await
+}
+
+pub(crate) async fn run_ai_request_with(
+    ai: &Arc<Mutex<AiRuntime>>,
+    messages: Vec<AiMessage>,
+    options: AiRequestOptions<'_>,
+) -> Result<AiCompletion, AiRequestError> {
+    let (engine, pool, request) = {
+        let runtime = lock_ai(ai).map_err(AiRequestError::Other)?;
+        (
+            runtime.engine.clone(),
+            runtime.pool.clone(),
+            runtime
+                .requests
+                .register(options.request_id, options.parent)
+                .map_err(AiRequestError::Other)?,
+        )
+    };
+    let pinned = options.connection_id;
+    // Read the connections on every try, so edits apply to waiting requests.
+    let load = || -> Result<Vec<PoolCandidate>, String> {
         let runtime = lock_ai(ai)?;
-        let chain = match connection_id {
+        let chain = match pinned {
             Some(id) => {
                 let connection = runtime.connection(id)?.clone();
                 let mut config = runtime.config_for(&connection)?;
@@ -1870,28 +1992,49 @@ async fn run_ai_request(
             }
             None => runtime.fallback_chain(),
         };
-        if chain.is_empty() {
-            return Err("no AI connection is enabled; add one on the AI Models page".to_owned());
-        }
-        (runtime.engine.clone(), chain, runtime.begin_request()?)
+        Ok(chain
+            .into_iter()
+            .map(|(connection, config)| ai_pool::Candidate {
+                id: connection.id.clone(),
+                capacity: connection.max_concurrent,
+                payload: (connection, config),
+            })
+            .collect())
     };
-    let configs: Vec<_> = chain.iter().map(|(_, config)| config.clone()).collect();
-    let result = engine.complete_with_fallback(&configs, &messages, &active).await;
-    let mut runtime = lock_ai(ai)?;
-    runtime.finish_request();
+    let result = ai_pool::dispatch(
+        &pool,
+        load,
+        pinned.is_some(),
+        request.token(),
+        ai_pool::AI_POOL_WAIT,
+        |candidate| {
+            let engine = engine.clone();
+            let config = candidate.payload.1.clone();
+            let messages = messages.clone();
+            let token = request.token().clone();
+            async move { engine.complete_chat(&config, &messages, &token).await }
+        },
+    )
+    .await;
+    drop(request);
+    let mut runtime = lock_ai(ai).map_err(AiRequestError::Other)?;
     let now = telegram_now_ms();
-    match result {
-        Ok(answer) => {
-            let mut skipped = Vec::new();
-            for (index, error) in &answer.skipped {
-                let (connection, _) = &chain[*index];
+    let skipped_of = |runtime: &mut AiRuntime, skipped: Vec<(PoolCandidate, AiProviderError)>| {
+        skipped
+            .into_iter()
+            .map(|(candidate, error)| {
                 let reason = map_ai_error(error.clone());
                 runtime
                     .health
-                    .insert(connection.id.clone(), health_from_error(error, reason.clone(), now));
-                skipped.push(AiSkippedConnection { label: connection.label.clone(), reason });
-            }
-            let (connection, _) = &chain[answer.index];
+                    .insert(candidate.id.clone(), health_from_error(&error, reason.clone(), now));
+                AiSkippedConnection { label: candidate.payload.0.label, reason }
+            })
+            .collect::<Vec<_>>()
+    };
+    match result {
+        Ok(answer) => {
+            let skipped = skipped_of(&mut runtime, answer.skipped);
+            let connection = answer.chosen.payload.0;
             runtime.health.insert(
                 connection.id.clone(),
                 ai_connections::AiHealth {
@@ -1901,14 +2044,18 @@ async fn run_ai_request(
                 },
             );
             Ok(AiCompletion {
-                text: answer.response.text,
-                model: answer.response.model,
-                connection_id: connection.id.clone(),
-                connection_label: connection.label.clone(),
+                text: answer.value.text,
+                model: answer.value.model,
+                connection_id: connection.id,
+                connection_label: connection.label,
                 skipped,
+                waited_ms: answer.waited_ms,
             })
         }
-        Err(error) => Err(map_ai_error(error)),
+        Err(failure) => {
+            skipped_of(&mut runtime, failure.skipped);
+            Err(ai_request_error(failure.error))
+        }
     }
 }
 
@@ -1982,10 +2129,21 @@ async fn complete_ai_prompt(
     prompt: String,
     connection_id: Option<String>,
     history: Option<Vec<PlaygroundTurn>>,
+    request_id: Option<String>,
 ) -> Result<AiCompletion, String> {
     let messages = playground_messages(history.as_deref().unwrap_or_default(), &prompt)?;
     let ai = ai_runtime(&state)?;
-    run_ai_request(&ai, connection_id.as_deref(), messages).await
+    run_ai_request_with(
+        &ai,
+        messages,
+        AiRequestOptions {
+            connection_id: connection_id.as_deref(),
+            request_id: request_id.as_deref(),
+            parent: None,
+        },
+    )
+    .await
+    .map_err(String::from)
 }
 
 /// The owner's note about the person in a chat (ADR-0030); empty when none.
@@ -2029,6 +2187,184 @@ async fn set_telegram_chat_ai_note(
         .await
         .map_err(|error| format!("the note could not be saved: {error}"))?;
     Ok(note)
+}
+
+/// AI drafts the note about a chat's person from its history (ADR-0034);
+/// nothing is saved until the owner saves the note.
+#[tauri::command]
+async fn draft_telegram_chat_ai_note(
+    app: AppHandle,
+    state: tauri::State<'_, Mutex<AppRuntime>>,
+    account_id: String,
+    chat_id: String,
+    existing: Option<String>,
+) -> Result<String, String> {
+    let account_id = telegram_account_id(account_id)?;
+    let remote_chat_id =
+        RemoteId::new(chat_id).map_err(|_| "Telegram chat identifier is invalid".to_owned())?;
+    let repositories = telegram_repositories(&state)?;
+    ensure_telegram_chat_access(&repositories, &account_id, &remote_chat_id).await?;
+    telegram_missions::draft_note(
+        &app,
+        &account_id,
+        &remote_chat_id,
+        existing.as_deref().unwrap_or_default(),
+    )
+    .await
+}
+
+/// Conversation tasks (ADR-0034), newest first.
+#[tauri::command]
+async fn list_telegram_missions(app: AppHandle) -> Result<Vec<telegram_missions::Mission>, String> {
+    telegram_missions::list(&app).await
+}
+
+#[tauri::command]
+async fn stop_telegram_mission(
+    app: AppHandle,
+    id: String,
+) -> Result<telegram_missions::Mission, String> {
+    telegram_missions::stop(&app, &id).await
+}
+
+#[tauri::command]
+async fn resume_telegram_mission(
+    app: AppHandle,
+    id: String,
+) -> Result<telegram_missions::Mission, String> {
+    telegram_missions::resume(&app, &id).await
+}
+
+#[tauri::command]
+async fn delete_telegram_mission(app: AppHandle, id: String) -> Result<(), String> {
+    telegram_missions::delete(&app, &id).await
+}
+
+/// Check-in rounds (ADR-0037), newest first.
+#[tauri::command]
+async fn list_telegram_check_in_rounds(
+    app: AppHandle,
+) -> Result<Vec<telegram_check_ins::Round>, String> {
+    telegram_check_ins::list(&app).await
+}
+
+#[tauri::command]
+async fn close_telegram_check_in_round(
+    app: AppHandle,
+    id: String,
+) -> Result<telegram_check_ins::Round, String> {
+    telegram_check_ins::close_now(&app, &id).await
+}
+
+/// One extra reminder to the people who have not answered.
+#[tauri::command]
+async fn assistant_view(
+    app: AppHandle,
+    client: assistant::ClientInfo,
+) -> Result<assistant::AssistantView, String> {
+    assistant::get_view(&app, client).await
+}
+
+#[tauri::command]
+async fn assistant_send(
+    app: AppHandle,
+    client: assistant::ClientInfo,
+    text: String,
+) -> Result<assistant::AssistantView, String> {
+    assistant::send(&app, client, text).await
+}
+
+#[tauri::command]
+async fn assistant_edit(
+    app: AppHandle,
+    client: assistant::ClientInfo,
+    patch: assistant::draft::DraftPatch,
+) -> Result<assistant::AssistantView, String> {
+    assistant::edit(&app, client, patch).await
+}
+
+#[tauri::command]
+async fn assistant_options(
+    app: AppHandle,
+    draft: String,
+    slot: String,
+) -> Result<Vec<assistant::draft::Candidate>, String> {
+    assistant::options(&app, &draft, &slot).await
+}
+
+#[tauri::command]
+async fn assistant_choose(
+    app: AppHandle,
+    client: assistant::ClientInfo,
+    draft: String,
+    slot: String,
+    candidate: i64,
+) -> Result<assistant::AssistantView, String> {
+    assistant::choose(&app, client, draft, slot, candidate).await
+}
+
+#[tauri::command]
+async fn assistant_drop(
+    app: AppHandle,
+    client: assistant::ClientInfo,
+    draft: String,
+    slot: String,
+) -> Result<assistant::AssistantView, String> {
+    assistant::drop_item(&app, client, draft, slot).await
+}
+
+#[tauri::command]
+async fn assistant_cancel(
+    app: AppHandle,
+    client: assistant::ClientInfo,
+) -> Result<assistant::AssistantView, String> {
+    assistant::cancel(&app, client).await
+}
+
+#[tauri::command]
+async fn assistant_create(
+    app: AppHandle,
+    client: assistant::ClientInfo,
+    report: String,
+) -> Result<assistant::AssistantView, String> {
+    assistant::create(&app, client, report).await
+}
+
+#[tauri::command]
+async fn assistant_attach(
+    app: AppHandle,
+    client: assistant::ClientInfo,
+    text: Option<String>,
+) -> Result<assistant::AssistantView, String> {
+    assistant::attach(&app, client, text).await
+}
+
+#[tauri::command]
+async fn assistant_save_template(app: AppHandle, language: String) -> Result<bool, String> {
+    assistant::save_template(&app, language).await
+}
+
+#[tauri::command]
+async fn delete_telegram_check_in_round(app: AppHandle, id: String) -> Result<(), String> {
+    telegram_check_ins::delete_round(&app, &id).await
+}
+
+#[tauri::command]
+async fn remind_telegram_check_in_now(
+    app: AppHandle,
+    id: String,
+) -> Result<telegram_check_ins::Round, String> {
+    telegram_check_ins::remind_now(&app, &id).await
+}
+
+/// Members of a group the owner administers, to choose check-in recipients.
+#[tauri::command]
+async fn list_group_members_for_check_in(
+    app: AppHandle,
+    account_id: String,
+    chat_id: String,
+) -> Result<Vec<wall_e_adapter_telegram::TelegramChatMember>, String> {
+    telegram_check_ins::group_members(&app, &account_id, &chat_id).await
 }
 
 fn clean_chat_note(note: &str) -> Result<String, String> {
@@ -2141,8 +2477,28 @@ async fn set_telegram_chat_ai_mode(
             .load_chat(&telegram_chat_id(&account, &remote_chat_id)?)
             .await
             .map_err(|error| format!("Telegram chat could not be loaded: {error}"))?;
-        if !chat.is_some_and(|chat| chat.kind == wall_e_core::models::ChatKind::Direct) {
-            return Err("automatic replies are only available in one-to-one chats".to_owned());
+        match chat.map(|chat| chat.kind) {
+            Some(wall_e_core::models::ChatKind::Direct) => {}
+            // Groups only where the owner is the owner or an administrator
+            // (ADR-0032); checked again before every reply.
+            Some(wall_e_core::models::ChatKind::Group) => {
+                let role = telegram_client_gate(&state)?
+                    .own_chat_role(&account, &remote_chat_id)
+                    .await
+                    .map_err(map_telegram_transport_error)?;
+                if !role.is_owner_or_admin() {
+                    return Err("automatic replies in groups are only available where you are \
+                                the owner or an administrator"
+                        .to_owned());
+                }
+            }
+            _ => {
+                return Err(
+                    "automatic replies are only available in one-to-one chats and in groups you \
+                     own or administer"
+                        .to_owned(),
+                );
+            }
         }
     }
     let ai = ai_runtime(&state)?;
@@ -2323,12 +2679,16 @@ struct AiRequestStatus {
     message: String,
 }
 
+/// Cancels the UI request `request_id`, or every AI request in flight when
+/// no ID is given (ADR-0036).
 #[tauri::command]
 fn cancel_ai_request(
     state: tauri::State<'_, Mutex<AppRuntime>>,
+    request_id: Option<String>,
 ) -> Result<AiRequestStatus, String> {
     let ai = state.lock().map_err(|_| "runtime state is unavailable".to_owned())?.ai.clone();
-    let cancelled = ai.lock().map_err(|_| "AI state is unavailable".to_owned())?.cancel_request();
+    let requests = ai.lock().map_err(|_| "AI state is unavailable".to_owned())?.requests.clone();
+    let cancelled = requests.cancel(request_id.as_deref()) > 0;
     Ok(AiRequestStatus {
         cancelled,
         message: if cancelled {
@@ -2394,6 +2754,7 @@ async fn get_tasks(
 
 #[tauri::command]
 async fn create_task(
+    app: AppHandle,
     state: tauri::State<'_, Mutex<AppRuntime>>,
     draft: TaskDraft,
 ) -> Result<ScheduledTask, String> {
@@ -2424,18 +2785,22 @@ async fn create_task(
         updated_at: now,
     };
     task.validate().map_err(|error| error.to_string())?;
+    // Check-ins need an administered group or existing chats (ADR-0037).
+    telegram_check_ins::validate_task(&app, &task.action).await?;
     task_repository(&state)?.create_task(&task).await.map_err(map_task_port_error)?;
     Ok(task)
 }
 
 #[tauri::command]
 async fn update_task(
+    app: AppHandle,
     state: tauri::State<'_, Mutex<AppRuntime>>,
     mut task: ScheduledTask,
 ) -> Result<ScheduledTask, String> {
     let now = scheduler_timestamp()?;
     task.updated_at = now;
     task.validate().map_err(|error| error.to_string())?;
+    telegram_check_ins::validate_task(&app, &task.action).await?;
     let expected_revision = task.revision;
     task_repository(&state)?
         .update_task(&task, expected_revision)
@@ -2465,10 +2830,13 @@ async fn set_task_state(
 
 #[tauri::command]
 async fn delete_task(
+    app: AppHandle,
     state: tauri::State<'_, Mutex<AppRuntime>>,
     task_id: TaskId,
 ) -> Result<(), String> {
-    task_repository(&state)?.delete_task(&task_id).await.map_err(map_task_port_error)
+    task_repository(&state)?.delete_task(&task_id).await.map_err(map_task_port_error)?;
+    telegram_check_ins::forget_task(&app, task_id.as_str()).await;
+    Ok(())
 }
 
 #[tauri::command]
@@ -2758,7 +3126,9 @@ fn pause_automation(
         .map_err(|_| "runtime cannot be paused in its current state".to_owned())?;
     runtime.persist_state()?;
     let status = runtime.status();
+    let ai = runtime.ai.clone();
     drop(runtime);
+    cancel_all_ai_requests(&ai);
     notify_state(&app, "Automation is paused.");
     Ok(status)
 }
@@ -2780,6 +3150,14 @@ fn resume_automation(
     Ok(status)
 }
 
+/// The automation pause and the emergency stop end every AI request in
+/// flight, including ones waiting for a free connection (ADR-0036).
+fn cancel_all_ai_requests(ai: &Arc<Mutex<AiRuntime>>) {
+    if let Ok(requests) = ai.lock().map(|runtime| runtime.requests.clone()) {
+        requests.cancel(None);
+    }
+}
+
 #[tauri::command]
 fn emergency_stop(
     app: AppHandle,
@@ -2788,7 +3166,9 @@ fn emergency_stop(
     let mut runtime = state.lock().map_err(|_| "runtime state is unavailable".to_owned())?;
     runtime.service.emergency_stop();
     let status = runtime.status();
+    let ai = runtime.ai.clone();
     drop(runtime);
+    cancel_all_ai_requests(&ai);
     notify_state(&app, "Emergency stop enabled.");
     Ok(status)
 }
@@ -3011,6 +3391,9 @@ pub fn run() {
     builder
         .manage(telegram_auto_reply::AutoReplies::default())
         .manage(telegram_decisions::Decisions::default())
+        .manage(telegram_missions::Missions::default())
+        .manage(telegram_check_ins::CheckIns::default())
+        .manage(assistant::Assistant::default())
         .setup(|app| {
             let settings_path = settings_path(app.handle());
             let storage_path = storage_path(app.handle());
@@ -3036,6 +3419,8 @@ pub fn run() {
                 fit_window_to_work_area(&window);
             }
             build_tray(app)?;
+            telegram_missions::spawn_ticker(app.handle().clone());
+            telegram_check_ins::spawn_ticker(app.handle().clone());
             #[cfg(target_os = "linux")]
             linux_desktop_entry::ensure_installed();
             Ok(())
@@ -3097,6 +3482,7 @@ pub fn run() {
             send_synthetic_message,
             list_ai_provider_presets,
             list_ai_connections,
+            get_ai_pool_usage,
             create_ai_connection,
             update_ai_connection,
             delete_ai_connection,
@@ -3110,6 +3496,26 @@ pub fn run() {
             import_owner_about,
             get_telegram_chat_ai_note,
             set_telegram_chat_ai_note,
+            draft_telegram_chat_ai_note,
+            list_telegram_missions,
+            stop_telegram_mission,
+            resume_telegram_mission,
+            delete_telegram_mission,
+            list_telegram_check_in_rounds,
+            close_telegram_check_in_round,
+            remind_telegram_check_in_now,
+            delete_telegram_check_in_round,
+            assistant_view,
+            assistant_send,
+            assistant_edit,
+            assistant_options,
+            assistant_choose,
+            assistant_drop,
+            assistant_cancel,
+            assistant_create,
+            assistant_attach,
+            assistant_save_template,
+            list_group_members_for_check_in,
             set_ai_answers,
             get_telegram_ai_access,
             set_telegram_ai_access,
@@ -3150,6 +3556,7 @@ pub fn run() {
 mod tests {
     use super::*;
     use crate::telegram::application_config::TelegramApplicationConfigError;
+    use wall_e_adapter_telegram::TelegramMentions;
 
     fn history_message(id: u32, outgoing: bool, text: &str) -> TelegramMessage {
         TelegramMessage {
@@ -3163,6 +3570,7 @@ mod tests {
             media_name: None,
             media: None,
             reply_to_message_id: None,
+            mentions: TelegramMentions::default(),
         }
     }
 
@@ -3344,6 +3752,7 @@ mod tests {
                 media_name: None,
                 media: None,
                 reply_to_message_id: None,
+                mentions: TelegramMentions::default(),
             }],
         };
         let event = serde_json::to_value(telegram_messages_event(batch)).unwrap();
@@ -3374,6 +3783,7 @@ mod tests {
                 ..Default::default()
             }),
             reply_to_message_id: None,
+            mentions: TelegramMentions::default(),
         };
         let payload = serde_json::to_value(telegram_client_message(message)).unwrap();
         assert_eq!(payload["kind"], "voice");
@@ -3614,16 +4024,20 @@ mod tests {
 
     #[test]
     fn telegram_authorization_gate_is_default_deny() {
-        assert!(!telegram_authorization_enabled_for(false, Some("1")));
+        // Debug builds: explicit opt-in only.
         assert!(!telegram_authorization_enabled_for(true, None));
         assert!(!telegram_authorization_enabled_for(true, Some("0")));
         assert!(telegram_authorization_enabled_for(true, Some("1")));
+        // Release builds (ADR-0033): open unless turned off with "0".
+        assert!(telegram_authorization_enabled_for(false, None));
+        assert!(telegram_authorization_enabled_for(false, Some("1")));
+        assert!(!telegram_authorization_enabled_for(false, Some("0")));
     }
 
     #[test]
     fn telegram_authorization_gate_diagnostics_are_boolean_and_fail_closed() {
         assert_eq!(
-            telegram_authorization_gate_diagnostics_for(false, Some("1")),
+            telegram_authorization_gate_diagnostics_for(false, Some("0")),
             TelegramAuthorizationGateDiagnostics {
                 debug_build: false,
                 opt_in_present: true,
