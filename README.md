@@ -18,6 +18,13 @@ See [docs/STATUS.md](docs/STATUS.md), [docs/ENVIRONMENT.md](docs/ENVIRONMENT.md)
 [docs/PHASE_1_PLAN.md](docs/PHASE_1_PLAN.md) for the implementation record,
 audit and next-phase plan.
 
+## User guide
+
+The Assistant chat answers "how do I…" questions from the built-in guide in
+[apps/desktop/src-tauri/guide/](apps/desktop/src-tauri/guide/) (English,
+Uzbek, Russian; ADR-0043). Edit those files when a page or command changes;
+the tests fail if a page or command has no guide topic.
+
 ## Local checks
 
 ```sh

@@ -30,7 +30,10 @@ export const fallbackStatus: RuntimeStatus = {
   message: "Browser preview only. The Tauri runtime is not connected.",
 };
 
-export type RuntimeSettings = Pick<RuntimeStatus, "autostart_enabled" | "close_to_tray" | "notifications_enabled">;
+export type RuntimeSettings = Pick<RuntimeStatus, "autostart_enabled" | "close_to_tray" | "notifications_enabled"> & {
+  /** Global shortcut that opens the assistant; empty = off (ADR-0039). */
+  assistant_shortcut?: string;
+};
 
 export function modeLabel(mode: RuntimeMode): string {
   return mode === "mock_only" ? "Mock-only" : mode;

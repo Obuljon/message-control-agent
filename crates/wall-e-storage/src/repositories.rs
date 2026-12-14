@@ -112,6 +112,18 @@ pub struct StoredCheckInRound {
     pub updated_at_ms: i64,
 }
 
+/// One audit row with the title of its chat, if it names one that still
+/// exists.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredAuditEvent {
+    pub id: String,
+    pub action: String,
+    pub decision: String,
+    pub reason: Option<String>,
+    pub created_at: String,
+    pub chat_title: Option<String>,
+}
+
 #[derive(Clone, PartialEq, Eq)]
 pub struct CachedMessageMedia {
     pub mime_type: String,
@@ -129,6 +141,59 @@ impl std::fmt::Debug for CachedMessageMedia {
 }
 
 impl SqliteRepositories {
+    /// Audit rows whose action starts with `action_prefix`, newest first, at
+    /// most `limit`.
+    pub async fn list_audit_events(
+        &self,
+        action_prefix: &str,
+        limit: u32,
+    ) -> PortResult<Vec<StoredAuditEvent>> {
+        let rows =
+            sqlx::query_as::<_, (String, String, String, Option<String>, String, Option<String>)>(
+                "SELECT audit_events.id, audit_events.action, audit_events.decision,
+                    audit_events.reason, audit_events.created_at, chats.title
+             FROM audit_events
+             LEFT JOIN chats
+               ON chats.account_id = audit_events.account_id
+              AND chats.id = audit_events.chat_id
+             WHERE substr(audit_events.action, 1, length(?1)) = ?1
+             ORDER BY audit_events.created_at DESC, audit_events.id DESC
+             LIMIT ?2",
+            )
+            .bind(action_prefix)
+            .bind(i64::from(limit))
+            .fetch_all(&self.pool)
+            .await
+            .map_err(Self::map_db_error)?;
+        Ok(rows
+            .into_iter()
+            .map(|(id, action, decision, reason, created_at, chat_title)| StoredAuditEvent {
+                id,
+                action,
+                decision,
+                reason,
+                created_at,
+                chat_title,
+            })
+            .collect())
+    }
+
+    /// Removes audit rows whose action starts with `action_prefix` and that
+    /// are older than `before` (RFC 3339 UTC, compared as text); returns how
+    /// many were removed.
+    pub async fn prune_audit_events(&self, action_prefix: &str, before: &str) -> PortResult<u64> {
+        let result = sqlx::query(
+            "DELETE FROM audit_events
+             WHERE substr(action, 1, length(?1)) = ?1 AND created_at < ?2",
+        )
+        .bind(action_prefix)
+        .bind(before)
+        .execute(&self.pool)
+        .await
+        .map_err(Self::map_db_error)?;
+        Ok(result.rows_affected())
+    }
+
     /// Returns cached media for a message and marks it as recently used.
     pub async fn load_message_media(
         &self,
@@ -1386,5 +1451,49 @@ mod legacy_enum_spelling_tests {
             .unwrap()
             .expect("legacy policy row is readable");
         assert_eq!(loaded.mode, AutomationMode::BoundedAuto);
+    }
+}
+
+#[cfg(test)]
+mod audit_list_tests {
+    use wall_e_core::AuditEventId;
+    use wall_e_core::models::AuditEvent;
+    use wall_e_core::ports::AuditRepository;
+    use wall_e_core::value_objects::UtcTimestamp;
+
+    use crate::SqliteStore;
+
+    fn event(id: &str, action: &str, at: &str) -> AuditEvent {
+        AuditEvent {
+            id: AuditEventId::new(id).unwrap(),
+            account_id: None,
+            chat_id: None,
+            action: action.to_owned(),
+            decision: "done".to_owned(),
+            reason: Some("risk=people".to_owned()),
+            created_at: UtcTimestamp::parse(at).unwrap(),
+        }
+    }
+
+    #[tokio::test]
+    async fn lists_newest_first_by_prefix_and_prunes_old_rows() {
+        let store = SqliteStore::connect_in_memory().await.unwrap();
+        let repositories = store.repositories();
+        repositories.append(&event("a1", "assistant.send", "2026-11-01T10:00:00Z")).await.unwrap();
+        repositories.append(&event("a2", "assistant.auto", "2026-12-10T10:00:00Z")).await.unwrap();
+        repositories.append(&event("o1", "policy.check", "2026-12-11T10:00:00Z")).await.unwrap();
+
+        let listed = repositories.list_audit_events("assistant.", 10).await.unwrap();
+        let ids: Vec<&str> = listed.iter().map(|row| row.id.as_str()).collect();
+        assert_eq!(ids, ["a2", "a1"]);
+        assert_eq!(listed[0].chat_title, None);
+
+        let removed =
+            repositories.prune_audit_events("assistant.", "2026-11-14T00:00:00Z").await.unwrap();
+        assert_eq!(removed, 1);
+        let listed = repositories.list_audit_events("assistant.", 10).await.unwrap();
+        assert_eq!(listed.len(), 1);
+        // Other audit rows are never touched by the assistant's pruning.
+        assert_eq!(repositories.list_audit_events("policy.", 10).await.unwrap().len(), 1);
     }
 }

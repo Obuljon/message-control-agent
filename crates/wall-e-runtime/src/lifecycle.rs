@@ -34,6 +34,15 @@ pub struct RuntimeSettings {
     pub autostart_enabled: bool,
     pub close_to_tray: bool,
     pub notifications_enabled: bool,
+    /// Global shortcut that opens the assistant (ADR-0039); empty = off.
+    #[serde(default = "default_assistant_shortcut")]
+    pub assistant_shortcut: String,
+}
+
+pub const DEFAULT_ASSISTANT_SHORTCUT: &str = "Ctrl+Space";
+
+fn default_assistant_shortcut() -> String {
+    DEFAULT_ASSISTANT_SHORTCUT.to_owned()
 }
 
 #[derive(Debug, Default)]
@@ -62,7 +71,12 @@ impl AutomationGate {
 
 impl Default for RuntimeSettings {
     fn default() -> Self {
-        Self { autostart_enabled: false, close_to_tray: true, notifications_enabled: true }
+        Self {
+            autostart_enabled: false,
+            close_to_tray: true,
+            notifications_enabled: true,
+            assistant_shortcut: default_assistant_shortcut(),
+        }
     }
 }
 

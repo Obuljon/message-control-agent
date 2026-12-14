@@ -2416,3 +2416,524 @@ Checks:
 - No Rust, IPC or lifecycle change, so no new startup smoke test. Not checked
   by eye in the running window; the installed `.deb` needs a rebuild.
   Nothing committed.
+
+## Assistant chat commands, step 1 (2026-12-13, ADR-0039)
+
+- The owner proposed ADR-0039, the `/` command registry with risk levels. It
+  is saved as `docs/adr/0039-assistant-chat-commands.md` with an
+  implementation-status section. Step 1 of its implementation order is done.
+- **Registry and parser:** in Rust (`assistant/commands.rs`): 15 commands
+  with uz/ru aliases, `risk`, `needs_ai` and readiness. Unknown commands get
+  up to three suggestions and no AI call.
+- **Read commands:** `/help`, `/status`, `/tasks` and `/report` run in Rust
+  without AI. Their messages and results stay out of the AI turns.
+- **Automation commands:**
+  - `/pause` and `/stop` act at once, even while the assistant is busy.
+  - `/resume` shows a Yes/No confirmation, valid for 10 minutes.
+  - All three call the existing IPC functions.
+- **`/task` and `/mission`:** pass the text to the ADR-0038 chat, so the
+  report and Create are still required. The other commands point to their
+  page for now.
+- **Key-like messages** (provider key prefixes, bot tokens, long mixed
+  tokens) are blocked before any AI call and kept nowhere.
+- **New IPC:** `assistant_confirm` and `assistant_commands`.
+- **New event:** `runtime-status`, emitted by pause, resume and emergency
+  stop, so the header updates after tray or chat changes.
+- **Frontend:** a `/` autocomplete list (arrow keys, Enter/Tab, Escape) and
+  the confirmation card.
+- ADR-0034 amendment and AGENTS.md updated.
+- **Files:**
+  - `apps/desktop/src-tauri/src/assistant/{commands,mod}.rs`
+  - `apps/desktop/src-tauri/src/lib.rs`
+  - `apps/desktop/src/components/TaskAssistant.tsx`
+  - `apps/desktop/src/App.tsx`
+  - `apps/desktop/src/lib/{runtime,assistant,assistant.test}.ts`
+  - `apps/desktop/src/lib/i18n/messages.ts`
+  - `apps/desktop/src/index.css`
+  - `docs/adr/0039-assistant-chat-commands.md`
+  - `docs/adr/0034-conversation-tasks.md`
+  - `AGENTS.md`
+- **Checks:**
+  - `cargo fmt --all -- --check`: exit 0.
+  - `cargo clippy --workspace --all-targets -- -D warnings`: exit 0. The
+    native-tdlib clippy was not rerun because the Telegram adapter did not
+    change.
+  - `cargo test --workspace`: exit 0; 278 passed, 0 failed, 2 ignored. The 6
+    new tests are in `assistant::commands::tests`: parser, aliases,
+    suggestions, registry risk and key detection.
+  - `bunx tsc -p tsconfig.app.json --noEmit`: exit 0.
+  - `bun run lint`: exit 0.
+  - `bun run test`: 129 passed, 18 files (3 new command-list tests).
+  - `bun run build`: exit 0.
+- **Startup smoke test:** separate `CARGO_TARGET_DIR`, scratch XDG dirs,
+  `WALLE_ENABLE_TELEGRAM_AUTHORIZATION=0`, empty Telegram API values,
+  `timeout 60 dbus-run-session`. Result: exit 124 (alive for 60 s), no
+  panic.
+- **Not done:**
+  - The chat was not checked by eye in a running window.
+  - Nothing was tested live.
+  - The installed `.deb` does not contain this change.
+  - Steps 2 and 3 of ADR-0039 are not started.
+  - Nothing committed.
+
+## Assistant chat commands, step 2 (2026-12-13, ADR-0039)
+
+- **Owner decision:** `/pause` stays without confirmation. Step 2 started
+  and done.
+- **`/note`** shows, replaces or removes the note about a person. The name
+  is matched to one-to-one chat titles; several matches give choice chips.
+- **`/answers`** lists, adds (`add <q> = <a>`) and removes (`remove <n>`)
+  entries of the owner answer list.
+- **`/ai`:**
+  - list (order, state, capacity, health);
+  - `on`, `off`, `up`, `down` and `capacity <1-8>` after confirmation;
+  - `test` runs at once;
+  - keys and new connections stay in the protected form.
+- **`/settings`:**
+  - shows the current values;
+  - notifications, tray, autostart, the auto-reply marker (turning it off
+    is risk "people") and the delay (5–600 s) change after confirmation;
+  - language and theme are applied by the window after Yes;
+  - rate limits are fixed.
+- **How changes are applied:**
+  - Every change shows before → after and is applied only after Yes,
+    through the existing IPC functions.
+  - The "before" value is checked again at Yes; if it changed elsewhere,
+    nothing is applied.
+  - The confirmation card carries the risk level.
+  - A new `runtime-settings` event refreshes the Settings page.
+- **Files:**
+  - `apps/desktop/src-tauri/src/assistant/{control,commands,mod}.rs`
+  - `apps/desktop/src/components/TaskAssistant.tsx`
+  - `apps/desktop/src/App.tsx`
+  - `apps/desktop/src/lib/{runtime,assistant}.ts`
+  - `apps/desktop/src/index.css`
+  - `docs/adr/0039-assistant-chat-commands.md`
+  - `docs/adr/0034-conversation-tasks.md`
+- **Checks:**
+  - `cargo fmt --all -- --check`: exit 0.
+  - `cargo clippy --workspace --all-targets -- -D warnings`: exit 0.
+  - `cargo test --workspace`: exit 0; 281 passed, 0 failed, 2 ignored (new:
+    `ai_sub_commands_parse_without_ai`,
+    `answer_and_setting_sub_commands_parse`, `notes_and_names_resolve`).
+  - `bunx tsc -p tsconfig.app.json --noEmit`: exit 0.
+  - `bun run lint`: exit 0.
+  - `bun run test`: 129 passed, 18 files.
+  - `bun run build`: exit 0.
+  - `git diff --check`: exit 0.
+- **Startup smoke test** (same setup as step 1): exit 124 (alive for
+  60 s), no panic.
+- **Not done:**
+  - There is no automated test for the apply-on-Yes path (it needs a Tauri
+    app); it was not checked by eye.
+  - Nothing was tested live.
+  - The `.deb` does not contain this change.
+  - Nothing committed.
+
+## Assistant chat commands, step 3 (2026-12-13, ADR-0039 amendment 1)
+
+- The owner added amendment 1 to ADR-0039: `/send`, notes about people,
+  and convenience features, with a new 5-step order. The amendment is now in
+  `docs/adr/0039-assistant-chat-commands.md`.
+- **Step 3 is done, except the global shortcut:**
+  - **Time parser** (`assistant/when.rs`), uz/ru/en: one-time, daily,
+    weekly and hourly phrases, relative times, and the end of the month.
+    "Every working day" is reported as not supported. A bare hour from 1 to
+    7 asks morning or evening. Its reading of the latest owner message goes
+    to the AI prompt.
+  - **`@` picker:** new IPC `assistant_people`, `assistant_pick`,
+    `assistant_unpick`. Picked chats resolve drafts, `/note` and `/alias`
+    with no search. The AI sees only the token. Picks show as chips.
+  - **`/alias`:** list, set and remove, with confirmation and a check that
+    nothing changed meanwhile.
+  - **Last choice:** the choice the owner made last time for a name is
+    listed first in the choice card.
+  - **Storage:** aliases and last choices are kept in
+    `ai-connections.json` (`assistant` field), like the answer list.
+  - **Tray:** a new "Open Assistant" item (`open-page` event).
+- **Not done:**
+  - The global shortcut needs `tauri-plugin-global-shortcut`, a new
+    dependency awaiting owner approval.
+  - The compact panel.
+  - Conversation context (C3).
+- **Files:**
+  - `apps/desktop/src-tauri/src/assistant/{when,memory,people,control,commands,plan,mod}.rs`
+  - `apps/desktop/src-tauri/src/{ai_connections,lib}.rs`
+  - `apps/desktop/src/components/TaskAssistant.tsx`
+  - `apps/desktop/src/App.tsx`
+  - `apps/desktop/src/lib/{runtime,assistant,assistant.test}.ts`
+  - `apps/desktop/src/lib/i18n/messages.ts`
+  - `apps/desktop/src/index.css`
+  - `docs/adr/0039-assistant-chat-commands.md`
+  - `docs/adr/0034-conversation-tasks.md`
+- **Checks:**
+  - `cargo fmt --all -- --check`: exit 0.
+  - `cargo clippy --workspace --all-targets -- -D warnings`: exit 0.
+  - `cargo test --workspace`: exit 0; 289 passed, 0 failed, 2 ignored (8
+    new tests: 3 time-parser table tests, 2 memory, 2 people, 1 alias
+    parser).
+  - `bunx tsc -p tsconfig.app.json --noEmit`: exit 0.
+  - `bun run lint`: exit 0.
+  - `bun run test`: 131 passed, 18 files (2 new `@` picker tests).
+  - `bun run build`: exit 0.
+  - `git diff --check`: exit 0.
+- **Startup smoke test** (same setup as before): exit 124 (alive for
+  60 s), no panic.
+- **Not checked:**
+  - Not checked by eye.
+  - The `@` search was not tried against a real Telegram account.
+  - The `.deb` does not contain this change.
+  - Nothing committed.
+
+## Global shortcut and assistant step 4 (2026-12-14, ADR-0039)
+
+- **Global shortcut:** the owner approved `tauri-plugin-global-shortcut` 2
+  (2.4.1, official; X11 `global-hotkey` 0.8 on Linux).
+  - New `RuntimeSettings.assistant_shortcut`, default `Ctrl+Space`; empty
+    turns it off.
+  - It can be set on the Settings page or with `/settings shortcut`. It is
+    validated, re-registered on change and rolled back on failure.
+  - At startup it is registered best effort.
+  - It only shows the window on the Assistant page (input focused), the
+    same as the tray item.
+  - It may not work on pure Wayland; the session here is Wayland.
+  - `set_runtime_settings` now also takes the `AppHandle` (an IPC signature
+    change that the frontend does not see).
+- **Step 4, notes about people:**
+  - New `chat_note.rs`: structured fields as "Key: value" lines above the
+    free text, so storage is unchanged; the free-text limit stays 1,000;
+    fields and birthday formats are validated.
+  - `/note` supports `+`, `=`, `-`, `draft` and `<field> <value|->`; the
+    step-2 form still works.
+  - Every change shows a before → after card with Save/Cancel, re-checked
+    at Save.
+  - Sensitive-looking notes get a warning.
+  - The AI can propose a note change (new plan type `note`, parsed
+    strictly); it never sees the current note.
+- **Files:**
+  - `apps/desktop/src-tauri/Cargo.toml` and `Cargo.lock`
+  - `crates/wall-e-runtime/src/lifecycle.rs`
+  - `apps/desktop/src-tauri/src/{lib,chat_note}.rs`
+  - `apps/desktop/src-tauri/src/assistant/{commands,control,plan,mod}.rs`
+  - `apps/desktop/src/App.tsx`
+  - `apps/desktop/src/components/TaskAssistant.tsx`
+  - `apps/desktop/src/lib/{status}.ts`
+  - `apps/desktop/src/lib/i18n/messages.ts`
+  - `apps/desktop/src/index.css`
+  - `docs/adr/0039-assistant-chat-commands.md`
+  - `docs/adr/0034-conversation-tasks.md`
+- **Checks:**
+  - `cargo fmt --all -- --check`: exit 0.
+  - `cargo clippy --workspace --all-targets -- -D warnings`: exit 0.
+  - `cargo test --workspace`: exit 0; 293 passed, 0 failed, 2 ignored. New
+    tests: 4 in `chat_note`; `parse_note` cases; note proposals in
+    `plans_are_parsed_strictly`; the shortcut setting parser. One run first
+    failed (`Aziz: -` kept the colon in the name); this was fixed and
+    rerun.
+  - `bunx tsc -p tsconfig.app.json --noEmit`: exit 0.
+  - `bun run lint`: exit 0.
+  - `bun run test`: 131 passed.
+  - `bun run build`: exit 0.
+- **Startup smoke test** (same setup as before; the shortcut is registered
+  at startup): exit 124 (alive for 60 s), no panic.
+- **Not checked:**
+  - Not checked by eye.
+  - The shortcut was not pressed.
+  - Nothing was tested live.
+  - The `.deb` does not contain this change.
+  - Nothing committed.
+
+## Assistant step 5: `/send`, `/auto`, `/tasks` actions, history (2026-12-14, ADR-0039)
+
+- **Owner decision:** the `/send` defaults are confirmed: verbatim text has
+  no "WALL-E:" marker, and the hold before sending is 10 s with Cancel.
+- **What changed:**
+  - `/send` (`/yubor`): a preview card, then Confirm. The message is held
+    for 10 s with Cancel. At send time the automation gate, the
+    chat-account check and the shared rate limit are checked again, then
+    the text goes through the Chats page send path. A per-message key
+    makes it send once; Retry uses the same key. A time in the command is
+    refused (later sending is not implemented).
+  - `/auto` (`/avto`): reads and changes a chat's AI mode and the
+    auto-reply and reply-to-everyone switches through the existing IPC.
+  - `/tasks` (`/vazifalar`): the list is numbered; `on`, `off`, `run` and
+    `delete` act by number or name. Delete is destructive: the red button
+    works after 3 s, and Rust also refuses earlier.
+  - History: every chat command is written to the existing SQLCipher
+    `audit_events` table (command, risk, IDs, result; no texts). Rows are
+    pruned after 30 days and shown on the Assistant's History tab. New
+    storage methods `list_audit_events` and `prune_audit_events`; no
+    migration.
+  - Housekeeping: the wrong-ID confirmation no longer drops the pending
+    card. "Start over" and Create keep a held message.
+- **Files:**
+  - `crates/wall-e-storage/src/{lib,repositories}.rs`
+  - `apps/desktop/src-tauri/src/lib.rs`
+  - `apps/desktop/src-tauri/src/assistant/{audit,outgoing}.rs` (new)
+  - `apps/desktop/src-tauri/src/assistant/{commands,control,mod}.rs`
+  - `apps/desktop/src/components/TaskAssistant.tsx`
+  - `apps/desktop/src/lib/{runtime,assistant,assistant.test}.ts`
+  - `apps/desktop/src/lib/i18n/messages.ts`
+  - `apps/desktop/src/index.css`
+  - `docs/adr/0039-assistant-chat-commands.md`
+  - `docs/adr/0034-conversation-tasks.md`
+  - `AGENTS.md`
+- **Checks:**
+  - `cargo fmt --all -- --check`: exit 0.
+  - `cargo clippy --workspace --all-targets -- -D warnings`: exit 0.
+  - `cargo test --workspace`: exit 0; 302 passed, 0 failed, 2 ignored.
+    The new tests are:
+    - the `/send`, `/auto` and `/tasks` parsers;
+    - the held-send state machine (once only, Cancel, Retry with the same
+      key) and the text check;
+    - history reason and timestamp formatting;
+    - the storage test for listing and pruning by prefix.
+  - `bunx tsc -p tsconfig.app.json --noEmit`: exit 0.
+  - `bun run lint`: exit 0.
+  - `bun run test`: 134 passed.
+  - `bun run build`: exit 0.
+  - `git diff --check`: exit 0.
+- **Startup smoke test:**
+  - The debug binary from the project `target` directory was run with
+    scratch XDG directories, Telegram authorization off and empty API
+    values, under `timeout 60 dbus-run-session`.
+  - Result: exit 124 (alive for 60 s), no panic.
+  - The earlier scratch build directory was deleted because the disk was
+    full.
+- **Not checked:**
+  - Not checked by eye.
+  - Nothing was sent live.
+  - The `.deb` does not contain this change.
+  - Nothing was committed.
+- **Not done:** see ADR-0039, "Implementation status (step 5)":
+  - AI-written `/send` text;
+  - later sending;
+  - delete for both;
+  - a configurable hold;
+  - delivered status;
+  - the step-by-step form without AI;
+  - conversation context;
+  - the compact panel.
+
+## Instagram login and one chat list (ADR-0040)
+
+- **Date:** 2026-12-14
+- **What changed:**
+  - New crate `adapters/instagram` (official Instagram API with Instagram
+    Login): sign-in helpers, token refresh rule, 24-hour reply window,
+    typed errors, cached conversation/message client.
+  - Desktop `src-tauri/src/instagram.rs`: `get_instagram_status`,
+    `save_instagram_app_settings`, `start_instagram_login`,
+    `finish_instagram_login`, `save_instagram_token`, `logout_instagram`,
+    `get_instagram_chats`, `get_instagram_messages`, `send_instagram_message`.
+    App secret and token only in the OS keyring.
+  - Telegram chats carry `last_activity_unix` (TDLib `last_message.date`),
+    exposed to the UI as `last_activity_ms`.
+  - Chats page: Telegram (all accounts) and Instagram chats in one list,
+    newest first, filters All / Telegram / Instagram, platform tags.
+    Accounts page: Instagram panel (app settings, browser sign-in, token
+    fallback, sign-out).
+  - uz/ru translations for all new text.
+- **Checks** (run in a separate build environment with the staged sources;
+  not on the owner's machine):
+  - `cargo fmt --all -- --check`: exit 0.
+  - `cargo clippy -p wall-e-desktop -p wall-e-adapter-telegram
+    -p wall-e-adapter-instagram --all-targets -- -D warnings`: exit 0.
+  - `cargo test -p wall-e-adapter-instagram -p wall-e-adapter-telegram
+    -p wall-e-desktop`: exit 0 (instagram 13, telegram 62, desktop 148
+    passed); `--features native-tdlib` chat parser test passed.
+  - `tsc -p tsconfig.app.json --noEmit`: exit 0.
+  - `eslint .`: exit 0.
+  - `vitest run`: 27 passed in the 4 test files that were available there
+    (the full suite was not run).
+  - `vite build`: exit 0.
+- **Startup smoke test:** debug binary with scratch XDG directories under
+  `xvfb-run dbus-run-session timeout 30`: exit 124 (alive for 30 s), no
+  panic.
+- **Screens checked by eye** with mocked IPC data: Chats (merged list,
+  Instagram and Telegram conversation) and the Instagram panel (connected and
+  sign-in states).
+- **Not checked:**
+  - No live Instagram call was made (owner setup, step 1, is pending).
+  - `cargo test --workspace` and the full `bun run test` were not run.
+  - Nothing was committed.
+
+## Instagram for self-hosted users: Unified Login and setup guide (ADR-0041)
+
+- **Date:** 2026-12-14
+- **Meta documentation checked:**
+  - Pages read on 2026-12-14: migration guide, overview, App Review, Unified
+    Login get started, authentication, permissions, eligibility and
+    troubleshooting, the Facebook Login for Business manual flow, and the
+    Instagram Login conversations and messaging pages.
+  - The URLs and the facts relied on are listed in ADR-0041.
+  - Meta publishes no separate Unified Login messaging reference. The
+    response shapes on `graph.facebook.com` follow the migration guide ("Most
+    request bodies stay the same"); the live checklist must confirm them.
+- **What changed:**
+  - **ADR-0041 (proposed):**
+    - every user brings their own Meta app;
+    - two setups: `instagram_login` (default) and `unified_login`;
+    - no token refresh for Unified Login;
+    - setups are never mixed.
+    ADR-0040 links to it.
+  - **`adapters/instagram`:**
+    - `SetupKind`;
+    - the trait is split into `InstagramTransport` (data, now passes the
+      account ID), `InstagramLoginAuth` and `UnifiedLoginAuth`;
+    - new `ReqwestUnifiedTransport`: Facebook Login for Business code
+      exchange with the Meta app ID and secret, then
+      `/me/assigned_instagram_accounts` and
+      `graph.facebook.com/v27.0/{ig-user-id}/conversations|messages`;
+    - new helpers: `unified_authorize_url` (`config_id`, `state`,
+      `prompt=login`), `validate_config_id`, `parse_unified_token`,
+      `parse_assigned_accounts`;
+    - `InstagramClient` accepts a trait object.
+  - **Desktop `instagram.rs`:**
+    - `instagram.json` gains `setup`, `meta_app_id` and `config_id`. Old
+      files load as Instagram Login.
+    - The account record stores its setup, an optional expiry and the
+      shared accounts.
+    - The Meta app secret has its own keyring key
+      (`instagram:meta-app:secret`).
+    - New commands: `set_instagram_setup` (switching signs out) and
+      `select_instagram_account`.
+    - Sign-in and the token fallback work for both setups.
+    - The cache is replaced on a setup or account change.
+  - **UI:** the Instagram panel is a five-step setup guide:
+    - steps: account type, Meta app and setup choice, tester, login
+      settings, IDs and sign-in;
+    - only the fields of the chosen setup are shown;
+    - "Done" ticks are kept in `localStorage` with try/catch;
+    - every step links to the official Meta page;
+    - an account picker appears when several accounts are shared;
+    - new texts and Rust error strings are in en/uz/ru, and three unused
+      keys were removed.
+  - **Docs:** new `docs/INSTAGRAM_SETUP.md` and a "Connecting Instagram"
+    section in `README.md`.
+- **Checks** (owner's machine, after the final code):
+  - `cargo fmt --all -- --check`: exit 0.
+  - `cargo clippy --workspace --all-targets -- -D warnings`: exit 0.
+  - `cargo test --workspace`: exit 0; 328 passed, 0 failed, 2 ignored.
+    - Instagram adapter: 21 (8 new).
+    - Desktop: 153 (5 new Instagram tests).
+  - In `apps/desktop`:
+    - `bunx tsc -p tsconfig.app.json --noEmit`: exit 0.
+    - `bun run lint`: exit 0.
+    - `bun run test`: exit 0; 20 files, 143 tests passed. This includes the
+      new `instagramSetup.test.ts`.
+    - `bun run build`: exit 0.
+- **Startup smoke test:**
+  - Binary: `target/debug/wall-e-desktop`, built after the change; it
+    contains `set_instagram_setup`.
+  - Environment: scratch XDG directories (`XDG_RUNTIME_DIR` mode 700),
+    `WALLE_ENABLE_TELEGRAM_AUTHORIZATION=0`, empty `TELEGRAM_API_ID` and
+    `TELEGRAM_API_HASH`, `RUST_BACKTRACE=1`.
+  - Command: `timeout 60 dbus-run-session -- target/debug/wall-e-desktop`.
+  - Result: exit 124 (alive for 60 s), 0 panic lines in the log.
+- **Not checked:**
+  - No live Meta call was made.
+  - The setup guide was not checked by eye.
+  - The `.deb` was not rebuilt.
+  - Nothing was committed.
+  - The HTTP calls of both transports have no offline test. Their URL
+    builders and parsers are tested.
+
+## Meta platforms removed (ADR-0042)
+
+- **Date:** 2026-12-14
+- **Owner decision:** Instagram and other Meta platforms are out of scope;
+  ADR-0040 and ADR-0041 are withdrawn.
+- **Removed:**
+  - crate `adapters/instagram` (workspace member, `Cargo.lock` entry);
+  - `apps/desktop/src-tauri/src/instagram.rs` and its 11 commands;
+  - `components/Instagram.tsx`, `lib/unifiedChats.ts`,
+    `lib/instagramSetup.ts` and their tests;
+  - Instagram types and calls in `lib/runtime.ts`, Instagram and WhatsApp
+    strings in `messages.ts`, Instagram/WhatsApp styles in `index.css`;
+  - WhatsApp and Instagram cards on the Accounts page;
+  - `Platform::Whatsapp` and `Platform::Instagram` (`SUPPORTED_PLATFORMS` is now
+    Telegram, Viber, MAX, Mock);
+  - `docs/INSTAGRAM_SETUP.md` and the README section.
+- **Reverted:** the Chats page is back to the per-account Telegram view; the
+  `last_activity_unix` field added to Telegram chats for the merged list was
+  removed again.
+- **Kept:** the Nord dark palette and everything not related to Meta.
+- **Checks** (separate build environment with the staged sources):
+  - `cargo fmt --all -- --check`: exit 0.
+  - `cargo clippy -p wall-e-desktop -p wall-e-adapter-telegram -p wall-e-core
+    -p wall-e-runtime -p wall-e-storage --all-targets --locked -- -D warnings`:
+    exit 0.
+  - `cargo test --locked -p wall-e-adapter-telegram -p wall-e-core
+    -p wall-e-runtime -p wall-e-desktop`: exit 0 (telegram 62, core 13,
+    runtime 16, desktop 148 passed).
+  - `tsc -p tsconfig.app.json --noEmit`, `eslint .`, `vite build`: exit 0;
+    `vitest run`: 23 passed in the 3 test files available there.
+  - Startup smoke test: debug binary under Xvfb and `dbus-run-session`,
+    `timeout 30`: exit 124, no panic.
+- **Not checked:** `cargo test --workspace` and the full `bun run test` were
+  not run; the owner deletes the removed files on the machine.
+
+## Assistant answers from a built-in user guide (ADR-0043)
+
+- **Date:** 2026-12-14
+- **What changed:**
+  - `apps/desktop/src-tauri/guide/{en,uz,ru}.md`: 18 guide topics with the
+    exact page and button names of each language.
+  - `assistant/guide.rs`: topic metadata (pages, commands, weighted word
+    stems), local selection of at most two sections per message, `/help`
+    text, coverage tests.
+  - `assistant/plan.rs`: the prompt is split into a short base guide and the
+    task-form rules; the task rules and draft state are sent only when the
+    message may be about tasks; picked sections go inside `<guide>`;
+    suggested `/commands` must exist and must not look like secrets.
+  - `assistant/mod.rs`: `/help <topic or question>` shows guide sections
+    without AI; with no AI connection a plain question still gets the
+    matching sections.
+  - Assistant: new starter example "How do I connect my Telegram account?"
+    (en/uz/ru).
+- **Checks** (separate build environment with the staged sources):
+  - `cargo fmt --all -- --check`: exit 0.
+  - `cargo clippy -p wall-e-desktop -p wall-e-adapter-telegram -p wall-e-core
+    -p wall-e-runtime --all-targets --locked -- -D warnings`: exit 0.
+  - `cargo test --locked -p wall-e-desktop`: 159 passed (11 new: guide
+    coverage and selection, prompt size, guide tag, suggested commands).
+  - `tsc -p tsconfig.app.json --noEmit`, `eslint .`, `vite build`: exit 0;
+    `vitest run`: 36 passed in the 4 test files available there.
+  - Startup smoke test under Xvfb and `dbus-run-session`, `timeout 30`:
+    exit 124, no panic.
+- **Not checked:** no live AI call was made; answer quality must be tried in
+  the app. `cargo test --workspace` and the full `bun run test` were not run.
+
+## Assistant: "write to X" sends now (ADR-0043 amendment 1)
+
+- **Date:** 2026-12-14
+- **Problem (owner):** "Jamshid Jo'raga ... yozib yubor" became a task in
+  notification mode; the message arrived about 11 hours later.
+- **Change:** reply type `send` in `assistant/plan.rs` (always-present rule:
+  messages to send now never become tasks or notifications; ask when the
+  content is unknown); `control::propose_send` shows the `/send` card with
+  the AI-written text (marker per setting); the task rules restrict
+  `notification` to the owner's own desktop reminders. Guide "chats" topic
+  updated in en/uz/ru.
+- **Checks:** `cargo fmt --all -- --check`, `cargo clippy -p wall-e-desktop
+  --all-targets --locked -- -D warnings`: exit 0; `cargo test --locked -p
+  wall-e-desktop`: 161 passed (2 new). Startup smoke test: exit 124, no
+  panic.
+- **Not checked:** no live AI or Telegram call; try it in the app.
+
+## Windows installer workflow (ADR-0044)
+
+- **Date:** 2026-12-14
+- **What changed:** `.github/workflows/windows-installer.yml` (manual run on
+  `windows-2022`: TDLib from the pinned commit via vcpkg and cached, NSIS
+  build with the Telegram API values from repository secrets, installer
+  uploaded only inside a password-protected 7z for 3 days);
+  `apps/desktop/src-tauri/tauri.windows.conf.json` (NSIS per-user install,
+  WebView2 bootstrapper, `tdlib/tdjson.dll` plus OpenSSL, zlib and Visual C++
+  runtime DLLs next to the executable); `docs/WINDOWS_INSTALLER.md`.
+- **Checks:** the merged `tauri.conf.json` + `tauri.windows.conf.json`
+  validates against the Tauri CLI 2.13.0 config schema; the workflow file
+  parses as YAML.
+- **Not checked:** the workflow has not run yet; nothing has been built or
+  started on Windows. The first run and the first install are the test.

@@ -4,6 +4,7 @@ import {
   ChevronDown,
   ChevronUp,
   Download,
+  History,
   Loader2,
   MessageCircleQuestion,
   Paperclip,
@@ -17,11 +18,22 @@ import { InfoTip } from "./InfoTip";
 import { useI18n, type MessageKey } from "../lib/i18n";
 import {
   AUTO_DISMISS_MS,
+  HISTORY_RESULT,
   KIND_LABEL,
+  THEME_EVENT,
   assistantClient,
   isDismissible,
+  atQuery,
   candidateDetails,
+  commandQuery,
+  commandText,
+  confirmLabels,
+  confirmWait,
   draftTitle,
+  filterCommands,
+  insertPick,
+  secondsLeft,
+  sendableWhileWorking,
   scheduleText,
   wholeNumber,
 } from "../lib/assistant";
@@ -29,14 +41,28 @@ import {
   assistantAttach,
   assistantCancel,
   assistantChoose,
+  assistantCommands,
+  assistantConfirm,
   assistantCreate,
   assistantDrop,
   assistantEdit,
+  assistantHistory,
   assistantOptions,
+  assistantPeople,
+  assistantPick,
+  assistantUnpick,
   assistantSaveTemplate,
   assistantSend,
+  assistantSendCancel,
+  assistantSendRetry,
   assistantView,
+  onAssistantChanged,
+  type AssistantConfirm,
+  type AssistantHistoryRow,
+  type AssistantOutgoing,
   type AssistantCandidate,
+  type AssistantCommand,
+  type AssistantPickOption,
   type AssistantDraft,
   type AssistantPatch,
   type AssistantRef,
@@ -51,6 +77,7 @@ const EXAMPLES: MessageKey[] = [
   "Ask Aziz in a chat when the website design will be ready",
   "Remind me on Friday at 17:00 to check the weekly results",
   "How does the Auto mode for replies work?",
+  "How do I connect my Telegram account?",
 ];
 
 /** Notices closed by the owner or by the timer; kept while the app runs so
@@ -62,12 +89,13 @@ function errorText(reason: unknown, fallback: string): string {
 }
 
 export function TaskAssistantPage() {
-  const { t, tx, language } = useI18n();
+  const { t, tx, language, locale, setLanguage } = useI18n();
   const [view, setView] = useState<AssistantView | null>(null);
   const [input, setInput] = useState("");
   const [working, setWorking] = useState(false);
   const [error, setError] = useState("");
   const [panelOpen, setPanelOpen] = useState(true);
+  const [tab, setTab] = useState<"chat" | "history">("chat");
   const [, setDismissals] = useState(0);
   const dismiss = useCallback((id: number) => {
     dismissedEntries.add(id);
@@ -75,6 +103,38 @@ export function TaskAssistantPage() {
   }, []);
   const listRef = useRef<HTMLDivElement | null>(null);
   const client = useCallback(() => assistantClient(language), [language]);
+  const [commands, setCommands] = useState<AssistantCommand[]>([]);
+  const [pick, setPick] = useState(0);
+  const [listClosed, setListClosed] = useState(false);
+  useEffect(() => {
+    void assistantCommands(language)
+      .then(setCommands)
+      .catch(() => setCommands([]));
+  }, [language]);
+  const query = listClosed ? null : commandQuery(input);
+  const matches = query === null ? [] : filterCommands(commands, query);
+  const exact = query !== null && commands.some((command) => command.name === query || command.alias === query);
+  // The @ list: chats and groups searched in Rust as the owner types.
+  const [people, setPeople] = useState<AssistantPickOption[]>([]);
+  const peopleQuery = listClosed || query !== null ? null : atQuery(input);
+  useEffect(() => {
+    if (peopleQuery === null) return;
+    let active = true;
+    const timer = window.setTimeout(() => {
+      void assistantPeople(peopleQuery)
+        .then((found) => {
+          if (active) setPeople(found);
+        })
+        .catch(() => {
+          if (active) setPeople([]);
+        });
+    }, 250);
+    return () => {
+      active = false;
+      window.clearTimeout(timer);
+    };
+  }, [peopleQuery]);
+  const shownPeople = peopleQuery === null ? [] : people;
 
   const run = useCallback(
     (action: () => Promise<AssistantView>) => {
@@ -88,11 +148,31 @@ export function TaskAssistantPage() {
     [t],
   );
 
+  // Language and theme live in the window; Rust only says what to apply.
+  const clientAction = view?.client_action;
+  useEffect(() => {
+    if (!clientAction) return;
+    if (clientAction.kind === "language") setLanguage(clientAction.value);
+    else window.dispatchEvent(new CustomEvent(THEME_EVENT, { detail: clientAction.value }));
+  }, [clientAction, setLanguage]);
+
   useEffect(() => {
     void assistantView(client())
       .then(setView)
       .catch((reason: unknown) => setError(errorText(reason, t("The assistant could not be loaded."))));
   }, [client, t]);
+
+  // A held /send went out (or failed) without a click: read the view again.
+  useEffect(() => {
+    const unlisten = onAssistantChanged(() => {
+      void assistantView(client())
+        .then(setView)
+        .catch(() => undefined);
+    });
+    return () => {
+      void unlisten.then((stop) => stop());
+    };
+  }, [client]);
 
   const entries = (view?.entries ?? []).filter((entry) => !dismissedEntries.has(entry.id));
   const autoClose = entries.filter(isDismissible).map((entry) => entry.id).join(",");
@@ -111,11 +191,62 @@ export function TaskAssistantPage() {
 
   const send = (text: string) => {
     const trimmed = text.trim();
-    if (!trimmed || working) return;
+    if (!trimmed) return;
+    if (working) {
+      // Commands (/stop, /pause) get through while the AI is still busy.
+      if (!sendableWhileWorking(trimmed)) return;
+      setInput("");
+      void assistantSend(client(), trimmed)
+        .then(setView)
+        .catch((reason: unknown) => setError(errorText(reason, t("The action failed."))));
+      return;
+    }
     setInput("");
     void run(() => assistantSend(client(), trimmed));
   };
+  const chooseCommand = (command: AssistantCommand) => {
+    setInput(commandText(command));
+    setPick(0);
+  };
+  const onInput = (value: string) => {
+    setInput(value);
+    setPick(0);
+    setListClosed(false);
+  };
+  const choosePerson = (option: AssistantPickOption) => {
+    setPick(0);
+    void assistantPick(client(), option.id)
+      .then((next) => {
+        setView(next);
+        const picked = next.picks.find((item) => item.id === option.id);
+        if (picked) setInput((current) => insertPick(current, picked.token));
+      })
+      .catch((reason: unknown) => setError(errorText(reason, t("The action failed."))));
+  };
+  // One list at a time: commands while "/word" is typed, else people for "@word".
+  const listLength = matches.length > 0 ? matches.length : shownPeople.length;
   const onKey = (event: KeyboardEvent<HTMLTextAreaElement>) => {
+    if (listLength > 0) {
+      if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+        event.preventDefault();
+        const step = event.key === "ArrowDown" ? 1 : listLength - 1;
+        setPick((current) => (current + step) % listLength);
+        return;
+      }
+      if (event.key === "Escape") {
+        event.preventDefault();
+        setListClosed(true);
+        return;
+      }
+      const picksCommand = matches.length > 0 && !exact;
+      if (event.key === "Tab" || (event.key === "Enter" && !event.shiftKey && (picksCommand || matches.length === 0))) {
+        event.preventDefault();
+        const at = Math.min(pick, listLength - 1);
+        if (matches.length > 0) chooseCommand(matches[at]);
+        else choosePerson(shownPeople[at]);
+        return;
+      }
+    }
     if (event.key === "Enter" && !event.shiftKey) {
       event.preventDefault();
       send(input);
@@ -153,6 +284,13 @@ export function TaskAssistantPage() {
             </h2>
           </div>
           <div className="control-row">
+            <Button
+              variant={tab === "history" ? "secondary" : "ghost"}
+              icon={<History size={15} />}
+              onClick={() => setTab((current) => (current === "history" ? "chat" : "history"))}
+            >
+              {tab === "history" ? t("Back to chat") : t("History")}
+            </Button>
             <Button variant="ghost" icon={<Download size={15} />} onClick={saveTemplate}>
               {t("Download template")}
             </Button>
@@ -178,7 +316,8 @@ export function TaskAssistantPage() {
             {t("Telegram is not connected, so people and groups cannot be found yet. Reminders for yourself still work.")}
           </p>
         )}
-        <div className="assistant-messages" ref={listRef} aria-live="polite">
+        {tab === "history" && <HistoryList />}
+        <div className="assistant-messages" ref={listRef} aria-live="polite" hidden={tab === "history"}>
           {entries.length === 0 && (
             <div className="assistant-bubble assistant">
               <p>{t("Hi! I am the WALL-E assistant. Tell me in your own words what should happen — who should get which task and when — and I will prepare the tasks with you. You can also ask me anything.")}</p>
@@ -225,6 +364,26 @@ export function TaskAssistantPage() {
               onCancel={() => void run(() => assistantCancel(client()))}
             />
           )}
+          {view?.confirm && (
+            <ConfirmCard
+              key={view.confirm.id}
+              confirm={view.confirm}
+              working={working}
+              onAnswer={(accept) => {
+                const id = view.confirm?.id ?? "";
+                void run(() => assistantConfirm(client(), id, accept));
+              }}
+            />
+          )}
+          {view?.outgoing && (
+            <OutgoingBar
+              key={view.outgoing.key + view.outgoing.state}
+              outgoing={view.outgoing}
+              working={working}
+              onCancel={(key) => void run(() => assistantSendCancel(client(), key))}
+              onRetry={(key) => void run(() => assistantSendRetry(client(), key))}
+            />
+          )}
           {working && (
             <div className="assistant-bubble assistant thinking">
               <Loader2 size={15} className="spin" /> {t("Thinking…")}
@@ -236,6 +395,68 @@ export function TaskAssistantPage() {
             {tx(error)}
           </p>
         )}
+        {matches.length > 0 && (
+          <ul className="command-list" role="listbox" aria-label={t("Commands")}>
+            {matches.map((command, index) => (
+              <li
+                key={command.name}
+                role="option"
+                aria-selected={index === Math.min(pick, matches.length - 1)}
+                className={index === Math.min(pick, matches.length - 1) ? "active" : undefined}
+                onMouseDown={(event) => {
+                  event.preventDefault();
+                  chooseCommand(command);
+                }}
+              >
+                <strong>/{command.alias ?? command.name}</strong>
+                {command.alias && <span className="muted"> /{command.name}</span>}
+                <span className="command-description"> — {command.description}</span>
+                {command.readiness === "page" && <span className="state-badge">{t("on its page")}</span>}
+                {command.needs_ai && <span className="state-badge">{t("needs AI")}</span>}
+              </li>
+            ))}
+          </ul>
+        )}
+        {matches.length === 0 && shownPeople.length > 0 && (
+          <ul className="command-list" role="listbox" aria-label={t("People")}>
+            {shownPeople.map((option, index) => (
+              <li
+                key={option.id}
+                role="option"
+                aria-selected={index === Math.min(pick, shownPeople.length - 1)}
+                className={index === Math.min(pick, shownPeople.length - 1) ? "active" : undefined}
+                onMouseDown={(event) => {
+                  event.preventDefault();
+                  choosePerson(option);
+                }}
+              >
+                <strong>{option.name}</strong>
+                {option.group && <span className="state-badge">{t("Group")}</span>}
+                <span className="command-description">
+                  {candidateDetails(option, locale)}
+                </span>
+              </li>
+            ))}
+          </ul>
+        )}
+        {(view?.picks.length ?? 0) > 0 && (
+          <div className="pick-chips" aria-label={t("People")}>
+            {view?.picks.map((item) => (
+              <span key={item.token} className="filter-chip" title={item.name}>
+                {item.token}
+                {item.group ? ` · ${t("Group")}` : ""}
+                <button
+                  className="icon-button"
+                  title={t("Remove")}
+                  aria-label={t("Remove")}
+                  onClick={() => void run(() => assistantUnpick(client(), item.token))}
+                >
+                  <X size={12} />
+                </button>
+              </span>
+            ))}
+          </div>
+        )}
         <div className="assistant-input">
           <button className="icon-button" title={t("Attach an Excel or Word file")} aria-label={t("Attach an Excel or Word file")} disabled={working} onClick={attach}>
             <Paperclip size={17} />
@@ -244,12 +465,19 @@ export function TaskAssistantPage() {
             className="ui-input"
             rows={2}
             value={input}
-            placeholder={t("Write a message… (Enter sends, Shift+Enter makes a new line)")}
+            placeholder={t("Write a message… (Enter sends, Shift+Enter makes a new line, / commands, @ people)")}
             aria-label={t("Message to the assistant")}
-            onChange={(event) => setInput(event.target.value)}
+            onChange={(event) => onInput(event.target.value)}
             onKeyDown={onKey}
+            autoFocus
+            aria-expanded={matches.length > 0}
+            aria-autocomplete="list"
           />
-          <Button icon={<Send size={15} />} disabled={working || !input.trim()} onClick={() => send(input)}>
+          <Button
+            icon={<Send size={15} />}
+            disabled={(working && !sendableWhileWorking(input)) || !input.trim()}
+            onClick={() => send(input)}
+          >
             {t("Send")}
           </Button>
         </div>
@@ -718,5 +946,149 @@ function DraftCard({
         </div>
       )}
     </article>
+  );
+}
+
+/** An inline confirmation (ADR-0039 point 3). A deletion's red button works
+ * only after a short delay; Rust checks the delay again. */
+function ConfirmCard({
+  confirm,
+  working,
+  onAnswer,
+}: {
+  confirm: AssistantConfirm;
+  working: boolean;
+  onAnswer: (accept: boolean) => void;
+}) {
+  const { t } = useI18n();
+  const [shownAt] = useState(() => Date.now());
+  const [now, setNow] = useState(shownAt);
+  const wait = confirmWait(confirm.risk, shownAt, now);
+  useEffect(() => {
+    if (wait === 0) return;
+    const timer = window.setTimeout(() => setNow(Date.now()), 250);
+    return () => window.clearTimeout(timer);
+  }, [wait, now]);
+  const labels = confirmLabels(confirm.command, confirm.risk);
+  return (
+    <div className="assistant-report assistant-confirm" data-risk={confirm.risk} role="alertdialog" aria-label={confirm.text}>
+      <p>{confirm.text}</p>
+      <div className="control-row">
+        <Button
+          variant={confirm.risk === "destructive" ? "danger" : "primary"}
+          disabled={working || wait > 0}
+          onClick={() => onAnswer(true)}
+        >
+          {wait > 0 ? t("Delete ({seconds})", { seconds: wait }) : t(labels.yes)}
+        </Button>
+        <Button variant="secondary" disabled={working} onClick={() => onAnswer(false)}>
+          {t(labels.no)}
+        </Button>
+      </div>
+    </div>
+  );
+}
+
+/** A confirmed /send: the countdown with Cancel, then sending or the failure
+ * with Retry (same key, so it cannot go out twice). */
+function OutgoingBar({
+  outgoing,
+  working,
+  onCancel,
+  onRetry,
+}: {
+  outgoing: AssistantOutgoing;
+  working: boolean;
+  onCancel: (key: string) => void;
+  onRetry: (key: string) => void;
+}) {
+  const { t, tx } = useI18n();
+  const [now, setNow] = useState(() => Date.now());
+  const left = secondsLeft(outgoing.due_ms, now);
+  const held = outgoing.state === "held";
+  useEffect(() => {
+    if (!held || left === 0) return;
+    const timer = window.setTimeout(() => setNow(Date.now()), 250);
+    return () => window.clearTimeout(timer);
+  }, [held, left, now]);
+  const name = outgoing.group ? `${outgoing.title} (${t("Group")})` : outgoing.title;
+  return (
+    <div className="assistant-report assistant-confirm" data-risk="people" role="status">
+      {held && <p>{t("Sending to {name} in {seconds} s", { name, seconds: left })}</p>}
+      {outgoing.state === "sending" && (
+        <p>
+          <Loader2 size={15} className="spin" /> {t("Sending to {name}…", { name })}
+        </p>
+      )}
+      {outgoing.state === "failed" && (
+        <p className="warning-text">
+          {t("Not sent to {name}: {reason}", { name, reason: tx(outgoing.reason ?? "") })}
+        </p>
+      )}
+      {(held || outgoing.state === "failed") && (
+        <div className="control-row">
+          {outgoing.state === "failed" && (
+            <Button disabled={working} onClick={() => onRetry(outgoing.key)}>
+              {t("Retry")}
+            </Button>
+          )}
+          <Button variant="secondary" disabled={working} onClick={() => onCancel(outgoing.key)}>
+            {t("Cancel")}
+          </Button>
+        </div>
+      )}
+    </div>
+  );
+}
+
+/** The History tab: assistant commands of the last 30 days (ADR-0039). */
+function HistoryList() {
+  const { t, tx, locale } = useI18n();
+  const [rows, setRows] = useState<AssistantHistoryRow[] | null>(null);
+  const [error, setError] = useState("");
+  useEffect(() => {
+    let active = true;
+    void assistantHistory()
+      .then((found) => {
+        if (active) setRows(found);
+      })
+      .catch((reason: unknown) => {
+        if (active) setError(errorText(reason, t("the history could not be read")));
+      });
+    return () => {
+      active = false;
+    };
+  }, [t]);
+  return (
+    <div className="assistant-history">
+      <p className="muted">{t("Commands from the chat in the last 30 days. Message texts and notes are not kept here.")}</p>
+      {error && <p role="alert" className="inline-message warning-text">{tx(error)}</p>}
+      {rows === null && !error && <Loader2 size={15} className="spin" />}
+      {rows !== null && rows.length === 0 && <p className="muted">{t("No commands yet.")}</p>}
+      {rows !== null && rows.length > 0 && (
+        <table className="history-table">
+          <thead>
+            <tr>
+              <th>{t("When")}</th>
+              <th>{t("Command")}</th>
+              <th>{t("Risk")}</th>
+              <th>{t("Target")}</th>
+              <th>{t("Result")}</th>
+            </tr>
+          </thead>
+          <tbody>
+            {rows.map((row) => (
+              <tr key={row.id} data-result={row.result}>
+                <td>{new Date(row.at).toLocaleString(locale)}</td>
+                <td>/{row.command}</td>
+                <td data-risk={row.risk}>{row.risk}</td>
+                <td>{row.target}</td>
+                <td>{HISTORY_RESULT[row.result] ? t(HISTORY_RESULT[row.result]) : row.result}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      )}
+    </div>
   );
 }

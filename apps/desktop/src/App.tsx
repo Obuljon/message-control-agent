@@ -65,6 +65,7 @@ import { codeSegments } from "./lib/codeTokens";
 import { AiModelsPage } from "./components/AiConnections";
 import { InfoTip } from "./components/InfoTip";
 import { TaskAssistantPage } from "./components/TaskAssistant";
+import { THEME_EVENT } from "./lib/assistant";
 import { MissionFields, MissionsPanel } from "./components/TelegramMissions";
 import { CheckInFields, CheckInsPanel } from "./components/TelegramCheckIns";
 import {
@@ -121,6 +122,9 @@ import {
   disconnectSyntheticTelegram,
   getRuntimeSettings,
   getRuntimeStatus,
+  onOpenPage,
+  onRuntimeSettings,
+  onRuntimeStatus,
   getSyntheticChats,
   getSyntheticMessages,
   getSyntheticTelegramAccounts,
@@ -295,9 +299,30 @@ function App() {
       .catch(() => undefined);
     refreshTelegram();
     const interval = window.setInterval(refreshTelegram, 1_000);
+    // Pause, resume and emergency stop from the tray or the assistant chat.
+    const unlistenStatus = onRuntimeStatus((next) => {
+      if (active) setStatus(next);
+    }).catch(() => undefined);
+    const unlistenSettings = onRuntimeSettings((next) => {
+      if (active) setSettings(next);
+    }).catch(() => undefined);
+    // Theme chosen in the assistant chat (/settings theme).
+    const onTheme = (event: Event) => {
+      const value = (event as CustomEvent<unknown>).detail;
+      if (value === "dark" || value === "light" || value === "mint") setTheme(value);
+    };
+    window.addEventListener(THEME_EVENT, onTheme);
+    // Tray "Open Assistant".
+    const unlistenPage = onOpenPage((page) => {
+      if (active && NAV_ITEMS.some((item) => item.id === page)) setActivePage(page as PageId);
+    }).catch(() => undefined);
     return () => {
       active = false;
       window.clearInterval(interval);
+      void unlistenStatus.then((stop) => stop?.());
+      void unlistenSettings.then((stop) => stop?.());
+      window.removeEventListener(THEME_EVENT, onTheme);
+      void unlistenPage.then((stop) => stop?.());
     };
   }, []);
 
@@ -355,6 +380,7 @@ function App() {
         return (
           <SettingsPage
             {...controls}
+            onSettingsSaved={setSettings}
             theme={theme}
             setTheme={setTheme}
             language={language}
@@ -823,24 +849,6 @@ function AccountsPage({
           </div>
           {accountError && <p className="inline-message warning-text">{accountError}</p>}
         </section>
-        <MessengerConnectionCard
-          name="WhatsApp"
-          tone="whatsapp"
-          icon={<MessageSquare size={21} />}
-          accountType={t("WhatsApp Business Platform")}
-          availability="Official onboarding required"
-          description={t("WhatsApp connections use Meta's provider-hosted Business onboarding. Personal WhatsApp accounts are not supported by this build.")}
-          href="https://developers.facebook.com/documentation/business-messaging/whatsapp/overview/"
-        />
-        <MessengerConnectionCard
-          name="Instagram"
-          tone="instagram"
-          icon={<Sparkles size={21} />}
-          accountType={t("Professional Instagram account")}
-          availability="Official onboarding required"
-          description={t("Instagram messaging requires an eligible professional account and Meta's official Instagram Login flow. Browser sessions are never imported.")}
-          href="https://developers.facebook.com/docs/instagram-platform/instagram-api-with-instagram-login"
-        />
         <MaxAccountPanel />
         <MessengerConnectionCard
           name="Viber"
@@ -2118,9 +2126,56 @@ const THEME_OPTIONS = [
   { id: "mint", label: "Light green" },
 ] as const satisfies readonly { id: Theme; label: MessageKey }[];
 
+/** The global shortcut that opens the assistant (ADR-0039 amendment 1). */
+function ShortcutSetting({
+  settings,
+  onSaved,
+}: {
+  settings: RuntimeSettings;
+  onSaved: (next: RuntimeSettings) => void;
+}) {
+  const { t, tx } = useI18n();
+  const [value, setValue] = useState(settings.assistant_shortcut ?? "");
+  const [message, setMessage] = useState("");
+  const save = () => {
+    setMessage("");
+    void setRuntimeSettings({ ...settings, assistant_shortcut: value.trim() })
+      .then((next) => {
+        onSaved(next);
+        setMessage(t("Saved."));
+      })
+      .catch((reason: unknown) =>
+        setMessage(typeof reason === "string" ? tx(reason) : t("The action failed.")),
+      );
+  };
+  return (
+    <section className="panel">
+      <SectionHeading
+        eyebrow={t("Assistant")}
+        title={t("Shortcut that opens the assistant")}
+        info={t("Works from any program while WALL-E runs, for example Ctrl+Space or Ctrl+Shift+A. Leave it empty to turn it off. Some desktops (pure Wayland) do not allow global shortcuts; the tray item still works.")}
+      />
+      <div className="control-row">
+        <input
+          className="ui-input"
+          value={value}
+          placeholder="Ctrl+Space"
+          aria-label={t("Shortcut that opens the assistant")}
+          onChange={(event) => setValue(event.target.value)}
+        />
+        <Button variant="secondary" onClick={save}>
+          {t("Save")}
+        </Button>
+      </div>
+      {message && <p className="inline-message muted">{message}</p>}
+    </section>
+  );
+}
+
 function SettingsPage({
   settings,
   updateSetting,
+  onSettingsSaved,
   status,
   updateStatus,
   theme,
@@ -2130,6 +2185,7 @@ function SettingsPage({
 }: {
   settings: RuntimeSettings;
   updateSetting: (next: RuntimeSettings) => void;
+  onSettingsSaved: (next: RuntimeSettings) => void;
   status: RuntimeStatus;
   updateStatus: (command: RuntimeCommand) => void;
   theme: Theme;
@@ -2214,6 +2270,11 @@ function SettingsPage({
             />
           </div>
         </section>
+        <ShortcutSetting
+          key={settings.assistant_shortcut ?? ""}
+          settings={settings}
+          onSaved={onSettingsSaved}
+        />
       </section>
       <section className="panel danger-panel">
         <SectionHeading

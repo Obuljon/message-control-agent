@@ -269,6 +269,10 @@ pub(crate) struct AiStoreFile {
     /// The owner's answer list for automatic replies (ADR-0029).
     #[serde(default)]
     pub(crate) answers: Vec<crate::ai_answers::AnswerEntry>,
+    /// The assistant's aliases and last choices (ADR-0039 amendment 1);
+    /// never sent to an AI provider.
+    #[serde(default)]
+    pub(crate) assistant: crate::assistant::memory::AssistantMemory,
 }
 
 /// What the UI sends to create or update a connection.
@@ -790,6 +794,16 @@ impl AiRuntime {
         }
         let previous = self.store.clone();
         self.store.telegram.auto_reply = settings;
+        self.persist().inspect_err(|_| self.store = previous)
+    }
+
+    /// Replaces the assistant's memory; rolled back if it cannot be saved.
+    pub(crate) fn set_assistant_memory(
+        &mut self,
+        memory: crate::assistant::memory::AssistantMemory,
+    ) -> Result<(), String> {
+        let previous = self.store.clone();
+        self.store.assistant = memory;
         self.persist().inspect_err(|_| self.store = previous)
     }
 

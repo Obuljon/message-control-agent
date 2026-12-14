@@ -3,6 +3,9 @@
 
 # WALL-E — instructions for Codex
 
+> **Scope update (2026-12-14, ADR-0042):** Instagram, WhatsApp and other Meta
+> messaging platforms are out of scope. Mentions of them below are historical.
+
 Read `docs/00-PROJECT.md` through `docs/09-REFERENCES.md` before implementation. This package is a specification, not an existing codebase. English is used for engineering instructions; user-facing UI must support Uzbek, English and Russian.
 
 ## Operating contract

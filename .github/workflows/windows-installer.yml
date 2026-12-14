@@ -1,0 +1,143 @@
+# Builds the Windows installer (ADR-0044). Run it by hand from the Actions tab.
+#
+# The installer contains the Telegram API ID and hash (like the Linux .deb,
+# ADR-0033). This repository is public and anyone signed in to GitHub can
+# download workflow artifacts, so the installer is uploaded only inside a
+# password-protected 7z archive. Never upload the bare .exe.
+name: Windows installer
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-installer-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # Same official TDLib commit as the Linux build (ADR-0014).
+  TDLIB_COMMIT: d18edaa2992e9caf2968d44b5fb8bec52ebd1e66
+
+jobs:
+  installer:
+    name: Windows x64 installer
+    runs-on: windows-2022
+    timeout-minutes: 240
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Check required secrets
+        shell: bash
+        env:
+          API_ID: ${{ secrets.WALLE_TELEGRAM_API_ID }}
+          API_HASH: ${{ secrets.WALLE_TELEGRAM_API_HASH }}
+          ARCHIVE_PASSWORD: ${{ secrets.WALLE_ARCHIVE_PASSWORD }}
+        run: |
+          missing=0
+          [ -n "$API_ID" ] || { echo "::error::Repository secret WALLE_TELEGRAM_API_ID is not set"; missing=1; }
+          [ -n "$API_HASH" ] || { echo "::error::Repository secret WALLE_TELEGRAM_API_HASH is not set"; missing=1; }
+          [ ${#ARCHIVE_PASSWORD} -ge 12 ] || { echo "::error::Repository secret WALLE_ARCHIVE_PASSWORD must have at least 12 characters"; missing=1; }
+          [[ "$API_ID" =~ ^[0-9]+$ ]] || { echo "::error::WALLE_TELEGRAM_API_ID must be a number"; missing=1; }
+          exit $missing
+
+      - name: Secret assignment guard
+        shell: bash
+        run: bash scripts/check-no-secrets.sh
+
+      - name: Restore TDLib build
+        id: tdlib-cache
+        uses: actions/cache@v4
+        with:
+          path: .native/tdlib-windows
+          key: tdlib-windows-x64-${{ env.TDLIB_COMMIT }}-v1
+
+      - name: Build TDLib from the pinned official source
+        if: steps.tdlib-cache.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $vcpkg = $env:VCPKG_INSTALLATION_ROOT
+          & "$vcpkg\vcpkg.exe" install gperf:x64-windows openssl:x64-windows zlib:x64-windows
+          if ($LASTEXITCODE -ne 0) { throw 'vcpkg install failed' }
+          git clone --filter=blob:none https://github.com/tdlib/td.git .native/tdlib-src-windows
+          git -C .native/tdlib-src-windows checkout $env:TDLIB_COMMIT
+          if ($LASTEXITCODE -ne 0) { throw 'TDLib checkout failed' }
+          cmake -S .native/tdlib-src-windows -B .native/tdlib-build-windows -A x64 `
+            -DCMAKE_TOOLCHAIN_FILE="$vcpkg\scripts\buildsystems\vcpkg.cmake" `
+            -DCMAKE_INSTALL_PREFIX="$PWD\.native\tdlib-install-windows"
+          if ($LASTEXITCODE -ne 0) { throw 'TDLib configure failed' }
+          cmake --build .native/tdlib-build-windows --target install --config Release --parallel
+          if ($LASTEXITCODE -ne 0) { throw 'TDLib build failed' }
+          New-Item -ItemType Directory -Force .native/tdlib-windows | Out-Null
+          Copy-Item .native/tdlib-install-windows/bin/tdjson.dll .native/tdlib-windows/
+          foreach ($dll in 'libcrypto-3-x64.dll', 'libssl-3-x64.dll', 'zlib1.dll') {
+            Copy-Item "$vcpkg\installed\x64-windows\bin\$dll" .native/tdlib-windows/
+          }
+
+      - name: Add the Visual C++ runtime next to TDLib
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          foreach ($dll in 'msvcp140.dll', 'vcruntime140.dll', 'vcruntime140_1.dll') {
+            Copy-Item "$env:WINDIR\System32\$dll" .native/tdlib-windows/ -Force
+          }
+          Get-ChildItem .native/tdlib-windows | Format-Table Name, Length
+
+      - name: Install NASM (vendored OpenSSL for SQLCipher)
+        shell: pwsh
+        run: |
+          choco install nasm -y --no-progress
+          Add-Content $env:GITHUB_PATH 'C:\Program Files\NASM'
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: windows-release-cargo-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: windows-release-cargo-
+
+      - name: Install Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.3.14
+
+      - name: Install JavaScript dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Build the installer
+        shell: pwsh
+        env:
+          WALLE_BUILD_TELEGRAM_API_ID: ${{ secrets.WALLE_TELEGRAM_API_ID }}
+          WALLE_BUILD_TELEGRAM_API_HASH: ${{ secrets.WALLE_TELEGRAM_API_HASH }}
+        working-directory: apps/desktop
+        run: bun run tauri build --bundles nsis
+
+      - name: Pack the installer into a password-protected archive
+        shell: pwsh
+        env:
+          ARCHIVE_PASSWORD: ${{ secrets.WALLE_ARCHIVE_PASSWORD }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $setup = Get-ChildItem target/release/bundle/nsis/*-setup.exe | Select-Object -First 1
+          if (-not $setup) { throw 'The NSIS installer was not produced' }
+          Get-FileHash $setup.FullName -Algorithm SHA256 | Format-List
+          & 7z a -t7z -mhe=on "-p$env:ARCHIVE_PASSWORD" WALL-E-windows-x64.7z $setup.FullName | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw '7z failed' }
+
+      - name: Upload the protected archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: WALL-E-windows-x64
+          path: WALL-E-windows-x64.7z
+          retention-days: 3
+          if-no-files-found: error

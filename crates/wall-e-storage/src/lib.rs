@@ -12,7 +12,9 @@ use zeroize::Zeroize;
 
 mod repositories;
 
-pub use repositories::{CachedMessageMedia, SqliteRepositories, StoredCheckInRound, StoredMission};
+pub use repositories::{
+    CachedMessageMedia, SqliteRepositories, StoredAuditEvent, StoredCheckInRound, StoredMission,
+};
 
 const DATABASE_KEY_PREFIX: &str = "walle:database:";
 const DATABASE_KEY_BYTES: usize = 32;

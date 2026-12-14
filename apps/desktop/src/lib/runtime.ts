@@ -1206,6 +1206,64 @@ export type AssistantView = {
   telegram_ready: boolean;
   busy: boolean;
   zone: { name: string; offset_minutes: number };
+  /** A chat command waiting for Yes or No (ADR-0039). */
+  confirm: AssistantConfirm | null;
+  /** A confirmed language or theme change for the window to apply once. */
+  client_action: AssistantClientAction | null;
+  /** Chats picked with @ in this conversation (ADR-0039 amendment 1). */
+  picks: AssistantPick[];
+  /** A confirmed /send while it is held, being sent or failed. */
+  outgoing: AssistantOutgoing | null;
+};
+
+export type AssistantOutgoing = {
+  key: string;
+  title: string;
+  group: boolean;
+  /** When the hold ends (ms since epoch). */
+  due_ms: number;
+  state: "held" | "sending" | "sent" | "failed" | "cancelled";
+  reason: string | null;
+};
+
+/** One row of the assistant History tab (ADR-0039 point 7). */
+export type AssistantHistoryRow = {
+  id: string;
+  /** RFC 3339 UTC. */
+  at: string;
+  command: string;
+  risk: string;
+  target: string;
+  result: "done" | "failed" | "cancelled" | "expired" | string;
+};
+
+/** A chat offered in the @ list. */
+export type AssistantPickOption = {
+  id: number;
+  name: string;
+  username: string | null;
+  last_message_ms: number | null;
+  group: boolean;
+};
+
+export type AssistantPick = AssistantPickOption & { token: string };
+
+export type AssistantConfirm = { id: string; command: string; risk: CommandRisk; text: string };
+
+export type AssistantClientAction =
+  | { kind: "language"; value: "uz" | "ru" | "en" }
+  | { kind: "theme"; value: "dark" | "light" | "mint" };
+
+export type CommandRisk = "read" | "reversible" | "people" | "destructive" | "secret" | "local";
+
+/** One entry of the chat command registry (ADR-0039). */
+export type AssistantCommand = {
+  name: string;
+  alias: string | null;
+  description: string;
+  risk: CommandRisk;
+  needs_ai: boolean;
+  readiness: "now" | "form" | "page";
 };
 
 export function assistantView(client: AssistantClient): Promise<AssistantView> {
@@ -1239,6 +1297,50 @@ export function assistantCreate(client: AssistantClient, report: string): Promis
 }
 export function assistantAttach(client: AssistantClient, text: string | null): Promise<AssistantView> {
   return invoke<AssistantView>("assistant_attach", { client, text });
+}
+export function assistantConfirm(
+  client: AssistantClient,
+  id: string,
+  accept: boolean,
+): Promise<AssistantView> {
+  return invoke<AssistantView>("assistant_confirm", { client, id, accept });
+}
+export function assistantSendCancel(client: AssistantClient, key: string): Promise<AssistantView> {
+  return invoke<AssistantView>("assistant_send_cancel", { client, key });
+}
+export function assistantSendRetry(client: AssistantClient, key: string): Promise<AssistantView> {
+  return invoke<AssistantView>("assistant_send_retry", { client, key });
+}
+export function assistantHistory(): Promise<AssistantHistoryRow[]> {
+  return invoke<AssistantHistoryRow[]>("assistant_history");
+}
+/** Rust changed the assistant on its own (a held message was sent). */
+export function onAssistantChanged(handler: () => void): Promise<UnlistenFn> {
+  return listen("assistant-changed", () => handler());
+}
+export function assistantPeople(query: string): Promise<AssistantPickOption[]> {
+  return invoke<AssistantPickOption[]>("assistant_people", { query });
+}
+export function assistantPick(client: AssistantClient, id: number): Promise<AssistantView> {
+  return invoke<AssistantView>("assistant_pick", { client, id });
+}
+export function assistantUnpick(client: AssistantClient, token: string): Promise<AssistantView> {
+  return invoke<AssistantView>("assistant_unpick", { client, token });
+}
+/** The tray asks the window to show a page ("assistant"). */
+export function onOpenPage(handler: (page: string) => void): Promise<UnlistenFn> {
+  return listen<string>("open-page", (event) => handler(event.payload));
+}
+export function assistantCommands(language: string): Promise<AssistantCommand[]> {
+  return invoke<AssistantCommand[]>("assistant_commands", { language });
+}
+/** Runtime settings changed from the assistant chat. */
+export function onRuntimeSettings(handler: (settings: RuntimeSettings) => void): Promise<UnlistenFn> {
+  return listen<RuntimeSettings>("runtime-settings", (event) => handler(event.payload));
+}
+/** The automation gate changed (tray menu, assistant chat). */
+export function onRuntimeStatus(handler: (status: RuntimeStatus) => void): Promise<UnlistenFn> {
+  return listen<RuntimeStatus>("runtime-status", (event) => handler(event.payload));
 }
 export function assistantSaveTemplate(language: string): Promise<boolean> {
   return invoke<boolean>("assistant_save_template", { language });

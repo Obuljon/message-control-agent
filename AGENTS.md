@@ -40,6 +40,14 @@ specification is the source of truth; implement only the next incomplete phase.
   fields, group titles, task names and attachment text (as untrusted data)
   to an AI provider; it never sends chat history or IDs, and it creates
   tasks only after the final report and the owner's Create command.
+  Its `/` commands (ADR-0039) are parsed in Rust from one registry whose
+  risk level is never taken from the AI; they call the same functions as the
+  pages, their results are not sent to an AI provider, and key-like
+  messages are blocked before any AI call. `/send` sends only the owner's
+  own verbatim text to one existing chat after a preview, Confirm and a
+  10-second Cancel window, with the automation gate open and the shared
+  rate limits; every chat command is logged (IDs only, no texts) for 30
+  days.
 - Do not expose keys or session credentials in logs, UI state, diagnostics,
   commits or CI artifacts.
 - Run relevant format, lint, test and build checks and record exact results in

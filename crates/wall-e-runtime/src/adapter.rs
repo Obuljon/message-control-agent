@@ -19,14 +19,8 @@ impl AdapterCapabilities {
     }
 }
 
-pub const SUPPORTED_PLATFORMS: [Platform; 6] = [
-    Platform::Telegram,
-    Platform::Whatsapp,
-    Platform::Instagram,
-    Platform::Viber,
-    Platform::Max,
-    Platform::Mock,
-];
+pub const SUPPORTED_PLATFORMS: [Platform; 4] =
+    [Platform::Telegram, Platform::Viber, Platform::Max, Platform::Mock];
 
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub enum AdapterError {

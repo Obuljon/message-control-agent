@@ -4,20 +4,30 @@
 //! tasks only on the owner's Create command. The conversation and drafts
 //! live in memory only.
 
+mod audit;
+pub(crate) use audit::HistoryRow;
+pub(crate) mod commands;
+mod control;
 pub(crate) mod draft;
 mod files;
+mod guide;
+pub(crate) mod memory;
+pub(crate) mod outgoing;
+pub(crate) mod people;
 mod plan;
+mod when;
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Manager};
-use time::OffsetDateTime;
+use time::{OffsetDateTime, PrimitiveDateTime};
 use wall_e_adapter_telegram::TelegramNotifyTarget;
 use wall_e_core::models::ChatKind;
 use wall_e_core::{
-    AccountId, RemoteId, ScheduledTask, ScheduledTaskState, TaskAction, UtcTimestamp,
+    AccountId, RemoteId, ScheduledTask, ScheduledTaskState, TaskAction, TaskRepository,
+    UtcTimestamp,
 };
 
 use crate::AppRuntime;
@@ -113,7 +123,35 @@ pub(crate) struct AssistantView {
     telegram_ready: bool,
     busy: bool,
     zone: LocalZone,
+    /// A command waiting for the owner's Yes or No (ADR-0039 point 3).
+    confirm: Option<ConfirmView>,
+    /// A confirmed language or theme change for the window to apply once.
+    client_action: Option<control::ClientAction>,
+    /// Chats picked with `@` in this conversation.
+    picks: Vec<people::Pick>,
+    /// A confirmed `/send` while it is held, being sent or failed.
+    outgoing: Option<outgoing::OutgoingView>,
 }
+
+/// An inline confirmation, valid only for the command it was shown for and
+/// only for [`CONFIRM_TTL_MS`].
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct ConfirmView {
+    id: String,
+    command: &'static str,
+    /// From the registry or the change itself, never from the AI.
+    risk: commands::Risk,
+    text: String,
+}
+
+struct Confirm {
+    view: ConfirmView,
+    created_ms: i64,
+    /// Exactly what Yes applies.
+    action: control::Pending,
+}
+
+const CONFIRM_TTL_MS: i64 = 10 * 60 * 1_000;
 
 /// What the window tells Rust about the owner on every call.
 #[derive(Debug, Clone, Deserialize)]
@@ -133,6 +171,17 @@ struct Session {
     attachment: Option<String>,
     zone: LocalZone,
     language: String,
+    confirm: Option<Confirm>,
+    client_action: Option<control::ClientAction>,
+    /// The AI's last note proposal, until Rust turns it into a confirmation.
+    note_proposal: Option<plan::NoteProposal>,
+    /// The AI's last message to send now, until Rust shows its confirmation.
+    send_proposal: Option<plan::SendProposal>,
+    /// What the last `@` search offered; a pick must be one of them.
+    offered_picks: Vec<people::PickOption>,
+    picks: Vec<people::Pick>,
+    /// The last confirmed `/send`; kept when the conversation is cleared.
+    outgoing: Option<outgoing::Outgoing>,
 }
 
 impl Default for Session {
@@ -146,6 +195,13 @@ impl Default for Session {
             attachment: None,
             zone: LocalZone { name: "Asia/Tashkent".to_owned(), offset_minutes: 300 },
             language: "uz".to_owned(),
+            confirm: None,
+            client_action: None,
+            note_proposal: None,
+            send_proposal: None,
+            offered_picks: Vec::new(),
+            picks: Vec::new(),
+            outgoing: None,
         }
     }
 }
@@ -246,6 +302,15 @@ fn say(language: &str, key: &str) -> &'static str {
         }
         (_, "created") => {
             "Vazifalar yaratildi va yoqildi. Ularni \"Vazifalar\" sahifasida ko'rasiz."
+        }
+        ("ru", "secret") => {
+            "Похоже, в сообщении ключ или токен. Оно не отправлено и не сохранено. Ключи вводятся только в защищённой форме (страница «Модели AI» или «Аккаунты»)."
+        }
+        ("en", "secret") => {
+            "This message looks like it contains a key or token. It was not sent or kept. Keys are entered only in the protected form (AI Models or Accounts page)."
+        }
+        (_, "secret") => {
+            "Xabarda kalit yoki token borga o'xshaydi. U yuborilmadi va saqlanmadi. Kalitlar faqat himoyalangan formada kiritiladi (\"AI modellari\" yoki \"Akkauntlar\" sahifasi)."
         }
         ("ru", "file") => "Файл прочитан",
         ("en", "file") => "File read",
@@ -412,6 +477,20 @@ fn view(app: &AppHandle, assistant: &Assistant, session: &mut Session) -> Assist
         telegram_ready: account.is_some(),
         busy: assistant.busy.load(Ordering::SeqCst),
         zone: session.zone.clone(),
+        confirm: session
+            .confirm
+            .as_ref()
+            .filter(|confirm| crate::telegram_now_ms() - confirm.created_ms < CONFIRM_TTL_MS)
+            .map(|confirm| confirm.view.clone()),
+        client_action: session.client_action.take(),
+        picks: session.picks.clone(),
+        outgoing: session
+            .outgoing
+            .as_ref()
+            .filter(|outgoing| {
+                outgoing.is_active() || outgoing.state == outgoing::SendState::Failed
+            })
+            .map(outgoing::Outgoing::view),
     }
 }
 
@@ -578,7 +657,17 @@ fn everyone_refs(members: &[(Candidate, bool)]) -> Vec<NameRef> {
 
 /// Searches every pending name of the drafts. Errors become "not found"
 /// so one failing search never blocks the others.
-async fn resolve_pending(app: &AppHandle, mut drafts: Vec<Draft>) -> Vec<Draft> {
+/// A search result as a resolution, with the last choice for that name first.
+fn resolve_found(known: &people::Known, query: &str, mut found: Vec<Candidate>) -> RefState {
+    memory::prefer(&mut found, known.last(query));
+    draft::resolution(found)
+}
+
+async fn resolve_pending(
+    app: &AppHandle,
+    mut drafts: Vec<Draft>,
+    known: &people::Known,
+) -> Vec<Draft> {
     let Some(account) = ready_account(app) else { return drafts };
     for draft in &mut drafts {
         if !draft.has_pending() {
@@ -594,9 +683,14 @@ async fn resolve_pending(app: &AppHandle, mut drafts: Vec<Draft>) -> Vec<Draft> 
             if let Some(group) =
                 draft.group.as_mut().filter(|group| group.state == RefState::Pending)
             {
-                group.state = draft::resolution(
-                    find_groups(app, &account, Some(&group.query)).await.unwrap_or_default(),
-                );
+                group.state = match known.group(&group.query) {
+                    Some((id, name)) => RefState::Resolved { id, name },
+                    None => resolve_found(
+                        known,
+                        &group.query,
+                        find_groups(app, &account, Some(&group.query)).await.unwrap_or_default(),
+                    ),
+                };
             }
             let Some(group_id) = draft.group.as_ref().and_then(NameRef::resolved).map(|(id, _)| id)
             else {
@@ -613,20 +707,32 @@ async fn resolve_pending(app: &AppHandle, mut drafts: Vec<Draft>) -> Vec<Draft> 
                 with_roles.into_iter().map(|(member, _)| member).collect();
             for person in draft.people.iter_mut().filter(|person| person.state == RefState::Pending)
             {
+                if let Some((id, name)) = known
+                    .person(&person.query)
+                    .filter(|(id, _)| members.iter().any(|member| member.id == *id))
+                {
+                    person.state = RefState::Resolved { id, name };
+                    continue;
+                }
                 let query = person.query.trim_start_matches('@').to_owned();
                 let found: Vec<Candidate> = members
                     .iter()
                     .filter(|member| draft::name_matches(&query, &member.name))
                     .cloned()
                     .collect();
-                person.state = draft::resolution(found);
+                person.state = resolve_found(known, &person.query, found);
             }
         } else if draft.delivery.is_some() || draft.kind == Some(DraftKind::Conversation) {
             for person in draft.people.iter_mut().filter(|person| person.state == RefState::Pending)
             {
-                person.state = draft::resolution(
-                    find_people(app, &account, &person.query).await.unwrap_or_default(),
-                );
+                person.state = match known.person(&person.query) {
+                    Some((id, name)) => RefState::Resolved { id, name },
+                    None => resolve_found(
+                        known,
+                        &person.query,
+                        find_people(app, &account, &person.query).await.unwrap_or_default(),
+                    ),
+                };
             }
         }
     }
@@ -673,7 +779,8 @@ async fn resolve_session(app: &AppHandle, assistant: &Assistant) -> Result<(), S
     if !drafts.iter().any(Draft::has_pending) {
         return Ok(());
     }
-    let resolved = resolve_pending(app, drafts).await;
+    let known = people::known(app);
+    let resolved = resolve_pending(app, drafts, &known).await;
     merge_resolutions(&mut *assistant.lock()?, resolved);
     Ok(())
 }
@@ -724,6 +831,26 @@ async fn ai_step(
         let mut session = assistant.lock()?;
         let missing = evaluate(&mut session, account.as_ref());
         let local = now().to_offset(session.zone.offset());
+        let latest = session
+            .turns
+            .iter()
+            .rev()
+            .find(|(speaker, _)| *speaker == Speaker::Owner)
+            .map(|(_, text)| text.clone())
+            .unwrap_or_default();
+        let time_hint =
+            when::parse_when(&latest, PrimitiveDateTime::new(local.date(), local.time()))
+                .map(|reading| when::hint(&reading));
+        // Guide sections for the question (ADR-0043); the task-form rules
+        // only when the message may be about tasks.
+        let topics = guide::select(&latest);
+        let task_rules = !session.drafts.is_empty()
+            || time_hint.is_some()
+            || follow_up.is_some()
+            || session.attachment.is_some()
+            || topics.is_empty()
+            || topics.iter().any(|topic| topic.task);
+        let guide_text = guide::text_for(&session.language, &topics);
         let today = format!("{} {}", local.date(), local.weekday());
         let zone = format!(
             "{} (UTC{:+})",
@@ -741,6 +868,9 @@ async fn ai_step(
                 tasks: &tasks,
                 attachment: session.attachment.as_deref(),
                 follow_up,
+                time_hint,
+                guide: guide_text.as_deref(),
+                task_rules,
             }),
             session.language.clone(),
         )
@@ -811,6 +941,8 @@ async fn ai_step(
         PlanKind::Explain => EntryKind::Explain,
         _ => EntryKind::Text,
     };
+    session.note_proposal = plan.note.clone();
+    session.send_proposal = plan.send.clone();
     session.turns.push((Speaker::Assistant, plan.message.clone()));
     assistant.push(&mut session, EntryRole::Assistant, kind, plan.message, plan.suggestions);
     Ok(Some(plan.kind))
@@ -861,6 +993,858 @@ fn is_create_command(text: &str) -> bool {
     )
 }
 
+// ---- Chat commands (ADR-0039) ----
+//
+// Commands are handled in Rust before any AI call. Their messages and
+// results stay out of `turns`, so the AI does not see them.
+
+fn tr(language: &str, uz: &str, ru: &str, en: &str) -> String {
+    match language {
+        "ru" => ru,
+        "en" => en,
+        _ => uz,
+    }
+    .to_owned()
+}
+
+fn ms_text(ms: i64, zone: &LocalZone) -> String {
+    OffsetDateTime::from_unix_timestamp_nanos(i128::from(ms) * 1_000_000)
+        .map(|at| local_text(at, zone))
+        .unwrap_or_default()
+}
+
+fn local_date(ms: i64, zone: &LocalZone) -> Option<time::Date> {
+    OffsetDateTime::from_unix_timestamp_nanos(i128::from(ms) * 1_000_000)
+        .ok()
+        .map(|at| at.to_offset(zone.offset()).date())
+}
+
+/// Shows the owner's command and one answer written by Rust.
+fn command_reply(
+    app: &AppHandle,
+    assistant: &Assistant,
+    client: &ClientInfo,
+    shown: &str,
+    answer: impl FnOnce(&str) -> (EntryKind, String),
+) -> Result<AssistantView, String> {
+    let mut session = assistant.lock()?;
+    apply_client(&mut session, client);
+    assistant.push(&mut session, EntryRole::Owner, EntryKind::Text, shown.to_owned(), Vec::new());
+    let (kind, text) = answer(&session.language);
+    assistant.push(&mut session, EntryRole::Assistant, kind, text, Vec::new());
+    Ok(view(app, assistant, &mut session))
+}
+
+fn unknown_command_text(language: &str, near: &[String]) -> String {
+    let mut text =
+        tr(language, "Bunday buyruq yo'q.", "Такой команды нет.", "There is no such command.");
+    if !near.is_empty() {
+        text.push(' ');
+        text.push_str(&tr(language, "Balki: ", "Может быть: ", "Did you mean: "));
+        text.push_str(&near.join(", "));
+        text.push('?');
+    }
+    text.push(' ');
+    text.push_str(&tr(
+        language,
+        "Hammasini ko'rish uchun /help yozing.",
+        "Напишите /help, чтобы увидеть все.",
+        "Type /help to see them all.",
+    ));
+    text
+}
+
+fn page_only_text(language: &str, name: &str) -> String {
+    if commands::find(name).is_some_and(|spec| spec.risk == commands::Risk::Secret) {
+        return tr(
+            language,
+            "Akkauntga kirish va kalitlar faqat himoyalangan formada: \"Akkauntlar\" sahifasini oching. Kod, parol va kalitlarni chatga yozmang.",
+            "Вход в аккаунт и ключи — только в защищённой форме: откройте страницу «Аккаунты». Не пишите коды, пароли и ключи в чат.",
+            "Signing in and keys use the protected form only: open the Accounts page. Do not type codes, passwords or keys in the chat.",
+        );
+    }
+    tr(
+        language,
+        "Bu buyruq chatda keyingi bosqichda ishlaydi. Hozircha chapdagi menyudan tegishli sahifani oching.",
+        "Эта команда заработает в чате на следующем этапе. Пока откройте нужную страницу в меню слева.",
+        "This command will work from the chat in a later step. For now open its page from the menu on the left.",
+    )
+}
+
+fn form_prompt_text(language: &str, name: &str) -> String {
+    if name == "mission" {
+        return tr(
+            language,
+            "Kim bilan va nima haqida gaplashish kerak? Masalan: /suhbat Aziz bilan sayt dizayni qachon tayyor bo'lishini aniqla",
+            "С кем и о чём поговорить? Например: /беседа узнай у Азиза, когда будет готов дизайн сайта",
+            "Who should I talk to, and about what? For example: /mission ask Aziz when the website design will be ready",
+        );
+    }
+    tr(
+        language,
+        "Vazifani yozing: kimga, nima va qachon. Masalan: /vazifa har kuni 9:00 da savdo guruhiga hisobot yuborishni eslat",
+        "Опишите задачу: кому, что и когда. Например: /задача каждый день в 9:00 напоминай группе продаж прислать отчёт",
+        "Describe the task: who, what and when. For example: /task every day at 9:00 remind the sales group to send their report",
+    )
+}
+
+/// `/help <topic or question>`: the matching guide sections, shown as they
+/// are, without AI (ADR-0043).
+fn help_topic_text(language: &str, query: &str) -> String {
+    let topics = guide::select(query);
+    if let Some(text) = guide::text_for(language, &topics) {
+        return text;
+    }
+    let mut text = tr(
+        language,
+        "Bu bo'yicha qo'llanma topilmadi. Mavzular:",
+        "По этому запросу в руководстве ничего нет. Темы:",
+        "The guide has nothing on that. Topics:",
+    );
+    for (id, title) in guide::titles(language) {
+        text.push_str("\n/help ");
+        text.push_str(id);
+        text.push_str(" — ");
+        text.push_str(title);
+    }
+    text
+}
+
+fn help_text(language: &str) -> String {
+    let mut text = tr(
+        language,
+        "Buyruqlar (xabar boshida yoziladi):",
+        "Команды (пишутся в начале сообщения):",
+        "Commands (type them at the start of a message):",
+    );
+    for info in commands::list(language) {
+        text.push_str("\n/");
+        text.push_str(info.name);
+        if let Some(alias) = info.alias {
+            text.push_str(" (/");
+            text.push_str(alias);
+            text.push(')');
+        }
+        text.push_str(" — ");
+        text.push_str(info.description);
+        if info.readiness == commands::Readiness::Page {
+            text.push_str(&tr(language, " · sahifada", " · на странице", " · on its page"));
+        }
+    }
+    text.push_str("\n\n");
+    text.push_str(&tr(
+        language,
+        "Qo'llanma: /yordam <mavzu yoki savol>, masalan /yordam telegram.",
+        "Руководство: /помощь <тема или вопрос>, например /помощь telegram.",
+        "Guide: /help <topic or question>, for example /help telegram.",
+    ));
+    text.push('\n');
+    text.push_str(&tr(
+        language,
+        "Buyruqsiz ham oddiy so'z bilan yozishingiz mumkin.",
+        "Можно писать и без команды, своими словами.",
+        "You can also write without a command, in your own words.",
+    ));
+    text
+}
+
+fn automation_text(language: &str, status: &wall_e_core::RuntimeStatus) -> String {
+    if status.emergency_stop {
+        tr(language, "favqulodda to'xtatilgan", "аварийная остановка", "emergency stop")
+    } else if status.automation_paused {
+        tr(language, "pauzada", "на паузе", "paused")
+    } else {
+        tr(language, "ishlayapti", "работает", "running")
+    }
+}
+
+fn runtime_status(app: &AppHandle) -> wall_e_core::RuntimeStatus {
+    crate::get_runtime_status(app.state::<Mutex<AppRuntime>>())
+}
+
+async fn status_text(app: &AppHandle, language: &str, zone: &LocalZone) -> String {
+    let status = runtime_status(app);
+    let mut lines = vec![format!(
+        "{}: {}",
+        tr(language, "Avtomatlashtirish", "Автоматизация", "Automation"),
+        automation_text(language, &status)
+    )];
+    let now_ms = crate::telegram_now_ms();
+    let connections: Vec<String> = crate::ai_runtime(&app.state::<Mutex<AppRuntime>>())
+        .ok()
+        .and_then(|ai| {
+            let runtime = ai.lock().ok()?;
+            let usage = runtime.pool_usage();
+            Some(
+                runtime
+                    .store
+                    .connections
+                    .iter()
+                    .filter(|connection| connection.enabled)
+                    .map(|connection| {
+                        let load = usage.iter().find(|item| item.id == connection.id);
+                        let mut line = format!(
+                            "  • {}: {}/{}",
+                            connection.label,
+                            load.map_or(0, |item| item.busy),
+                            connection.max_concurrent
+                        );
+                        if let Some(item) = load {
+                            if item.cooldown_until_owner {
+                                line.push_str(&tr(
+                                    language,
+                                    " · to'xtatilgan",
+                                    " · остановлено",
+                                    " · stopped",
+                                ));
+                            } else if let Some(until) =
+                                item.cooldown_until_ms.filter(|until| *until > now_ms)
+                            {
+                                line.push_str(&format!(
+                                    " · {} {}",
+                                    tr(language, "kutish", "пауза до", "cooling down until"),
+                                    ms_text(until, zone)
+                                ));
+                            }
+                        }
+                        line
+                    })
+                    .collect(),
+            )
+        })
+        .unwrap_or_default();
+    lines.push(format!(
+        "{}: {}",
+        tr(
+            language,
+            "AI ulanishlari (band/sig'im)",
+            "Подключения AI (занято/ёмкость)",
+            "AI connections (busy/capacity)"
+        ),
+        if connections.is_empty() { tr(language, "yo'q", "нет", "none") } else { String::new() }
+    ));
+    lines.extend(connections);
+    if let Ok(repository) = crate::task_repository(&app.state::<Mutex<AppRuntime>>())
+        && let Ok(tasks) = repository.list_tasks().await
+    {
+        let enabled = tasks.iter().filter(|task| task.state == ScheduledTaskState::Enabled).count();
+        lines.push(format!(
+            "{}: {enabled} / {}",
+            tr(language, "Yoqilgan vazifalar", "Включённые задачи", "Enabled tasks"),
+            tasks.len()
+        ));
+    }
+    match crate::telegram_check_ins::list(app).await {
+        Ok(rounds) => {
+            let open: Vec<_> = rounds
+                .iter()
+                .filter(|round| round.status == crate::telegram_check_ins::RoundStatus::Open)
+                .collect();
+            lines.push(format!(
+                "{}: {}",
+                tr(language, "Ochiq tekshiruvlar", "Открытые проверки", "Open check-ins"),
+                open.len()
+            ));
+            let today = local_date(now_ms, zone);
+            let silent: Vec<String> = open
+                .iter()
+                .filter(|round| local_date(round.started_ms, zone) == today)
+                .flat_map(|round| {
+                    round
+                        .recipients
+                        .iter()
+                        .filter(|person| person.answered_ms.is_none() && person.error.is_none())
+                        .map(move |person| format!("{} ({})", person.name, round.task_name))
+                })
+                .take(30)
+                .collect();
+            if !silent.is_empty() {
+                lines.push(format!(
+                    "{}: {}",
+                    tr(
+                        language,
+                        "Bugun javob bermaganlar",
+                        "Сегодня не ответили",
+                        "Not answered today"
+                    ),
+                    silent.join(", ")
+                ));
+            }
+        }
+        Err(_) => lines.push(tr(
+            language,
+            "Tekshiruvlar hozir mavjud emas.",
+            "Проверки сейчас недоступны.",
+            "Check-ins are not available right now.",
+        )),
+    }
+    if let Ok(missions) = crate::telegram_missions::list(app).await {
+        use crate::telegram_missions::MissionStatus;
+        let active =
+            missions.iter().filter(|mission| mission.status == MissionStatus::Active).count();
+        let paused =
+            missions.iter().filter(|mission| mission.status == MissionStatus::Paused).count();
+        lines.push(format!(
+            "{}: {active} · {}: {paused}",
+            tr(language, "Faol suhbatlar", "Активные беседы", "Active conversations"),
+            tr(language, "javob kutayotgan", "ждут вас", "waiting for you")
+        ));
+    }
+    lines.join("\n")
+}
+
+fn task_state_text(language: &str, state: ScheduledTaskState) -> String {
+    match state {
+        ScheduledTaskState::Enabled => tr(language, "yoqilgan", "включена", "enabled"),
+        ScheduledTaskState::Disabled => tr(language, "o'chirilgan", "выключена", "disabled"),
+        ScheduledTaskState::Cancelled => tr(language, "bekor qilingan", "отменена", "cancelled"),
+    }
+}
+
+async fn tasks_text(app: &AppHandle, language: &str, zone: &LocalZone) -> String {
+    let tasks = match crate::task_repository(&app.state::<Mutex<AppRuntime>>()) {
+        Ok(repository) => repository.list_tasks().await.map_err(|_| ()),
+        Err(_) => Err(()),
+    };
+    let Ok(mut tasks) = tasks else {
+        return tr(
+            language,
+            "Vazifalar ombori hozir tayyor emas.",
+            "Хранилище задач сейчас не готово.",
+            "Task storage is not ready right now.",
+        );
+    };
+    if tasks.is_empty() {
+        return tr(
+            language,
+            "Hali vazifa yo'q. Yaratish uchun /vazifa yozing.",
+            "Задач пока нет. Чтобы создать, напишите /задача.",
+            "There are no tasks yet. Type /task to create one.",
+        );
+    }
+    control::sort_tasks(&mut tasks);
+    let mut text = format!("{} ({}):", tr(language, "Vazifalar", "Задачи", "Tasks"), tasks.len());
+    for (number, task) in tasks.iter().take(30).enumerate() {
+        text.push_str(&format!(
+            "\n{}. {} — {}",
+            number + 1,
+            task.name,
+            task_state_text(language, task.state)
+        ));
+        let next = task.next_due_at.as_ref().and_then(|at| {
+            OffsetDateTime::parse(at.as_str(), &time::format_description::well_known::Rfc3339).ok()
+        });
+        if let (ScheduledTaskState::Enabled, Some(next)) = (task.state, next) {
+            text.push_str(&format!(
+                " · {} {}",
+                tr(language, "keyingisi", "следующий", "next"),
+                local_text(next, zone)
+            ));
+        }
+    }
+    if tasks.len() > 30 {
+        text.push_str(&format!("\n… +{}", tasks.len() - 30));
+    }
+    text.push_str("\n\n");
+    text.push_str(&tr(
+        language,
+        "Raqam yoki nom bilan: /vazifalar yoq | o'chir | ishga | yo'qot <raqam>. Tahrirlash \"Vazifalar\" sahifasida.",
+        "По номеру или имени: /задачи вкл | выкл | запустить | удалить <номер>. Изменять — на странице «Задачи».",
+        "By number or name: /tasks on | off | run | delete <number>. Edit on the Tasks page.",
+    ));
+    text
+}
+
+fn mission_status_text(language: &str, status: crate::telegram_missions::MissionStatus) -> String {
+    use crate::telegram_missions::MissionStatus as S;
+    match status {
+        S::Active => tr(language, "faol", "активна", "active"),
+        S::Paused => tr(language, "sizni kutyapti", "ждёт вас", "waiting for you"),
+        S::Done => tr(language, "bajarildi", "выполнена", "done"),
+        S::Expired => tr(language, "muddati tugadi", "истекла", "expired"),
+        S::LimitReached => tr(language, "limitga yetdi", "лимит исчерпан", "limit reached"),
+        S::Stopped => tr(language, "to'xtatildi", "остановлена", "stopped"),
+        S::Failed => tr(language, "xato", "ошибка", "failed"),
+    }
+}
+
+async fn report_text(app: &AppHandle, language: &str, zone: &LocalZone) -> String {
+    use crate::telegram_check_ins::RoundStatus;
+    let mut text = String::new();
+    if let Ok(mut rounds) = crate::telegram_check_ins::list(app).await {
+        rounds.sort_by_key(|round| std::cmp::Reverse(round.started_ms));
+        text.push_str(&tr(language, "Tekshiruvlar:", "Проверки:", "Check-ins:"));
+        if rounds.is_empty() {
+            text.push_str(&format!(" {}", tr(language, "yo'q", "нет", "none")));
+        }
+        for round in rounds.iter().take(10) {
+            let total = round.recipients.len();
+            let answered =
+                round.recipients.iter().filter(|person| person.answered_ms.is_some()).count();
+            let status = match round.status {
+                RoundStatus::Open => tr(language, "ochiq", "открыта", "open"),
+                RoundStatus::Closed => tr(language, "yopilgan", "закрыта", "closed"),
+                RoundStatus::Failed => tr(language, "xato", "ошибка", "failed"),
+            };
+            text.push_str(&format!(
+                "\n• {} — {} — {answered}/{total} {} — {status}",
+                round.task_name,
+                ms_text(round.started_ms, zone),
+                tr(language, "javob", "ответили", "answered")
+            ));
+        }
+    }
+    if let Ok(mut missions) = crate::telegram_missions::list(app).await {
+        missions.sort_by_key(|mission| std::cmp::Reverse(mission.started_ms));
+        if !text.is_empty() {
+            text.push_str("\n\n");
+        }
+        text.push_str(&tr(language, "Suhbatlar:", "Беседы:", "Conversations:"));
+        if missions.is_empty() {
+            text.push_str(&format!(" {}", tr(language, "yo'q", "нет", "none")));
+        }
+        for mission in missions.iter().take(10) {
+            text.push_str(&format!(
+                "\n• {} — {} — {}/{} {}",
+                mission.chat_title,
+                mission_status_text(language, mission.status),
+                mission.messages_sent,
+                mission.max_messages,
+                tr(language, "xabar", "сообщ.", "messages")
+            ));
+        }
+    }
+    if text.is_empty() {
+        return tr(
+            language,
+            "Natijalar hozir mavjud emas.",
+            "Результаты сейчас недоступны.",
+            "Results are not available right now.",
+        );
+    }
+    text.push_str("\n\n");
+    text.push_str(&tr(
+        language,
+        "Batafsil: \"Vazifalar\" sahifasidagi natijalar bo'limi.",
+        "Подробно: раздел результатов на странице «Задачи».",
+        "Details: the results tab on the Tasks page.",
+    ));
+    text
+}
+
+/// Runs a command of readiness `Now`. `/pause` and `/stop` act at once,
+/// without the AI pool and even while the assistant is busy: both only make
+/// WALL-E send less. `/resume` asks first.
+async fn run_command(
+    app: &AppHandle,
+    assistant: &Assistant,
+    client: &ClientInfo,
+    name: &'static str,
+    rest: &str,
+    shown: &str,
+) -> Result<AssistantView, String> {
+    let (language, zone) = {
+        let mut session = assistant.lock()?;
+        apply_client(&mut session, client);
+        assistant.push(
+            &mut session,
+            EntryRole::Owner,
+            EntryKind::Text,
+            shown.to_owned(),
+            Vec::new(),
+        );
+        (session.language.clone(), session.zone.clone())
+    };
+    let state = || app.state::<Mutex<AppRuntime>>();
+    let (kind, text) = match name {
+        "help" if rest.trim().is_empty() => (EntryKind::Text, help_text(&language)),
+        "help" => (EntryKind::Explain, help_topic_text(&language, rest)),
+        "status" => (EntryKind::Text, status_text(app, &language, &zone).await),
+        "tasks" if commands::parse_tasks(rest) == commands::TasksOp::List => {
+            (EntryKind::Text, tasks_text(app, &language, &zone).await)
+        }
+        "report" => (EntryKind::Text, report_text(app, &language, &zone).await),
+        "pause" => match crate::pause_automation(app.clone(), state()) {
+            Ok(_) => (
+                EntryKind::Text,
+                tr(
+                    &language,
+                    "Avtomatlashtirish pauzaga qo'yildi. Davom ettirish: /davom",
+                    "Автоматизация приостановлена. Продолжить: /продолжить",
+                    "Automation is paused. To continue: /resume",
+                ),
+            ),
+            Err(error) => (EntryKind::Error, error),
+        },
+        "stop" => match crate::emergency_stop(app.clone(), state()) {
+            Ok(_) => (
+                EntryKind::Text,
+                tr(
+                    &language,
+                    "Favqulodda to'xtatish yoqildi: hech narsa yuborilmaydi. Uni \"Avtomatlashtirish\" sahifasida o'chirasiz.",
+                    "Аварийная остановка включена: ничего не отправляется. Снять её можно на странице «Автоматизация».",
+                    "Emergency stop is on: nothing is sent. Clear it on the Automation page.",
+                ),
+            ),
+            Err(error) => (EntryKind::Error, error),
+        },
+        "resume" => {
+            let status = runtime_status(app);
+            if status.emergency_stop {
+                (
+                    EntryKind::Error,
+                    tr(
+                        &language,
+                        "Favqulodda to'xtatish yoqilgan. Avval uni \"Avtomatlashtirish\" sahifasida o'chiring.",
+                        "Включена аварийная остановка. Сначала снимите её на странице «Автоматизация».",
+                        "Emergency stop is on. Clear it on the Automation page first.",
+                    ),
+                )
+            } else if !status.automation_paused {
+                (
+                    EntryKind::Text,
+                    tr(
+                        &language,
+                        "Avtomatlashtirish allaqachon ishlayapti.",
+                        "Автоматизация уже работает.",
+                        "Automation is already running.",
+                    ),
+                )
+            } else {
+                let text = tr(
+                    &language,
+                    "Avtomatlashtirish davom ettirilsinmi? Pauzada → ishlayapti. Vazifalar va avto-javoblar yana xabar yubora boshlaydi.",
+                    "Возобновить автоматизацию? На паузе → работает. Задачи и автоответы снова начнут отправлять сообщения.",
+                    "Resume automation? Paused → running. Tasks and auto-replies will send messages again.",
+                );
+                return ask(
+                    app,
+                    assistant,
+                    "resume",
+                    control::resume_risk(),
+                    text,
+                    control::Pending::Resume,
+                );
+            }
+        }
+        "note" | "answers" | "ai" | "settings" | "alias" | "send" | "auto" | "tasks" => {
+            match control::run(app, name, rest, &language).await {
+                control::Outcome::Reply { kind, text, suggestions } => {
+                    audit::record(
+                        app,
+                        name,
+                        commands::Risk::Read,
+                        &Default::default(),
+                        ended(kind),
+                    )
+                    .await;
+                    let mut session = assistant.lock()?;
+                    assistant.push(&mut session, EntryRole::Assistant, kind, text, suggestions);
+                    return Ok(view(app, assistant, &mut session));
+                }
+                control::Outcome::Ask { risk, text, action } => {
+                    return ask(app, assistant, name, risk, text, action);
+                }
+            }
+        }
+        _ => return Err("this command is not available".to_owned()),
+    };
+    // Pause and stop keep their own risk; the rest here only read.
+    let risk = match name {
+        "pause" | "stop" => commands::find(name).map_or(commands::Risk::Local, |spec| spec.risk),
+        _ => commands::Risk::Read,
+    };
+    audit::record(app, name, risk, &Default::default(), ended(kind)).await;
+    let mut session = assistant.lock()?;
+    assistant.push(&mut session, EntryRole::Assistant, kind, text, Vec::new());
+    Ok(view(app, assistant, &mut session))
+}
+
+fn ended(kind: EntryKind) -> audit::Ended {
+    if kind == EntryKind::Error { audit::Ended::Failed } else { audit::Ended::Done }
+}
+
+/// Destructive confirmations accept Yes only after this delay (ADR-0039).
+const DESTRUCTIVE_DELAY_MS: i64 = 3_000;
+
+/// The owner's Yes or No for the pending confirmation.
+pub(crate) async fn confirm(
+    app: &AppHandle,
+    client: ClientInfo,
+    id: String,
+    accept: bool,
+) -> Result<AssistantView, String> {
+    let assistant = app.state::<Assistant>();
+    // Expired or declined: (command, risk, target, how it ended).
+    let mut closed = None;
+    let accepted = {
+        let mut session = assistant.lock()?;
+        apply_client(&mut session, &client);
+        let pending =
+            session.confirm.take().ok_or_else(|| "there is nothing to confirm".to_owned())?;
+        if pending.view.id != id {
+            session.confirm = Some(pending);
+            return Err("this confirmation is no longer current".to_owned());
+        }
+        let language = session.language.clone();
+        let age = crate::telegram_now_ms() - pending.created_ms;
+        if accept
+            && age < CONFIRM_TTL_MS
+            && pending.view.risk == commands::Risk::Destructive
+            && age < DESTRUCTIVE_DELAY_MS
+        {
+            session.confirm = Some(pending);
+            return Err("wait 3 seconds before confirming a deletion".to_owned());
+        }
+        if age >= CONFIRM_TTL_MS || !accept {
+            let (text, kind, ended) = if age >= CONFIRM_TTL_MS {
+                (
+                    tr(
+                        &language,
+                        "Tasdiqlash muddati (10 daqiqa) tugadi. Buyruqni qayta yozing.",
+                        "Время подтверждения (10 минут) истекло. Напишите команду ещё раз.",
+                        "The confirmation expired (10 minutes). Type the command again.",
+                    ),
+                    EntryKind::Error,
+                    audit::Ended::Expired,
+                )
+            } else {
+                (
+                    tr(&language, "Bekor qilindi.", "Отменено.", "Cancelled."),
+                    EntryKind::Text,
+                    audit::Ended::Cancelled,
+                )
+            };
+            assistant.push(&mut session, EntryRole::Notice, kind, text, Vec::new());
+            closed =
+                Some((pending.view.command, pending.view.risk, pending.action.target(), ended));
+            None
+        } else {
+            Some((pending.view.command, pending.view.risk, pending.action, language))
+        }
+    };
+    let Some((command, risk, action, language)) = accepted else {
+        if let Some((command, risk, target, ended)) = closed {
+            audit::record(app, command, risk, &target, ended).await;
+        }
+        let mut session = assistant.lock()?;
+        return Ok(view(app, &assistant, &mut session));
+    };
+    if let control::Pending::Send(draft) = action {
+        return hold_send(app, &assistant, draft, &language).await;
+    }
+    let target = action.target();
+    let applied = control::apply(app, action, &language).await;
+    audit::record(app, command, risk, &target, ended(applied.kind)).await;
+    let mut session = assistant.lock()?;
+    assistant.push(&mut session, EntryRole::Assistant, applied.kind, applied.text, Vec::new());
+    session.client_action = applied.client;
+    Ok(view(app, &assistant, &mut session))
+}
+
+// ---- /send: hold, cancel, retry ----
+
+async fn hold_send(
+    app: &AppHandle,
+    assistant: &Assistant,
+    draft: outgoing::SendDraft,
+    language: &str,
+) -> Result<AssistantView, String> {
+    let key = outgoing::new_key()?;
+    {
+        let mut session = assistant.lock()?;
+        if session.outgoing.as_ref().is_some_and(outgoing::Outgoing::is_active) {
+            let text = tr(
+                language,
+                "Oldingi xabar hali yuborilmoqda. U tugagach qayta yozing.",
+                "Предыдущее сообщение ещё отправляется. Повторите после него.",
+                "The previous message is still being sent. Try again after it.",
+            );
+            assistant.push(&mut session, EntryRole::Notice, EntryKind::Error, text, Vec::new());
+            return Ok(view(app, assistant, &mut session));
+        }
+        let text = format!(
+            "{} {}.",
+            tr(
+                language,
+                "10 soniyadan keyin yuboriladi:",
+                "Будет отправлено через 10 секунд:",
+                "Sending in 10 seconds to",
+            ),
+            draft.title
+        );
+        session.outgoing =
+            Some(outgoing::Outgoing::new(key.clone(), draft, crate::telegram_now_ms()));
+        assistant.push(&mut session, EntryRole::Assistant, EntryKind::Text, text, Vec::new());
+    }
+    let timer_app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let wait = u64::try_from(outgoing::HOLD_MS).unwrap_or(10_000) + 50;
+        tokio::time::sleep(std::time::Duration::from_millis(wait)).await;
+        let _ = fire_send(&timer_app, &key, false).await;
+    });
+    let mut session = assistant.lock()?;
+    Ok(view(app, assistant, &mut session))
+}
+
+/// Sends the held message once its hold is over (or a failed one again).
+async fn fire_send(app: &AppHandle, key: &str, retry: bool) -> Result<(), String> {
+    let assistant = app.state::<Assistant>();
+    let (draft, language) = {
+        let mut session = assistant.lock()?;
+        let language = session.language.clone();
+        let Some(held) = session.outgoing.as_mut() else { return Ok(()) };
+        let draft =
+            if retry { held.retry(key) } else { held.take_due(key, crate::telegram_now_ms()) };
+        (draft, language)
+    };
+    let Some(draft) = draft else { return Ok(()) };
+    outgoing::notify_window(app);
+    let result = outgoing::deliver(app, &draft).await;
+    let ended = if result.is_ok() { audit::Ended::Done } else { audit::Ended::Failed };
+    {
+        let mut session = assistant.lock()?;
+        let text = match &result {
+            Ok(()) => format!(
+                "{} {}.",
+                tr(
+                    &language,
+                    "Yuborildi — Telegram xabarni qabul qildi:",
+                    "Отправлено — Telegram принял сообщение:",
+                    "Sent — Telegram accepted the message for",
+                ),
+                draft.title
+            ),
+            Err(reason) => format!(
+                "{} {}: {reason}",
+                tr(&language, "Yuborilmadi", "Не отправлено", "Not sent to"),
+                draft.title
+            ),
+        };
+        let kind = if result.is_ok() { EntryKind::Created } else { EntryKind::Error };
+        if let Some(held) = session.outgoing.as_mut() {
+            held.finish(key, result);
+        }
+        assistant.push(&mut session, EntryRole::Assistant, kind, text, Vec::new());
+    }
+    let target = audit::Target::chat(&draft.account, &draft.chat);
+    audit::record(app, "send", commands::Risk::People, &target, ended).await;
+    outgoing::notify_window(app);
+    Ok(())
+}
+
+pub(crate) async fn cancel_send(
+    app: &AppHandle,
+    client: ClientInfo,
+    key: String,
+) -> Result<AssistantView, String> {
+    let assistant = app.state::<Assistant>();
+    let target = {
+        let mut session = assistant.lock()?;
+        apply_client(&mut session, &client);
+        let language = session.language.clone();
+        let held =
+            session.outgoing.as_mut().ok_or_else(|| "there is no message to cancel".to_owned())?;
+        let target = audit::Target::chat(&held.draft.account, &held.draft.chat);
+        let changed = held.cancel(&key).map_err(ToOwned::to_owned)?;
+        if changed {
+            let text = tr(
+                &language,
+                "Bekor qilindi, xabar yuborilmadi.",
+                "Отменено, сообщение не отправлено.",
+                "Cancelled; the message was not sent.",
+            );
+            assistant.push(&mut session, EntryRole::Notice, EntryKind::Text, text, Vec::new());
+        }
+        changed.then_some(target)
+    };
+    if let Some(target) = target {
+        audit::record(app, "send", commands::Risk::People, &target, audit::Ended::Cancelled).await;
+    }
+    let mut session = assistant.lock()?;
+    Ok(view(app, &assistant, &mut session))
+}
+
+pub(crate) async fn retry_send(
+    app: &AppHandle,
+    client: ClientInfo,
+    key: String,
+) -> Result<AssistantView, String> {
+    let assistant = app.state::<Assistant>();
+    {
+        let mut session = assistant.lock()?;
+        apply_client(&mut session, &client);
+    }
+    fire_send(app, &key, true).await?;
+    let mut session = assistant.lock()?;
+    Ok(view(app, &assistant, &mut session))
+}
+
+pub(crate) async fn history(app: &AppHandle) -> Result<Vec<audit::HistoryRow>, String> {
+    audit::list(app).await
+}
+
+/// Turns the AI's note proposal into a before → after card for [Save].
+async fn propose_note(app: &AppHandle, assistant: &Assistant) -> Result<(), String> {
+    let (proposal, language) = {
+        let mut session = assistant.lock()?;
+        (session.note_proposal.take(), session.language.clone())
+    };
+    let Some(proposal) = proposal else { return Ok(()) };
+    match control::propose_note(app, proposal, &language).await {
+        control::Outcome::Reply { kind, text, suggestions } => {
+            let mut session = assistant.lock()?;
+            assistant.push(&mut session, EntryRole::Assistant, kind, text, suggestions);
+        }
+        control::Outcome::Ask { risk, text, action } => {
+            ask(app, assistant, "note", risk, text, action)?;
+        }
+    }
+    Ok(())
+}
+
+/// Turns the AI's message to send now into the `/send` confirmation card.
+async fn propose_send(app: &AppHandle, assistant: &Assistant) -> Result<(), String> {
+    let (proposal, language) = {
+        let mut session = assistant.lock()?;
+        (session.send_proposal.take(), session.language.clone())
+    };
+    let Some(proposal) = proposal else { return Ok(()) };
+    match control::propose_send(app, proposal, &language).await {
+        control::Outcome::Reply { kind, text, suggestions } => {
+            let mut session = assistant.lock()?;
+            assistant.push(&mut session, EntryRole::Assistant, kind, text, suggestions);
+        }
+        control::Outcome::Ask { risk, text, action } => {
+            ask(app, assistant, "send", risk, text, action)?;
+        }
+    }
+    Ok(())
+}
+
+/// Shows an inline confirmation for exactly `action`.
+fn ask(
+    app: &AppHandle,
+    assistant: &Assistant,
+    command: &'static str,
+    risk: commands::Risk,
+    text: String,
+    action: control::Pending,
+) -> Result<AssistantView, String> {
+    let mut session = assistant.lock()?;
+    let id = format!("c{}", assistant.next_entry.fetch_add(1, Ordering::Relaxed));
+    session.confirm = Some(Confirm {
+        view: ConfirmView { id, command, risk, text },
+        created_ms: crate::telegram_now_ms(),
+        action,
+    });
+    Ok(view(app, assistant, &mut session))
+}
+
+pub(crate) fn command_list(language: &str) -> Vec<commands::CommandInfo> {
+    commands::list(language)
+}
+
 // ---- IPC operations ----
 
 pub(crate) async fn get_view(app: &AppHandle, client: ClientInfo) -> Result<AssistantView, String> {
@@ -883,6 +1867,42 @@ pub(crate) async fn send(
     if text.chars().count() > MAX_MESSAGE_CHARS {
         return Err(format!("a message can have at most {MAX_MESSAGE_CHARS} characters"));
     }
+    // Key-like text never reaches the AI or the transcript (ADR-0039).
+    if commands::looks_like_secret(&text) {
+        let mut session = assistant.lock()?;
+        apply_client(&mut session, &client);
+        let message = say(&session.language, "secret").to_owned();
+        assistant.push(&mut session, EntryRole::Notice, EntryKind::Error, message, Vec::new());
+        return Ok(view(app, &assistant, &mut session));
+    }
+    let shown = text.clone();
+    let text = match commands::parse(&shown) {
+        commands::Parsed::Plain => text,
+        commands::Parsed::Unknown { near } => {
+            return command_reply(app, &assistant, &client, &shown, |language| {
+                (EntryKind::Error, unknown_command_text(language, &near))
+            });
+        }
+        commands::Parsed::Known { spec, rest } => match spec.readiness {
+            commands::Readiness::Now => {
+                return run_command(app, &assistant, &client, spec.name, rest, &shown).await;
+            }
+            commands::Readiness::Page => {
+                return command_reply(app, &assistant, &client, &shown, |language| {
+                    (EntryKind::Text, page_only_text(language, spec.name))
+                });
+            }
+            commands::Readiness::Form if rest.is_empty() => {
+                return command_reply(app, &assistant, &client, &shown, |language| {
+                    (EntryKind::Question, form_prompt_text(language, spec.name))
+                });
+            }
+            commands::Readiness::Form if spec.name == "mission" => {
+                format!("A conversation task with one person (owner's command /mission): {rest}")
+            }
+            commands::Readiness::Form => rest.to_owned(),
+        },
+    };
     let has_report = {
         let mut session = assistant.lock()?;
         apply_client(&mut session, &client);
@@ -895,8 +1915,8 @@ pub(crate) async fn send(
     {
         {
             let mut session = assistant.lock()?;
-            session.turns.push((Speaker::Owner, text.clone()));
-            assistant.push(&mut session, EntryRole::Owner, EntryKind::Text, text, Vec::new());
+            session.turns.push((Speaker::Owner, text));
+            assistant.push(&mut session, EntryRole::Owner, EntryKind::Text, shown, Vec::new());
         }
         return create(app, client, report_id).await;
     }
@@ -904,9 +1924,20 @@ pub(crate) async fn send(
     let generation = assistant.generation.load(Ordering::SeqCst);
     {
         let mut session = assistant.lock()?;
-        session.turns.push((Speaker::Owner, text.clone()));
-        assistant.push(&mut session, EntryRole::Owner, EntryKind::Text, text, Vec::new());
+        let topics = guide::select(&text);
+        session.turns.push((Speaker::Owner, text));
+        assistant.push(&mut session, EntryRole::Owner, EntryKind::Text, shown, Vec::new());
         if !ai_available(app) {
+            // Without AI the guide still answers how-to questions (ADR-0043).
+            if let Some(text) = guide::text_for(&session.language, &topics) {
+                assistant.push(
+                    &mut session,
+                    EntryRole::Assistant,
+                    EntryKind::Explain,
+                    text,
+                    Vec::new(),
+                );
+            }
             let message = say(&session.language, "no_ai").to_owned();
             assistant.push(&mut session, EntryRole::Notice, EntryKind::Error, message, Vec::new());
             return Ok(view(app, &assistant, &mut session));
@@ -914,7 +1945,15 @@ pub(crate) async fn send(
     }
     let result = ai_step(app, &assistant, generation, None).await;
     match result {
-        Ok(kind) => settle(app, &assistant, generation, kind).await?,
+        Ok(kind) => {
+            settle(app, &assistant, generation, kind).await?;
+            if kind == Some(PlanKind::Note) {
+                propose_note(app, &assistant).await?;
+            }
+            if kind == Some(PlanKind::Send) {
+                propose_send(app, &assistant).await?;
+            }
+        }
         Err(error) => {
             let mut session = assistant.lock()?;
             assistant.push(&mut session, EntryRole::Notice, EntryKind::Error, error, Vec::new());
@@ -1049,8 +2088,19 @@ pub(crate) async fn choose(
             .iter_mut()
             .find(|draft| draft.id == draft_id)
             .ok_or_else(|| "the task draft was not found".to_owned())?;
+        let query = if slot == "group" {
+            draft.group.as_ref().map(|group| group.query.clone())
+        } else {
+            slot.parse::<usize>().ok().and_then(|at| draft.people.get(at)).map(|p| p.query.clone())
+        };
+        let chosen = candidate.id;
         draft::choose(draft, &slot, candidate)?;
         session.report = None;
+        drop(session);
+        // The next time this name comes up, this choice is offered first.
+        if let Some(query) = query {
+            people::remember_choice(app, &query, chosen);
+        }
     }
     resolve_session(app, &assistant).await?;
     let generation = assistant.generation.load(Ordering::SeqCst);
@@ -1091,7 +2141,10 @@ pub(crate) async fn cancel(app: &AppHandle, client: ClientInfo) -> Result<Assist
     let assistant = app.state::<Assistant>();
     assistant.generation.fetch_add(1, Ordering::SeqCst);
     let mut session = assistant.lock()?;
+    // A held message stays: it is cancelled only with its own button.
+    let held = session.outgoing.take();
     *session = Session::default();
+    session.outgoing = held;
     apply_client(&mut session, &client);
     Ok(view(app, &assistant, &mut session))
 }
@@ -1159,9 +2212,19 @@ pub(crate) async fn create(
         .await
         .map_err(crate::map_task_port_error)?;
     assistant.generation.fetch_add(1, Ordering::SeqCst);
+    let ids: Vec<&str> = tasks.iter().map(|task| task.id.as_str()).collect();
+    audit::record(
+        app,
+        "task",
+        commands::Risk::People,
+        &audit::Target::ids(&ids),
+        audit::Ended::Done,
+    )
+    .await;
     let mut session = assistant.lock()?;
     let language = session.language.clone();
-    *session = Session { zone, language: language.clone(), ..Session::default() };
+    let held = session.outgoing.take();
+    *session = Session { zone, language: language.clone(), outgoing: held, ..Session::default() };
     let names: Vec<String> = tasks.iter().map(|task| format!("• {}", task.name)).collect();
     let text = format!("{}\n{}", say(&language, "created"), names.join("\n"));
     assistant.push(&mut session, EntryRole::Notice, EntryKind::Created, text, Vec::new());

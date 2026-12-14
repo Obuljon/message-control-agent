@@ -39,6 +39,7 @@ wall-e-storage.workspace = true
 zip.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
+tauri-plugin-global-shortcut = "2"
 
 [dev-dependencies]
 tokio.workspace = true

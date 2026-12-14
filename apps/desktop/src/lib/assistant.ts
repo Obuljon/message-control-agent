@@ -1,6 +1,8 @@
 import type { MessageKey, Translate } from "./i18n";
 import type {
   AssistantCandidate,
+  AssistantCommand,
+  CommandRisk,
   AssistantEntry,
   AssistantClient,
   AssistantDraft,
@@ -86,3 +88,77 @@ export const AUTO_DISMISS_MS = 7_000;
 export function isDismissible(entry: Pick<AssistantEntry, "role" | "kind">): boolean {
   return entry.role === "notice" && entry.kind === "created";
 }
+
+/** The word being typed after "/", or null when the input is not a command
+ * still being named (no "/" at the start, or a space already typed). */
+export function commandQuery(input: string): string | null {
+  const match = /^\/(\S*)$/.exec(input.trimStart());
+  return match ? match[1].toLowerCase() : null;
+}
+
+/** Commands for the "/" list: name or alias starting with the query first,
+ * then those that only contain it. */
+export function filterCommands(commands: AssistantCommand[], query: string): AssistantCommand[] {
+  const q = query.toLowerCase();
+  if (!q) return commands;
+  const words = (command: AssistantCommand) => [command.name, command.alias ?? ""].filter(Boolean);
+  const starts = commands.filter((command) => words(command).some((word) => word.startsWith(q)));
+  const contains = commands.filter(
+    (command) => !starts.includes(command) && words(command).some((word) => word.includes(q)),
+  );
+  return [...starts, ...contains];
+}
+
+/** What the input becomes when a command is picked from the list. */
+export function commandText(command: AssistantCommand): string {
+  return `/${command.alias ?? command.name} `;
+}
+
+/** Window event that asks the app shell to switch the theme. */
+export const THEME_EVENT = "walle:theme";
+
+/** Messages that may be sent while the assistant is still working: only
+ * commands, so /stop and /pause always get through. */
+export function sendableWhileWorking(text: string): boolean {
+  return text.trim().startsWith("/");
+}
+
+/** The name being typed after "@" at the end of the input, or null. */
+export function atQuery(input: string): string | null {
+  const match = /(?:^|\s)@([^\s@]{0,40})$/.exec(input);
+  return match ? match[1] : null;
+}
+
+/** The input with the trailing "@query" replaced by the picked token. */
+export function insertPick(input: string, token: string): string {
+  return input.replace(/@[^\s@]{0,40}$/, `${token} `);
+}
+
+/** Yes on a deletion works only after this delay (ADR-0039 point 3). */
+export const DESTRUCTIVE_DELAY_MS = 3_000;
+
+/** Button labels of a confirmation card by command and risk. */
+export function confirmLabels(command: string, risk: CommandRisk): { yes: MessageKey; no: MessageKey } {
+  if (command === "note") return { yes: "Save", no: "Cancel" };
+  if (risk === "destructive") return { yes: "Delete", no: "Cancel" };
+  if (risk === "people") return { yes: "Confirm", no: "Cancel" };
+  return { yes: "Yes", no: "No" };
+}
+
+/** Whole seconds until Yes works on a card shown at `shownAt`; 0 = ready. */
+export function confirmWait(risk: CommandRisk, shownAt: number, now: number): number {
+  if (risk !== "destructive") return 0;
+  return Math.max(0, Math.ceil((shownAt + DESTRUCTIVE_DELAY_MS - now) / 1000));
+}
+
+/** Whole seconds left until `dueMs`, never below 0. */
+export function secondsLeft(dueMs: number, now: number): number {
+  return Math.max(0, Math.ceil((dueMs - now) / 1000));
+}
+
+export const HISTORY_RESULT: Record<string, MessageKey> = {
+  done: "Done",
+  failed: "Failed",
+  cancelled: "Cancelled",
+  expired: "Expired",
+};

@@ -92,3 +92,61 @@ Mission AI calls go through the parallel AI pool (ADR-0036) instead of
 retrying while another request runs. A mission step, the opening message and
 a follow-up hold the chat's turn, so an automatic or decided reply never runs
 in the same chat at the same time.
+
+## Amendment (2026-12-13, ADR-0039)
+
+The assistant chat gains `/` commands (ADR-0039). `/mission` only passes the
+owner's text to the ADR-0038 task chat. A mission is still created only from
+the final report and the owner's Create command, within the limits of this
+ADR. Chat commands have no write path of their own:
+
+- `/pause`, `/resume` and `/stop` call the same functions as the pages and
+  the tray;
+- `/resume` needs an inline confirmation;
+- read commands are never sent to an AI provider;
+- messages that look like keys or tokens are blocked before any AI call and
+  are not kept.
+Step 2 of ADR-0039 adds `/note`, `/answers`, `/ai` and `/settings`. Each
+change shows before → after, applies only after the owner's Yes, goes
+through the existing IPC functions, and is refused if the value changed in
+the meantime. API keys are never accepted in chat.
+Step 3 of ADR-0039 (amendment 1) adds:
+- the `@` picker (Rust keeps the picked chat; the AI sees only a text
+  token);
+- `/alias`;
+- the "last choice first" order in choice cards. It only reorders the card;
+  the owner still picks.
+
+Aliases and last choices are kept in the AI settings file next to the answer
+list and are never sent to an AI provider. The deterministic time parser
+gives the AI its reading of the owner's latest message.
+Step 4 of ADR-0039 adds optional structured fields (Address, Language,
+Relationship, Birthday, Role) to the ADR-0030 note. They are stored as
+"Key: value" lines above the free text in the same SQLCipher note, so
+missions and automatic replies receive them with the note. The free text
+keeps its 1,000-character limit.
+
+The AI may propose a note change, but it never sees the current note;
+nothing is saved without the owner's Save. A global shortcut (dependency
+`tauri-plugin-global-shortcut`, approved by the owner) only shows the
+Assistant page.
+
+Step 5 of ADR-0039 adds `/send`: one message, written by the owner, to one
+existing chat or group.
+- It shows a preview and needs Confirm.
+- After Confirm it is held 10 s with Cancel, then sent verbatim without
+  "WALL-E:" through the Chats page send path.
+- The automation gate, the chat-account check and the shared rate limits
+  apply, checked again at send time.
+- A per-message key prevents double sending.
+- No AI provider is involved.
+
+`/auto` changes a chat's mode and the auto-reply switches through the same
+IPC as the pages; the group ownership or administration check stays there.
+
+`/tasks` can turn a task on or off, run it, or delete it. Deletion is
+destructive: Yes works only after 3 s.
+
+Every chat command is recorded in the SQLCipher `audit_events` table. A row
+holds the command, risk, IDs, result and time, never texts. Rows are kept
+30 days and shown on the Assistant's History tab.

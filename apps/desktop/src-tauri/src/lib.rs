@@ -33,6 +33,7 @@ mod ai_answers;
 mod ai_connections;
 mod ai_pool;
 mod assistant;
+mod chat_note;
 #[cfg(target_os = "linux")]
 mod linux_desktop_entry;
 mod mvp_state;
@@ -2339,6 +2340,77 @@ async fn assistant_attach(
     assistant::attach(&app, client, text).await
 }
 
+/// The owner's Yes or No for a chat command's confirmation (ADR-0039).
+#[tauri::command]
+async fn assistant_confirm(
+    app: AppHandle,
+    client: assistant::ClientInfo,
+    id: String,
+    accept: bool,
+) -> Result<assistant::AssistantView, String> {
+    assistant::confirm(&app, client, id, accept).await
+}
+
+/// Cancels a held `/send` message before it goes out (ADR-0039).
+#[tauri::command]
+async fn assistant_send_cancel(
+    app: AppHandle,
+    client: assistant::ClientInfo,
+    key: String,
+) -> Result<assistant::AssistantView, String> {
+    assistant::cancel_send(&app, client, key).await
+}
+
+/// Sends a failed `/send` message again with the same key.
+#[tauri::command]
+async fn assistant_send_retry(
+    app: AppHandle,
+    client: assistant::ClientInfo,
+    key: String,
+) -> Result<assistant::AssistantView, String> {
+    assistant::retry_send(&app, client, key).await
+}
+
+/// The last 30 days of assistant commands, newest first.
+#[tauri::command]
+async fn assistant_history(app: AppHandle) -> Result<Vec<assistant::HistoryRow>, String> {
+    assistant::history(&app).await
+}
+
+/// Chats and groups for the assistant's `@` list (ADR-0039 amendment 1).
+#[tauri::command]
+async fn assistant_people(
+    app: AppHandle,
+    query: String,
+) -> Result<Vec<assistant::people::PickOption>, String> {
+    assistant::people::search(&app, query).await
+}
+
+/// The owner picks one of the offered chats; Rust keeps the resolution.
+#[tauri::command]
+async fn assistant_pick(
+    app: AppHandle,
+    client: assistant::ClientInfo,
+    id: i64,
+) -> Result<assistant::AssistantView, String> {
+    assistant::people::pick(&app, client, id).await
+}
+
+#[tauri::command]
+async fn assistant_unpick(
+    app: AppHandle,
+    client: assistant::ClientInfo,
+    token: String,
+) -> Result<assistant::AssistantView, String> {
+    assistant::people::unpick(&app, client, token).await
+}
+
+/// The chat command registry for the `/` list (ADR-0039).
+#[tauri::command]
+fn assistant_commands(language: String) -> Vec<assistant::commands::CommandInfo> {
+    assistant::command_list(&language)
+}
+
 #[tauri::command]
 async fn assistant_save_template(app: AppHandle, language: String) -> Result<bool, String> {
     assistant::save_template(&app, language).await
@@ -2368,18 +2440,11 @@ async fn list_group_members_for_check_in(
 }
 
 fn clean_chat_note(note: &str) -> Result<String, String> {
-    let note = note.replace("\r\n", "\n");
-    let note = note.trim();
-    if note.chars().count() > telegram_auto_reply::MAX_CHAT_NOTE_CHARS {
-        return Err(format!(
-            "the note must be at most {} characters",
-            telegram_auto_reply::MAX_CHAT_NOTE_CHARS
-        ));
-    }
-    if note.chars().any(|character| character.is_control() && character != '\n') {
-        return Err("the note contains control characters".to_owned());
-    }
-    Ok(note.to_owned())
+    // Structured fields (ADR-0039 amendment 1) sit above the free text; the
+    // free text keeps the ADR-0030 limit.
+    let note = chat_note::ChatNote::parse(note.trim());
+    note.validate()?;
+    Ok(note.format())
 }
 
 /// The owner's about.md and where it is (ADR-0031).
@@ -3040,7 +3105,18 @@ fn validate_settings_update(
     if current.autostart_enabled != requested.autostart_enabled {
         return Err("autostart must be changed through the autostart command".to_owned());
     }
+    validate_shortcut(&requested.assistant_shortcut)?;
     Ok(())
+}
+
+/// Sent when the automation gate changes from outside the page that shows
+/// it (tray menu, assistant chat), so every view stays current.
+const RUNTIME_STATUS_EVENT: &str = "runtime-status";
+/// Asks the window to show a page (tray "Open Assistant").
+const OPEN_PAGE_EVENT: &str = "open-page";
+
+fn emit_runtime_status(app: &AppHandle, status: &RuntimeStatus) {
+    let _ = app.emit(RUNTIME_STATUS_EVENT, status);
 }
 
 fn notify_state(app: &AppHandle, body: &'static str) {
@@ -3100,18 +3176,79 @@ fn get_runtime_settings(state: tauri::State<'_, Mutex<AppRuntime>>) -> RuntimeSe
 
 #[tauri::command]
 fn set_runtime_settings(
+    app: AppHandle,
     state: tauri::State<'_, Mutex<AppRuntime>>,
     settings: RuntimeSettings,
 ) -> Result<RuntimeSettings, String> {
     let mut runtime = state.lock().map_err(|_| "runtime state is unavailable".to_owned())?;
     let previous = runtime.service.settings();
     validate_settings_update(&previous, &settings)?;
+    let shortcut_changed = previous.assistant_shortcut != settings.assistant_shortcut;
+    if shortcut_changed
+        && let Err(error) = register_assistant_shortcut(&app, &settings.assistant_shortcut)
+    {
+        let _ = register_assistant_shortcut(&app, &previous.assistant_shortcut);
+        return Err(error);
+    }
     runtime.service.set_settings(settings);
     if let Err(error) = runtime.persist_state() {
+        if shortcut_changed {
+            let _ = register_assistant_shortcut(&app, &previous.assistant_shortcut);
+        }
         runtime.service.set_settings(previous);
         return Err(error);
     }
     Ok(runtime.service.settings())
+}
+
+const MAX_SHORTCUT_CHARS: usize = 64;
+
+/// A global shortcut such as `Ctrl+Space`; empty turns it off.
+fn validate_shortcut(shortcut: &str) -> Result<(), String> {
+    let shortcut = shortcut.trim();
+    if shortcut.is_empty() {
+        return Ok(());
+    }
+    if shortcut.chars().count() > MAX_SHORTCUT_CHARS
+        || shortcut.parse::<tauri_plugin_global_shortcut::Shortcut>().is_err()
+    {
+        return Err(format!(
+            "\"{shortcut}\" is not a valid shortcut (for example Ctrl+Space or Ctrl+Shift+A)"
+        ));
+    }
+    Ok(())
+}
+
+/// Shows the window on the Assistant page (tray item, global shortcut).
+fn open_assistant_page(app: &AppHandle) {
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.show();
+        let _ = window.unminimize();
+        let _ = window.set_focus();
+    }
+    let _ = app.emit(OPEN_PAGE_EVENT, "assistant");
+}
+
+/// Replaces the assistant's global shortcut (ADR-0039 amendment 1, C5).
+/// It only shows the window; it never runs a command.
+fn register_assistant_shortcut(app: &AppHandle, shortcut: &str) -> Result<(), String> {
+    use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
+    validate_shortcut(shortcut)?;
+    let manager = app.global_shortcut();
+    let _ = manager.unregister_all();
+    let shortcut = shortcut.trim();
+    if shortcut.is_empty() {
+        return Ok(());
+    }
+    manager
+        .on_shortcut(shortcut, |app, _, event| {
+            if event.state == ShortcutState::Pressed {
+                open_assistant_page(app);
+            }
+        })
+        .map_err(|_| {
+            format!("the shortcut {shortcut} could not be set; another program may already use it")
+        })
 }
 
 #[tauri::command]
@@ -3129,6 +3266,7 @@ fn pause_automation(
     let ai = runtime.ai.clone();
     drop(runtime);
     cancel_all_ai_requests(&ai);
+    emit_runtime_status(&app, &status);
     notify_state(&app, "Automation is paused.");
     Ok(status)
 }
@@ -3146,6 +3284,7 @@ fn resume_automation(
     runtime.persist_state()?;
     let status = runtime.status();
     drop(runtime);
+    emit_runtime_status(&app, &status);
     notify_state(&app, "Automation is resumed.");
     Ok(status)
 }
@@ -3169,6 +3308,7 @@ fn emergency_stop(
     let ai = runtime.ai.clone();
     drop(runtime);
     cancel_all_ai_requests(&ai);
+    emit_runtime_status(&app, &status);
     notify_state(&app, "Emergency stop enabled.");
     Ok(status)
 }
@@ -3271,11 +3411,12 @@ fn delete_max_credential(account_id: String) -> Result<MaxAccountStatus, String>
 
 fn build_tray(app: &tauri::App) -> tauri::Result<()> {
     let open = MenuItem::with_id(app, "open", "Open WALL-E", true, None::<&str>)?;
+    let assistant = MenuItem::with_id(app, "assistant", "Open Assistant", true, None::<&str>)?;
     let pause = MenuItem::with_id(app, "pause", "Pause automation", true, None::<&str>)?;
     let resume = MenuItem::with_id(app, "resume", "Resume automation", true, None::<&str>)?;
     let kill = MenuItem::with_id(app, "kill", "Emergency stop", true, None::<&str>)?;
     let quit = MenuItem::with_id(app, "quit", "Quit WALL-E", true, None::<&str>)?;
-    let menu = Menu::with_items(app, &[&open, &pause, &resume, &kill, &quit])?;
+    let menu = Menu::with_items(app, &[&open, &assistant, &pause, &resume, &kill, &quit])?;
     let mut tray = TrayIconBuilder::new();
     if let Some(icon) = app.default_window_icon() {
         tray = tray.icon(icon.clone());
@@ -3289,6 +3430,7 @@ fn build_tray(app: &tauri::App) -> tauri::Result<()> {
                     let _ = window.set_focus();
                 }
             }
+            "assistant" => open_assistant_page(app),
             "pause" => {
                 let state = app.state::<Mutex<AppRuntime>>();
                 let _ = pause_automation(app.clone(), state);
@@ -3386,6 +3528,7 @@ pub fn run() {
             ))
             .plugin(tauri_plugin_notification::init())
             .plugin(tauri_plugin_dialog::init())
+            .plugin(tauri_plugin_global_shortcut::Builder::new().build())
             .plugin(tauri_plugin_window_state::Builder::default().build());
     }
     builder
@@ -3419,6 +3562,15 @@ pub fn run() {
                 fit_window_to_work_area(&window);
             }
             build_tray(app)?;
+            // Best effort: a shortcut taken by another program, or a
+            // session without global shortcuts (e.g. pure Wayland), only
+            // leaves the tray item and the page.
+            let shortcut = app
+                .state::<Mutex<AppRuntime>>()
+                .lock()
+                .map(|runtime| runtime.service.settings().assistant_shortcut)
+                .unwrap_or_default();
+            let _ = register_assistant_shortcut(app.handle(), &shortcut);
             telegram_missions::spawn_ticker(app.handle().clone());
             telegram_check_ins::spawn_ticker(app.handle().clone());
             #[cfg(target_os = "linux")]
@@ -3515,6 +3667,14 @@ pub fn run() {
             assistant_create,
             assistant_attach,
             assistant_save_template,
+            assistant_confirm,
+            assistant_send_cancel,
+            assistant_send_retry,
+            assistant_history,
+            assistant_commands,
+            assistant_people,
+            assistant_pick,
+            assistant_unpick,
             list_group_members_for_check_in,
             set_ai_answers,
             get_telegram_ai_access,
