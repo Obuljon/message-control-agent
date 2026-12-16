@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 200 200">
+  <!-- Transparent background: only the bubble is drawn, so tray and dock show no square. -->
+  <g transform="translate(-10 -16) scale(1.1)">
+    <path d="M58 38h84a38 38 0 0 1 38 38v31a38 38 0 0 1-38 38H92l-38 28 4-30.5A38 38 0 0 1 20 107V76a38 38 0 0 1 38-38z" fill="#e9c46a"/>
+    <circle cx="70" cy="90" r="24" fill="#0d0b14"/><circle cx="130" cy="90" r="24" fill="#0d0b14"/>
+    <circle cx="77" cy="83" r="8" fill="#f6ead0"/><circle cx="137" cy="83" r="8" fill="#f6ead0"/>
+  </g>
+</svg>

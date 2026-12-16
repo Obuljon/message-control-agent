@@ -91,10 +91,8 @@ fn connection_state_machine_rejects_unsafe_transition() {
 
 #[test]
 fn supported_platform_identifiers_are_stable() {
-    assert_eq!(SUPPORTED_PLATFORMS.len(), 6);
+    assert_eq!(SUPPORTED_PLATFORMS.len(), 4);
     assert!(SUPPORTED_PLATFORMS.contains(&Platform::Telegram));
-    assert!(SUPPORTED_PLATFORMS.contains(&Platform::Whatsapp));
-    assert!(SUPPORTED_PLATFORMS.contains(&Platform::Instagram));
     assert!(SUPPORTED_PLATFORMS.contains(&Platform::Viber));
     assert!(SUPPORTED_PLATFORMS.contains(&Platform::Max));
     assert!(SUPPORTED_PLATFORMS.contains(&Platform::Mock));

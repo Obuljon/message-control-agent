@@ -1,0 +1,26 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "bundle": {
+    "active": true,
+    "targets": ["nsis"],
+    "shortDescription": "Local-first messaging automation",
+    "longDescription": "WALL-E is a local-first desktop app for user-approved Telegram messaging with AI assistance.",
+    "resources": {
+      "../../../.native/tdlib-windows/tdjson.dll": "tdlib/tdjson.dll",
+      "../../../.native/tdlib-windows/libcrypto-3-x64.dll": "libcrypto-3-x64.dll",
+      "../../../.native/tdlib-windows/libssl-3-x64.dll": "libssl-3-x64.dll",
+      "../../../.native/tdlib-windows/zlib1.dll": "zlib1.dll",
+      "../../../.native/tdlib-windows/msvcp140.dll": "msvcp140.dll",
+      "../../../.native/tdlib-windows/vcruntime140.dll": "vcruntime140.dll",
+      "../../../.native/tdlib-windows/vcruntime140_1.dll": "vcruntime140_1.dll"
+    },
+    "windows": {
+      "webviewInstallMode": { "type": "downloadBootstrapper" },
+      "nsis": {
+        "installMode": "currentUser",
+        "languages": ["English", "Russian"],
+        "displayLanguageSelector": false
+      }
+    }
+  }
+}

@@ -14,8 +14,6 @@ use crate::value_objects::{DisplayName, MessageBody, TimeZoneId, UtcTimestamp};
 pub enum Platform {
     Max,
     Telegram,
-    Whatsapp,
-    Instagram,
     Viber,
     Mock,
     #[serde(other)]
@@ -36,6 +34,7 @@ pub enum AccountKind {
 pub enum AccountState {
     Disconnected,
     Connected,
+    #[serde(alias = "authrequired")]
     AuthRequired,
     Blocked,
     Revoked,

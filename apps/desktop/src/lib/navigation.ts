@@ -2,6 +2,7 @@ import type { LucideIcon } from "lucide-react";
 import {
   Activity,
   Bot,
+  BotMessageSquare,
   LayoutDashboard,
   ListTodo,
   MessageSquare,
@@ -14,6 +15,7 @@ import {
 
 export type PageId =
   | "overview"
+  | "assistant"
   | "accounts"
   | "chats"
   | "ai-models"
@@ -38,6 +40,12 @@ export const NAV_ITEMS: NavItem[] = [
     label: "Overview",
     description: "Workspace summary",
     icon: LayoutDashboard,
+  },
+  {
+    id: "assistant",
+    label: "Assistant",
+    description: "Chat and task forms",
+    icon: BotMessageSquare,
   },
   {
     id: "accounts",

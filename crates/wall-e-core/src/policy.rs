@@ -21,6 +21,7 @@ pub enum AutomationOperation {
 #[serde(rename_all = "snake_case")]
 pub enum AutomationMode {
     Review,
+    #[serde(alias = "boundedauto")]
     BoundedAuto,
 }
 

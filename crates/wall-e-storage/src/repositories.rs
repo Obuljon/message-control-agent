@@ -1,9 +1,10 @@
 use async_trait::async_trait;
+use serde::Serialize;
 use sqlx::{FromRow, Sqlite, SqlitePool, Transaction};
 
 use wall_e_core::events::{EventDisposition, InboundEvent, SyncCursor};
-use wall_e_core::ids::{AccountId, ChatId, TaskId, TaskRunId};
-use wall_e_core::models::{Account, AuditEvent, Chat, OutboxItem, UnifiedMessage};
+use wall_e_core::ids::{AccountId, ChatId, RemoteId, TaskId, TaskRunId};
+use wall_e_core::models::{Account, AccountState, AuditEvent, Chat, OutboxItem, UnifiedMessage};
 use wall_e_core::policy::{ChatPolicy, TargetScope};
 use wall_e_core::ports::{
     AccountRepository, AuditRepository, ChatRepository, EventRepository, MessageRepository,
@@ -84,6 +85,517 @@ impl SqliteRepositories {
     }
 }
 
+/// Media bytes cached for one message. The bytes are untrusted remote
+/// content; callers must not forward them to AI, automation or outbound paths.
+/// A conversation task row (ADR-0034). The task itself is kept as JSON owned
+/// by the desktop shell; storage only binds it to its chat and account.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredMission {
+    pub id: String,
+    pub account_id: AccountId,
+    pub chat_id: ChatId,
+    pub status: String,
+    pub data_json: String,
+    pub updated_at_ms: i64,
+}
+
+/// One check-in round (ADR-0037). `data_json` is owned by the desktop shell;
+/// storage binds the row to its task and account.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredCheckInRound {
+    pub id: String,
+    pub task_id: TaskId,
+    pub account_id: AccountId,
+    pub status: String,
+    pub data_json: String,
+    pub started_at_ms: i64,
+    pub updated_at_ms: i64,
+}
+
+/// One audit row with the title of its chat, if it names one that still
+/// exists.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredAuditEvent {
+    pub id: String,
+    pub action: String,
+    pub decision: String,
+    pub reason: Option<String>,
+    pub created_at: String,
+    pub chat_title: Option<String>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct CachedMessageMedia {
+    pub mime_type: String,
+    pub bytes: Vec<u8>,
+}
+
+impl std::fmt::Debug for CachedMessageMedia {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("CachedMessageMedia")
+            .field("mime_type", &self.mime_type)
+            .field("byte_len", &self.bytes.len())
+            .finish()
+    }
+}
+
+impl SqliteRepositories {
+    /// Audit rows whose action starts with `action_prefix`, newest first, at
+    /// most `limit`.
+    pub async fn list_audit_events(
+        &self,
+        action_prefix: &str,
+        limit: u32,
+    ) -> PortResult<Vec<StoredAuditEvent>> {
+        let rows =
+            sqlx::query_as::<_, (String, String, String, Option<String>, String, Option<String>)>(
+                "SELECT audit_events.id, audit_events.action, audit_events.decision,
+                    audit_events.reason, audit_events.created_at, chats.title
+             FROM audit_events
+             LEFT JOIN chats
+               ON chats.account_id = audit_events.account_id
+              AND chats.id = audit_events.chat_id
+             WHERE substr(audit_events.action, 1, length(?1)) = ?1
+             ORDER BY audit_events.created_at DESC, audit_events.id DESC
+             LIMIT ?2",
+            )
+            .bind(action_prefix)
+            .bind(i64::from(limit))
+            .fetch_all(&self.pool)
+            .await
+            .map_err(Self::map_db_error)?;
+        Ok(rows
+            .into_iter()
+            .map(|(id, action, decision, reason, created_at, chat_title)| StoredAuditEvent {
+                id,
+                action,
+                decision,
+                reason,
+                created_at,
+                chat_title,
+            })
+            .collect())
+    }
+
+    /// Removes audit rows whose action starts with `action_prefix` and that
+    /// are older than `before` (RFC 3339 UTC, compared as text); returns how
+    /// many were removed.
+    pub async fn prune_audit_events(&self, action_prefix: &str, before: &str) -> PortResult<u64> {
+        let result = sqlx::query(
+            "DELETE FROM audit_events
+             WHERE substr(action, 1, length(?1)) = ?1 AND created_at < ?2",
+        )
+        .bind(action_prefix)
+        .bind(before)
+        .execute(&self.pool)
+        .await
+        .map_err(Self::map_db_error)?;
+        Ok(result.rows_affected())
+    }
+
+    /// Returns cached media for a message and marks it as recently used.
+    pub async fn load_message_media(
+        &self,
+        account_id: &AccountId,
+        chat_id: &ChatId,
+        remote_message_id: &RemoteId,
+        now_ms: i64,
+    ) -> PortResult<Option<CachedMessageMedia>> {
+        let row = sqlx::query_as::<_, (String, Vec<u8>)>(
+            "SELECT mime_type, data FROM message_media
+             WHERE account_id = ? AND chat_id = ? AND remote_message_id = ?",
+        )
+        .bind(account_id.as_str())
+        .bind(chat_id.as_str())
+        .bind(remote_message_id.as_str())
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(Self::map_db_error)?;
+        let Some((mime_type, bytes)) = row else {
+            return Ok(None);
+        };
+        sqlx::query(
+            "UPDATE message_media SET last_access_ms = ?
+             WHERE account_id = ? AND chat_id = ? AND remote_message_id = ?",
+        )
+        .bind(now_ms)
+        .bind(account_id.as_str())
+        .bind(chat_id.as_str())
+        .bind(remote_message_id.as_str())
+        .execute(&self.pool)
+        .await
+        .map_err(Self::map_db_error)?;
+        Ok(Some(CachedMessageMedia { mime_type, bytes }))
+    }
+
+    /// Stores media for a message, then evicts least-recently-used entries
+    /// until the whole cache fits in `total_cap_bytes`. The new entry is kept
+    /// unless it alone exceeds the cap, in which case nothing is stored.
+    pub async fn store_message_media(
+        &self,
+        account_id: &AccountId,
+        chat_id: &ChatId,
+        remote_message_id: &RemoteId,
+        media: &CachedMessageMedia,
+        now_ms: i64,
+        total_cap_bytes: u64,
+    ) -> PortResult<()> {
+        let byte_len = i64::try_from(media.bytes.len()).map_err(|_| PortError::Internal)?;
+        let cap = i64::try_from(total_cap_bytes).unwrap_or(i64::MAX);
+        if byte_len > cap {
+            return Ok(());
+        }
+        let mut transaction = self.pool.begin().await.map_err(Self::map_db_error)?;
+        Self::ensure_chat_account(&mut transaction, chat_id, account_id).await?;
+        sqlx::query(
+            "INSERT INTO message_media (
+                account_id, chat_id, remote_message_id, mime_type, byte_len, data,
+                created_at_ms, last_access_ms
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+             ON CONFLICT (chat_id, remote_message_id) DO UPDATE SET
+                mime_type = excluded.mime_type,
+                byte_len = excluded.byte_len,
+                data = excluded.data,
+                last_access_ms = excluded.last_access_ms",
+        )
+        .bind(account_id.as_str())
+        .bind(chat_id.as_str())
+        .bind(remote_message_id.as_str())
+        .bind(&media.mime_type)
+        .bind(byte_len)
+        .bind(&media.bytes)
+        .bind(now_ms)
+        .bind(now_ms)
+        .execute(&mut *transaction)
+        .await
+        .map_err(Self::map_db_error)?;
+        loop {
+            let total = sqlx::query_scalar::<_, i64>(
+                "SELECT COALESCE(SUM(byte_len), 0) FROM message_media",
+            )
+            .fetch_one(&mut *transaction)
+            .await
+            .map_err(Self::map_db_error)?;
+            if total <= cap {
+                break;
+            }
+            let evicted = sqlx::query(
+                "DELETE FROM message_media WHERE rowid = (
+                    SELECT rowid FROM message_media
+                    WHERE NOT (chat_id = ? AND remote_message_id = ?)
+                    ORDER BY last_access_ms ASC, rowid ASC LIMIT 1
+                 )",
+            )
+            .bind(chat_id.as_str())
+            .bind(remote_message_id.as_str())
+            .execute(&mut *transaction)
+            .await
+            .map_err(Self::map_db_error)?;
+            if evicted.rows_affected() == 0 {
+                break;
+            }
+        }
+        transaction.commit().await.map_err(Self::map_db_error)
+    }
+
+    /// Returns the cached profile photo of a chat if it is still the photo
+    /// identified by `photo_unique_id`.
+    pub async fn load_chat_photo(
+        &self,
+        account_id: &AccountId,
+        chat_id: &ChatId,
+        photo_unique_id: &str,
+    ) -> PortResult<Option<CachedMessageMedia>> {
+        let row = sqlx::query_as::<_, (String, Vec<u8>)>(
+            "SELECT mime_type, data FROM chat_photos
+             WHERE account_id = ? AND chat_id = ? AND photo_unique_id = ?",
+        )
+        .bind(account_id.as_str())
+        .bind(chat_id.as_str())
+        .bind(photo_unique_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(Self::map_db_error)?;
+        Ok(row.map(|(mime_type, bytes)| CachedMessageMedia { mime_type, bytes }))
+    }
+
+    /// Stores (or replaces) the profile photo of a chat.
+    pub async fn store_chat_photo(
+        &self,
+        account_id: &AccountId,
+        chat_id: &ChatId,
+        photo_unique_id: &str,
+        media: &CachedMessageMedia,
+        now_ms: i64,
+    ) -> PortResult<()> {
+        let mut transaction = self.pool.begin().await.map_err(Self::map_db_error)?;
+        Self::ensure_chat_account(&mut transaction, chat_id, account_id).await?;
+        sqlx::query(
+            "INSERT INTO chat_photos (
+                account_id, chat_id, photo_unique_id, mime_type, data, updated_at_ms
+             ) VALUES (?, ?, ?, ?, ?, ?)
+             ON CONFLICT (chat_id) DO UPDATE SET
+                photo_unique_id = excluded.photo_unique_id,
+                mime_type = excluded.mime_type,
+                data = excluded.data,
+                updated_at_ms = excluded.updated_at_ms",
+        )
+        .bind(account_id.as_str())
+        .bind(chat_id.as_str())
+        .bind(photo_unique_id)
+        .bind(&media.mime_type)
+        .bind(&media.bytes)
+        .bind(now_ms)
+        .execute(&mut *transaction)
+        .await
+        .map_err(Self::map_db_error)?;
+        transaction.commit().await.map_err(Self::map_db_error)
+    }
+
+    /// Stores (inserts or replaces) one conversation task (ADR-0034). The
+    /// chat must belong to the account.
+    pub async fn store_telegram_mission(&self, mission: &StoredMission) -> PortResult<()> {
+        let mut transaction = self.pool.begin().await.map_err(Self::map_db_error)?;
+        Self::ensure_chat_account(&mut transaction, &mission.chat_id, &mission.account_id).await?;
+        sqlx::query(
+            "INSERT INTO telegram_missions (
+                id, account_id, chat_id, status, data_json, updated_at_ms
+             ) VALUES (?, ?, ?, ?, ?, ?)
+             ON CONFLICT (id) DO UPDATE SET
+                status = excluded.status,
+                data_json = excluded.data_json,
+                updated_at_ms = excluded.updated_at_ms
+             WHERE telegram_missions.account_id = excluded.account_id
+               AND telegram_missions.chat_id = excluded.chat_id",
+        )
+        .bind(&mission.id)
+        .bind(mission.account_id.as_str())
+        .bind(mission.chat_id.as_str())
+        .bind(&mission.status)
+        .bind(&mission.data_json)
+        .bind(mission.updated_at_ms)
+        .execute(&mut *transaction)
+        .await
+        .map_err(Self::map_db_error)?;
+        transaction.commit().await.map_err(Self::map_db_error)
+    }
+
+    /// All stored conversation tasks, newest first, at most `limit`.
+    pub async fn list_telegram_missions(&self, limit: u32) -> PortResult<Vec<StoredMission>> {
+        let rows = sqlx::query_as::<_, (String, String, String, String, String, i64)>(
+            "SELECT id, account_id, chat_id, status, data_json, updated_at_ms
+             FROM telegram_missions ORDER BY updated_at_ms DESC, id DESC LIMIT ?",
+        )
+        .bind(i64::from(limit))
+        .fetch_all(&self.pool)
+        .await
+        .map_err(Self::map_db_error)?;
+        rows.into_iter()
+            .map(|(id, account_id, chat_id, status, data_json, updated_at_ms)| {
+                Ok(StoredMission {
+                    id,
+                    account_id: AccountId::new(account_id).map_err(PortError::from)?,
+                    chat_id: ChatId::new(chat_id).map_err(PortError::from)?,
+                    status,
+                    data_json,
+                    updated_at_ms,
+                })
+            })
+            .collect()
+    }
+
+    /// Removes one conversation task; removing a missing one is not an error.
+    pub async fn delete_telegram_mission(&self, id: &str) -> PortResult<()> {
+        sqlx::query("DELETE FROM telegram_missions WHERE id = ?")
+            .bind(id)
+            .execute(&self.pool)
+            .await
+            .map_err(Self::map_db_error)?;
+        Ok(())
+    }
+
+    /// Stores (inserts or updates) one check-in round (ADR-0037). A round
+    /// never moves to another task or account.
+    pub async fn store_check_in_round(&self, round: &StoredCheckInRound) -> PortResult<()> {
+        let result = sqlx::query(
+            "INSERT INTO telegram_check_in_rounds (
+                id, task_id, account_id, status, data_json, started_at_ms, updated_at_ms
+             ) VALUES (?, ?, ?, ?, ?, ?, ?)
+             ON CONFLICT (id) DO UPDATE SET
+                status = excluded.status,
+                data_json = excluded.data_json,
+                updated_at_ms = excluded.updated_at_ms
+             WHERE telegram_check_in_rounds.task_id = excluded.task_id
+               AND telegram_check_in_rounds.account_id = excluded.account_id",
+        )
+        .bind(&round.id)
+        .bind(round.task_id.as_str())
+        .bind(round.account_id.as_str())
+        .bind(&round.status)
+        .bind(&round.data_json)
+        .bind(round.started_at_ms)
+        .bind(round.updated_at_ms)
+        .execute(&self.pool)
+        .await
+        .map_err(Self::map_db_error)?;
+        if result.rows_affected() == 0 {
+            return Err(PortError::Conflict);
+        }
+        Ok(())
+    }
+
+    /// Check-in rounds, newest first, at most `limit`.
+    pub async fn list_check_in_rounds(&self, limit: u32) -> PortResult<Vec<StoredCheckInRound>> {
+        let rows = sqlx::query_as::<_, (String, String, String, String, String, i64, i64)>(
+            "SELECT id, task_id, account_id, status, data_json, started_at_ms, updated_at_ms
+             FROM telegram_check_in_rounds
+             ORDER BY started_at_ms DESC, id DESC LIMIT ?",
+        )
+        .bind(i64::from(limit))
+        .fetch_all(&self.pool)
+        .await
+        .map_err(Self::map_db_error)?;
+        rows.into_iter()
+            .map(|(id, task_id, account_id, status, data_json, started_at_ms, updated_at_ms)| {
+                Ok(StoredCheckInRound {
+                    id,
+                    task_id: TaskId::new(task_id).map_err(PortError::from)?,
+                    account_id: AccountId::new(account_id).map_err(PortError::from)?,
+                    status,
+                    data_json,
+                    started_at_ms,
+                    updated_at_ms,
+                })
+            })
+            .collect()
+    }
+
+    /// Creates several tasks together (ADR-0038): every task is inserted
+    /// disabled and then enabled inside one transaction, so either all of
+    /// them exist afterwards or none does. Each task keeps the state it asks
+    /// for (enabled or disabled).
+    pub async fn create_tasks_together(&self, tasks: &[ScheduledTask]) -> PortResult<()> {
+        for task in tasks {
+            task.validate()?;
+        }
+        let mut transaction = self.pool.begin().await.map_err(Self::map_db_error)?;
+        for task in tasks {
+            sqlx::query(
+                "INSERT INTO scheduled_tasks
+                 (id, name, schedule_json, action_json, state, timezone, next_due_at, revision, created_at, updated_at)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            )
+            .bind(task.id.as_str())
+            .bind(&task.name)
+            .bind(serde_json::to_string(&task.schedule).map_err(|_| PortError::Internal)?)
+            .bind(serde_json::to_string(&task.action).map_err(|_| PortError::Internal)?)
+            .bind(format_enum(ScheduledTaskState::Disabled))
+            .bind(task.timezone.as_str())
+            .bind(task.next_due_at.as_ref().map(|value| value.as_str().to_owned()))
+            .bind(i64::try_from(task.revision).map_err(|_| PortError::Internal)?)
+            .bind(task.created_at.as_str())
+            .bind(task.updated_at.as_str())
+            .execute(&mut *transaction)
+            .await
+            .map_err(|error| if is_constraint(&error) { PortError::Conflict } else { Self::map_db_error(error) })?;
+        }
+        for task in tasks.iter().filter(|task| task.state == ScheduledTaskState::Enabled) {
+            sqlx::query("UPDATE scheduled_tasks SET state = ? WHERE id = ?")
+                .bind(format_enum(ScheduledTaskState::Enabled))
+                .bind(task.id.as_str())
+                .execute(&mut *transaction)
+                .await
+                .map_err(Self::map_db_error)?;
+        }
+        transaction.commit().await.map_err(Self::map_db_error)?;
+        Ok(())
+    }
+
+    /// Deletes one check-in round; `false` when it did not exist.
+    pub async fn delete_check_in_round(&self, id: &str) -> PortResult<bool> {
+        let result = sqlx::query("DELETE FROM telegram_check_in_rounds WHERE id = ?")
+            .bind(id)
+            .execute(&self.pool)
+            .await
+            .map_err(Self::map_db_error)?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    /// Deletes rounds that started before `before_ms` (the 30-day limit).
+    pub async fn delete_check_in_rounds_before(&self, before_ms: i64) -> PortResult<u64> {
+        let result = sqlx::query("DELETE FROM telegram_check_in_rounds WHERE started_at_ms < ?")
+            .bind(before_ms)
+            .execute(&self.pool)
+            .await
+            .map_err(Self::map_db_error)?;
+        Ok(result.rows_affected())
+    }
+
+    /// The owner's note about the person in a chat (ADR-0030), if any.
+    pub async fn load_chat_ai_note(
+        &self,
+        account_id: &AccountId,
+        chat_id: &ChatId,
+    ) -> PortResult<Option<String>> {
+        sqlx::query_scalar::<_, String>(
+            "SELECT note FROM chat_ai_notes WHERE account_id = ? AND chat_id = ?",
+        )
+        .bind(account_id.as_str())
+        .bind(chat_id.as_str())
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(Self::map_db_error)
+    }
+
+    /// Stores (or replaces) the note of a chat; an empty note removes it.
+    /// Fails when the chat does not belong to the account.
+    pub async fn store_chat_ai_note(
+        &self,
+        account_id: &AccountId,
+        chat_id: &ChatId,
+        note: &str,
+        now_ms: i64,
+    ) -> PortResult<()> {
+        let mut transaction = self.pool.begin().await.map_err(Self::map_db_error)?;
+        Self::ensure_chat_account(&mut transaction, chat_id, account_id).await?;
+        if note.is_empty() {
+            sqlx::query("DELETE FROM chat_ai_notes WHERE account_id = ? AND chat_id = ?")
+                .bind(account_id.as_str())
+                .bind(chat_id.as_str())
+                .execute(&mut *transaction)
+                .await
+                .map_err(Self::map_db_error)?;
+        } else {
+            sqlx::query(
+                "INSERT INTO chat_ai_notes (account_id, chat_id, note, updated_at_ms)
+                 VALUES (?, ?, ?, ?)
+                 ON CONFLICT (chat_id) DO UPDATE SET
+                    note = excluded.note,
+                    updated_at_ms = excluded.updated_at_ms",
+            )
+            .bind(account_id.as_str())
+            .bind(chat_id.as_str())
+            .bind(note)
+            .bind(now_ms)
+            .execute(&mut *transaction)
+            .await
+            .map_err(Self::map_db_error)?;
+        }
+        transaction.commit().await.map_err(Self::map_db_error)
+    }
+
+    /// Total bytes currently held by the media cache.
+    pub async fn message_media_cache_bytes(&self) -> PortResult<u64> {
+        let total =
+            sqlx::query_scalar::<_, i64>("SELECT COALESCE(SUM(byte_len), 0) FROM message_media")
+                .fetch_one(&self.pool)
+                .await
+                .map_err(Self::map_db_error)?;
+        u64::try_from(total).map_err(|_| PortError::Internal)
+    }
+}
+
 #[allow(async_fn_in_trait)]
 impl AccountRepository for SqliteRepositories {
     async fn insert_account(&self, account: &Account) -> PortResult<()> {
@@ -136,6 +648,23 @@ impl AccountRepository for SqliteRepositories {
         .await
         .map_err(Self::map_db_error)?;
         rows.into_iter().map(TryInto::try_into).collect()
+    }
+
+    async fn update_account_state(
+        &self,
+        account_id: &AccountId,
+        state: AccountState,
+    ) -> PortResult<()> {
+        let result = sqlx::query("UPDATE accounts SET state = ? WHERE id = ?")
+            .bind(format_enum(state))
+            .bind(account_id.as_str())
+            .execute(&self.pool)
+            .await
+            .map_err(Self::map_db_error)?;
+        if result.rows_affected() == 0 {
+            return Err(PortError::NotFound);
+        }
+        Ok(())
     }
 
     async fn delete_account(&self, account_id: &AccountId) -> PortResult<()> {
@@ -683,8 +1212,12 @@ fn is_constraint(error: &sqlx::Error) -> bool {
     matches!(error, sqlx::Error::Database(database_error) if database_error.is_unique_violation() || database_error.is_foreign_key_violation())
 }
 
-fn format_enum<T: std::fmt::Debug>(value: T) -> String {
-    format!("{value:?}").to_ascii_lowercase()
+fn format_enum<T: Serialize>(value: T) -> String {
+    serde_json::to_value(value)
+        .expect("serializing a persisted enum cannot fail")
+        .as_str()
+        .expect("persisted enums must serialize as strings")
+        .to_owned()
 }
 
 #[derive(Debug, FromRow)]
@@ -824,4 +1357,143 @@ where
 {
     serde_json::from_value(serde_json::Value::String(value.to_owned()))
         .map_err(|_| PortError::Internal)
+}
+
+#[cfg(test)]
+mod legacy_enum_spelling_tests {
+    //! Rows written before `format_enum` switched from lowercased `Debug`
+    //! output to serde `snake_case` store multi-word variants without an
+    //! underscore. They must still load through the normal read path.
+
+    use wall_e_core::models::{
+        Account, AccountKind, AccountState, Capabilities, Chat, ChatKind, Platform,
+    };
+    use wall_e_core::policy::{AutomationMode, ChatPolicy, TargetScope};
+    use wall_e_core::ports::{AccountRepository, ChatRepository, PolicyRepository};
+    use wall_e_core::value_objects::{DisplayName, UtcTimestamp};
+    use wall_e_core::{AccountId, ChatId, IdentityId, RemoteId};
+
+    use crate::SqliteStore;
+
+    fn timestamp() -> UtcTimestamp {
+        UtcTimestamp::parse("2026-12-06T00:00:00Z").expect("synthetic timestamp is valid")
+    }
+
+    fn account() -> Account {
+        Account {
+            id: AccountId::new("legacy-account").unwrap(),
+            platform: Platform::Mock,
+            account_kind: AccountKind::Bot,
+            remote_id: RemoteId::new("remote-legacy-account").unwrap(),
+            credential_ref: None,
+            state: AccountState::Connected,
+            capabilities: Capabilities::default(),
+            created_at: timestamp(),
+        }
+    }
+
+    fn target() -> TargetScope {
+        TargetScope {
+            account_id: AccountId::new("legacy-account").unwrap(),
+            chat_id: ChatId::new("legacy-chat").unwrap(),
+            recipient_id: IdentityId::new("legacy-recipient").unwrap(),
+        }
+    }
+
+    #[tokio::test]
+    async fn legacy_authrequired_account_state_still_loads() {
+        let store = SqliteStore::connect_in_memory().await.unwrap();
+        let repositories = store.repositories();
+        repositories.insert_account(&account()).await.unwrap();
+        sqlx::query("UPDATE accounts SET state = 'authrequired' WHERE id = 'legacy-account'")
+            .execute(&repositories.pool)
+            .await
+            .unwrap();
+
+        let loaded = repositories
+            .load_account(&AccountId::new("legacy-account").unwrap())
+            .await
+            .unwrap()
+            .expect("legacy account row is readable");
+        assert_eq!(loaded.state, AccountState::AuthRequired);
+    }
+
+    #[tokio::test]
+    async fn legacy_boundedauto_policy_mode_still_loads() {
+        let store = SqliteStore::connect_in_memory().await.unwrap();
+        let repositories = store.repositories();
+        repositories.insert_account(&account()).await.unwrap();
+        repositories
+            .insert_chat(&Chat {
+                id: ChatId::new("legacy-chat").unwrap(),
+                account_id: AccountId::new("legacy-account").unwrap(),
+                remote_chat_id: RemoteId::new("remote-legacy-chat").unwrap(),
+                title: DisplayName::new("Synthetic legacy chat").unwrap(),
+                kind: ChatKind::Direct,
+                updated_at: timestamp(),
+            })
+            .await
+            .unwrap();
+        repositories
+            .upsert_policy(&ChatPolicy::default_denied(target(), timestamp()))
+            .await
+            .unwrap();
+        sqlx::query(
+            "UPDATE chat_policies SET mode = 'boundedauto' WHERE account_id = 'legacy-account'",
+        )
+        .execute(&repositories.pool)
+        .await
+        .unwrap();
+
+        let loaded = repositories
+            .load_policy(&target())
+            .await
+            .unwrap()
+            .expect("legacy policy row is readable");
+        assert_eq!(loaded.mode, AutomationMode::BoundedAuto);
+    }
+}
+
+#[cfg(test)]
+mod audit_list_tests {
+    use wall_e_core::AuditEventId;
+    use wall_e_core::models::AuditEvent;
+    use wall_e_core::ports::AuditRepository;
+    use wall_e_core::value_objects::UtcTimestamp;
+
+    use crate::SqliteStore;
+
+    fn event(id: &str, action: &str, at: &str) -> AuditEvent {
+        AuditEvent {
+            id: AuditEventId::new(id).unwrap(),
+            account_id: None,
+            chat_id: None,
+            action: action.to_owned(),
+            decision: "done".to_owned(),
+            reason: Some("risk=people".to_owned()),
+            created_at: UtcTimestamp::parse(at).unwrap(),
+        }
+    }
+
+    #[tokio::test]
+    async fn lists_newest_first_by_prefix_and_prunes_old_rows() {
+        let store = SqliteStore::connect_in_memory().await.unwrap();
+        let repositories = store.repositories();
+        repositories.append(&event("a1", "assistant.send", "2026-11-01T10:00:00Z")).await.unwrap();
+        repositories.append(&event("a2", "assistant.auto", "2026-12-10T10:00:00Z")).await.unwrap();
+        repositories.append(&event("o1", "policy.check", "2026-12-11T10:00:00Z")).await.unwrap();
+
+        let listed = repositories.list_audit_events("assistant.", 10).await.unwrap();
+        let ids: Vec<&str> = listed.iter().map(|row| row.id.as_str()).collect();
+        assert_eq!(ids, ["a2", "a1"]);
+        assert_eq!(listed[0].chat_title, None);
+
+        let removed =
+            repositories.prune_audit_events("assistant.", "2026-11-14T00:00:00Z").await.unwrap();
+        assert_eq!(removed, 1);
+        let listed = repositories.list_audit_events("assistant.", 10).await.unwrap();
+        assert_eq!(listed.len(), 1);
+        // Other audit rows are never touched by the assistant's pruning.
+        assert_eq!(repositories.list_audit_events("policy.", 10).await.unwrap().len(), 1);
+    }
 }

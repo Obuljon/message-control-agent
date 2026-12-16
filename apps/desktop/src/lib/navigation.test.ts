@@ -3,8 +3,9 @@ import { NAV_ITEMS, pageTitle } from "./navigation";
 
 describe("desktop navigation", () => {
   it("keeps the product sections as separate destinations", () => {
-    expect(NAV_ITEMS.slice(0, 9).map((item) => item.id)).toEqual([
+    expect(NAV_ITEMS.slice(0, 10).map((item) => item.id)).toEqual([
       "overview",
+      "assistant",
       "accounts",
       "chats",
       "ai-models",

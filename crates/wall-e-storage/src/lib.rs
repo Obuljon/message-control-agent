@@ -12,7 +12,9 @@ use zeroize::Zeroize;
 
 mod repositories;
 
-pub use repositories::SqliteRepositories;
+pub use repositories::{
+    CachedMessageMedia, SqliteRepositories, StoredAuditEvent, StoredCheckInRound, StoredMission,
+};
 
 const DATABASE_KEY_PREFIX: &str = "walle:database:";
 const DATABASE_KEY_BYTES: usize = 32;
@@ -279,7 +281,11 @@ impl SqliteStore {
         }
         let result = (|| {
             fs::copy(source, &temporary).map_err(StorageError::Backup)?;
-            fs::File::open(&temporary)
+            // Windows flushes a file only through a handle opened for writing;
+            // a read-only handle makes sync_all fail with "Access is denied".
+            fs::OpenOptions::new()
+                .write(true)
+                .open(&temporary)
                 .map_err(StorageError::Backup)?
                 .sync_all()
                 .map_err(StorageError::Backup)?;
