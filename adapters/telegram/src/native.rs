@@ -2552,8 +2552,10 @@ mod tests {
     #[test]
     fn missing_native_library_fails_closed_before_session_creation() {
         let config = NativeTdJsonTransportConfig {
-            library_path: PathBuf::from("/definitely-not-a-tdlib-library"),
-            session_root: PathBuf::from("/tmp/walle-native-test"),
+            // temp_dir() is absolute on every platform; "/..." is not absolute on
+            // Windows and would fail validation before the library load is tried.
+            library_path: std::env::temp_dir().join("definitely-not-a-tdlib-library"),
+            session_root: std::env::temp_dir().join("walle-native-test"),
             request_timeout: Duration::from_secs(1),
             queue_capacity: 32,
         };
