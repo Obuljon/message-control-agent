@@ -120,7 +120,7 @@ jobs:
           WALLE_BUILD_TELEGRAM_API_ID: ${{ secrets.WALLE_TELEGRAM_API_ID }}
           WALLE_BUILD_TELEGRAM_API_HASH: ${{ secrets.WALLE_TELEGRAM_API_HASH }}
         working-directory: apps/desktop
-        run: bun run tauri build --bundles nsis
+        run: bun run tauri build --bundles nsis --config src-tauri/tauri.nsis.conf.json
 
       - name: Pack the installer into a password-protected archive
         shell: pwsh

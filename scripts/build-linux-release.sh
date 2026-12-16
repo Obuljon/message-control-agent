@@ -37,6 +37,6 @@ export WALLE_BUILD_TELEGRAM_API_HASH="$api_hash"
 unset api_hash
 
 cd "$root/apps/desktop"
-bun run tauri build --bundles deb "$@"
+bun run tauri build --bundles deb --config src-tauri/tauri.deb.conf.json "$@"
 
 echo "build-linux-release: packages are in target/release/bundle/deb"

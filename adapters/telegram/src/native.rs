@@ -2297,12 +2297,16 @@ fn hex_encode(bytes: &[u8]) -> String {
     encoded
 }
 
+#[cfg(unix)]
 fn restrict_directory(path: &Path) -> std::io::Result<()> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))?;
-    }
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
+}
+
+// Windows has no Unix mode bits; the data directory stays under the user's
+// profile, so there is nothing to tighten here.
+#[cfg(not(unix))]
+fn restrict_directory(_path: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
